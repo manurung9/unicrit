@@ -38,7 +38,7 @@ import {
   formatSizePref,
   FIXED_AMOUNT_PRESETS,
 } from '../db/index.js';
-import { computePositionPnl, portfolioSummary } from '../pnl/compute.js';
+import { computePositionPnl, portfolioSummary, buildPositionHistory } from '../pnl/compute.js';
 import type { Address } from 'viem';
 
 /** Confirm-mint keyboard: refresh recomputes range + spot from live pool tick. */
@@ -116,7 +116,7 @@ Close flow
 2. Auto-swap (settings): OFF · →ETH (meme+USDG) · →USDG (meme)
 
 Commands
-/settings · /wallet · /list · /close · /tokens · /pnl · /add · /cancel · /help
+/settings · /wallet · /list · /close · /tokens · /pnl · /history · /add · /cancel · /help
 
 Defaults persist across sessions.`;
 
@@ -449,6 +449,11 @@ export function createBot(): Bot {
   bot.command('pnl', async (ctx) => {
     if (!(await requireAuth(ctx))) return;
     await handlePnl(ctx);
+  });
+
+  bot.command('history', async (ctx) => {
+    if (!(await requireAuth(ctx))) return;
+    await handleHistory(ctx);
   });
 
   bot.command('close', async (ctx) => {
@@ -1444,6 +1449,41 @@ async function handlePnl(ctx: Context): Promise<void> {
   } catch (e) {
     const msg = e instanceof Error ? e.message : String(e);
     await ctx.reply(`PnL failed: ${msg}`);
+  }
+}
+
+/** Closed + open per-position PnL from local ledger DB (realized on close). */
+async function handleHistory(ctx: Context): Promise<void> {
+  const s = syncSessionFromPrefs(ctx.from!.id);
+  await ctx.reply(`Loading history on ${CHAINS[s.chainId].name}…`);
+  try {
+    // Best-effort live marks for open rows
+    const liveByTokenId = new Map<
+      string,
+      { valueUsd: number; unclaimedFeesUsd: number }
+    >();
+    try {
+      const live = await listPositions(s.chainId);
+      for (const p of live) {
+        await formatPositionLine(p);
+        liveByTokenId.set(p.tokenId.toString(), {
+          valueUsd: p.valueUsd,
+          unclaimedFeesUsd: p.unclaimedFeesUsd,
+        });
+      }
+    } catch (e) {
+      console.warn('[history] live positions unavailable', e);
+    }
+
+    const msg = await buildPositionHistory({
+      chainId: s.chainId,
+      liveByTokenId,
+      limit: 30,
+    });
+    await ctx.reply(`${CHAINS[s.chainId].name}\n${msg}`);
+  } catch (e) {
+    const msg = e instanceof Error ? e.message : String(e);
+    await ctx.reply(`History failed: ${msg}`);
   }
 }
 

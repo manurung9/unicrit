@@ -359,3 +359,50 @@ export function listTrackedTokenIds(
     .filter((p) => p.chain_id === chainId && (status === 'all' || p.status === status))
     .map((p) => p.token_id);
 }
+
+export type TrackedPosition = {
+  tokenId: string;
+  chainId: number;
+  poolAddress: string | null;
+  token0: string;
+  token1: string;
+  fee: number;
+  tickLower: number | null;
+  tickUpper: number | null;
+  status: 'open' | 'closed';
+  openedAt: number;
+  closedAt: number | null;
+  label: string | null;
+  protocol: 'v3' | 'v4';
+};
+
+/** Positions tracked in the local ledger DB (open + closed). */
+export function listTrackedPositions(
+  chainId: SupportedChainId | null,
+  status: 'open' | 'closed' | 'all' = 'all',
+): TrackedPosition[] {
+  const s = load();
+  return s.positions
+    .filter((p) => {
+      if (chainId != null && p.chain_id !== chainId) return false;
+      if (status !== 'all' && p.status !== status) return false;
+      return true;
+    })
+    .map((p) => ({
+      tokenId: p.token_id,
+      chainId: p.chain_id,
+      poolAddress: p.pool_address,
+      token0: p.token0,
+      token1: p.token1,
+      fee: p.fee,
+      tickLower: p.tick_lower,
+      tickUpper: p.tick_upper,
+      status: p.status,
+      openedAt: p.opened_at,
+      closedAt: p.closed_at,
+      label: p.label ?? null,
+      protocol: (p.protocol === 'v4' ? 'v4' : 'v3') as 'v3' | 'v4',
+    }))
+    // newest activity first (closed_at, else opened_at)
+    .sort((a, b) => (b.closedAt ?? b.openedAt) - (a.closedAt ?? a.openedAt));
+}

@@ -33,6 +33,7 @@ async function main() {
       { command: 'close', description: 'Close a position' },
       { command: 'tokens', description: 'Extra tokens · swap to native' },
       { command: 'pnl', description: 'Portfolio PnL summary' },
+      { command: 'history', description: 'Per-position PnL from ledger' },
       { command: 'add', description: 'Mint LP (paste CA → pick pool)' },
       { command: 'cancel', description: 'Cancel current flow' },
     ]);
