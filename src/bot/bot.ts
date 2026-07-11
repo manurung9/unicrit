@@ -1,4 +1,4 @@
-import { Bot, InlineKeyboard, type Context } from 'grammy';
+import { Bot, InlineKeyboard, InputFile, type Context } from 'grammy';
 import {
   CHAINS,
   RANGE_PRESETS,
@@ -37,8 +37,10 @@ import {
   setPositionLabel,
   formatSizePref,
   FIXED_AMOUNT_PRESETS,
+  getTrackedPosition,
 } from '../db/index.js';
 import { computePositionPnl, portfolioSummary, buildPositionHistory } from '../pnl/compute.js';
+import { renderPnlCard } from '../pnl/card.js';
 import type { Address } from 'viem';
 
 /** Confirm-mint keyboard: refresh recomputes range + spot from live pool tick. */
@@ -116,7 +118,7 @@ Close flow
 2. Auto-swap (settings): OFF · →ETH (meme+USDG) · →USDG (meme)
 
 Commands
-/settings · /wallet · /list · /close · /tokens · /pnl · /history · /add · /cancel · /help
+/settings · /wallet · /list · /close · /tokens · /pnl · /history · /generate #id · /add · /cancel · /help
 
 Defaults persist across sessions.`;
 
@@ -454,6 +456,11 @@ export function createBot(): Bot {
   bot.command('history', async (ctx) => {
     if (!(await requireAuth(ctx))) return;
     await handleHistory(ctx);
+  });
+
+  bot.command('generate', async (ctx) => {
+    if (!(await requireAuth(ctx))) return;
+    await handleGenerate(ctx);
   });
 
   bot.command('close', async (ctx) => {
@@ -1449,6 +1456,90 @@ async function handlePnl(ctx: Context): Promise<void> {
   } catch (e) {
     const msg = e instanceof Error ? e.message : String(e);
     await ctx.reply(`PnL failed: ${msg}`);
+  }
+}
+
+/** /generate #75386 — shareable PnL card image from ledger (+ live mark if open). */
+async function handleGenerate(ctx: Context): Promise<void> {
+  const s = syncSessionFromPrefs(ctx.from!.id);
+  const raw =
+    (typeof ctx.match === 'string' ? ctx.match : '') ||
+    (ctx.message && 'text' in ctx.message ? ctx.message.text : '') ||
+    '';
+  const m = raw.match(/#?(\d{1,20})/);
+  if (!m) {
+    await ctx.reply(
+      'Usage: `/generate #75386`\n' +
+        'Position id from /history or /list.',
+      { parse_mode: 'Markdown' },
+    );
+    return;
+  }
+  const tokenId = m[1]!;
+  const pos = getTrackedPosition(tokenId, s.chainId) ?? getTrackedPosition(tokenId);
+  if (!pos) {
+    await ctx.reply(
+      `No tracked position \`#${tokenId}\` in the ledger.\n` +
+        `Mint/close through the bot first, or check /history.`,
+      { parse_mode: 'Markdown' },
+    );
+    return;
+  }
+
+  const statusMsg = await ctx.reply(`Generating card for #${tokenId}…`);
+  try {
+    let live: { valueUsd: number; unclaimedFeesUsd: number } | null = null;
+    if (pos.status === 'open') {
+      try {
+        const chainId = pos.chainId as SupportedChainId;
+        const opens = await listPositions(chainId);
+        const hit = opens.find((p) => p.tokenId.toString() === pos.tokenId);
+        if (hit) {
+          await formatPositionLine(hit);
+          live = { valueUsd: hit.valueUsd, unclaimedFeesUsd: hit.unclaimedFeesUsd };
+        }
+      } catch (e) {
+        console.warn('[generate] live mark failed', e);
+      }
+    }
+
+    const pnl = await computePositionPnl(
+      pos.chainId as SupportedChainId,
+      pos.tokenId,
+      live ??
+        (pos.status === 'closed'
+          ? { valueUsd: 0, unclaimedFeesUsd: 0 }
+          : null),
+    );
+
+    const png = await renderPnlCard({ pos, pnl });
+    const caption =
+      `${pos.label ?? 'LP'} #${pos.tokenId} · ${pos.protocol.toUpperCase()}\n` +
+      `${pnl.pnlUsd >= 0 ? '+' : ''}${formatUsd(pnl.pnlUsd)}` +
+      (pnl.pnlPct != null
+        ? ` (${pnl.pnlPct >= 0 ? '+' : ''}${pnl.pnlPct.toFixed(2)}%)`
+        : '');
+
+    await ctx.replyWithPhoto(new InputFile(png, `pnl-${tokenId}.png`), {
+      caption,
+    });
+    try {
+      await ctx.api.deleteMessage(statusMsg.chat.id, statusMsg.message_id);
+    } catch {
+      /* ignore */
+    }
+  } catch (e) {
+    const msg = e instanceof Error ? e.message : String(e);
+    console.error('[generate]', msg);
+    try {
+      await ctx.api.editMessageText(
+        statusMsg.chat.id,
+        statusMsg.message_id,
+        `Card failed:\n${msg.slice(0, 400)}`,
+      );
+    } catch {
+      await ctx.reply(`Card failed:\n${msg.slice(0, 400)}`);
+    }
   }
 }
 

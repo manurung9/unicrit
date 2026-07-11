@@ -376,6 +376,24 @@ export type TrackedPosition = {
   protocol: 'v3' | 'v4';
 };
 
+function mapPositionRow(p: PositionRow): TrackedPosition {
+  return {
+    tokenId: p.token_id,
+    chainId: p.chain_id,
+    poolAddress: p.pool_address,
+    token0: p.token0,
+    token1: p.token1,
+    fee: p.fee,
+    tickLower: p.tick_lower,
+    tickUpper: p.tick_upper,
+    status: p.status,
+    openedAt: p.opened_at,
+    closedAt: p.closed_at,
+    label: p.label ?? null,
+    protocol: (p.protocol === 'v4' ? 'v4' : 'v3') as 'v3' | 'v4',
+  };
+}
+
 /** Positions tracked in the local ledger DB (open + closed). */
 export function listTrackedPositions(
   chainId: SupportedChainId | null,
@@ -388,21 +406,24 @@ export function listTrackedPositions(
       if (status !== 'all' && p.status !== status) return false;
       return true;
     })
-    .map((p) => ({
-      tokenId: p.token_id,
-      chainId: p.chain_id,
-      poolAddress: p.pool_address,
-      token0: p.token0,
-      token1: p.token1,
-      fee: p.fee,
-      tickLower: p.tick_lower,
-      tickUpper: p.tick_upper,
-      status: p.status,
-      openedAt: p.opened_at,
-      closedAt: p.closed_at,
-      label: p.label ?? null,
-      protocol: (p.protocol === 'v4' ? 'v4' : 'v3') as 'v3' | 'v4',
-    }))
+    .map(mapPositionRow)
     // newest activity first (closed_at, else opened_at)
     .sort((a, b) => (b.closedAt ?? b.openedAt) - (a.closedAt ?? a.openedAt));
+}
+
+/** Lookup one tracked position by token id (prefer chain, else any). */
+export function getTrackedPosition(
+  tokenId: string,
+  chainId?: SupportedChainId | null,
+): TrackedPosition | null {
+  const id = tokenId.replace(/^#/, '').trim();
+  if (!id) return null;
+  const s = load();
+  const match = (p: PositionRow) => p.token_id === id;
+  if (chainId != null) {
+    const onChain = s.positions.find((p) => match(p) && p.chain_id === chainId);
+    if (onChain) return mapPositionRow(onChain);
+  }
+  const any = s.positions.find(match);
+  return any ? mapPositionRow(any) : null;
 }

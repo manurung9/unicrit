@@ -34,6 +34,7 @@ async function main() {
       { command: 'tokens', description: 'Extra tokens · swap to native' },
       { command: 'pnl', description: 'Portfolio PnL summary' },
       { command: 'history', description: 'Per-position PnL from ledger' },
+      { command: 'generate', description: 'PnL card image · /generate #id' },
       { command: 'add', description: 'Mint LP (paste CA → pick pool)' },
       { command: 'cancel', description: 'Cancel current flow' },
     ]);
