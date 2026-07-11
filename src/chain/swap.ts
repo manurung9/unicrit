@@ -7,7 +7,7 @@ import {
 import { CHAINS, FEE_TIERS, type SupportedChainId, txUrl } from '../config.js';
 import { erc20Abi, factoryAbi, poolAbi } from './abis.js';
 import { getHotWalletAddress, getPublicClient, getWalletClient } from './clients.js';
-import { formatUnits, getTokenMeta, humanToFloat } from './tokens.js';
+import { formatUnits, getTokenMeta, humanToFloat, humanToRaw } from './tokens.js';
 import { weth9Abi } from './wrap.js';
 import { getTokenPriceUsd, formatUsd } from '../price/dexscreener.js';
 
@@ -798,9 +798,20 @@ export async function swapMemeTokensToNative(
   return swapAfterClose(chainId, 'eth', tokens);
 }
 
+/** Convert ETH wei → stable raw assuming stable ≈ $1 (USDG/USDC). */
+function ethWeiToStableRaw(ethWei: bigint, ethPxUsd: number, stableDecimals: number): bigint {
+  if (ethWei <= 0n || ethPxUsd <= 0) return 0n;
+  // stableHuman = ethHuman * ethPx; scale without full float blow-up
+  // ethWei / 1e18 * px * 10^dec = ethWei * px * 10^dec / 1e18
+  const pxBps = BigInt(Math.max(1, Math.round(ethPxUsd * 10_000))); // $3500.12 → 35001200
+  const dec = BigInt(Math.min(Math.max(stableDecimals, 0), 18));
+  // ethWei * pxBps * 10^dec / (1e18 * 10000)
+  return (ethWei * pxBps * 10n ** dec) / (10n ** 18n * 10_000n);
+}
+
 /**
  * Ensure enough stable (USDG/USDC) for mint by swapping WETH/native → stable.
- * @returns notes for user; throws only on hard failure when shortfall remains.
+ * Throws on failure (caller must not silently continue to mint with 0 stable).
  */
 export async function ensureStableFromEth(params: {
   chainId: SupportedChainId;
@@ -820,42 +831,68 @@ export async function ensureStableFromEth(params: {
     functionName: 'balanceOf',
     args: [owner],
   });
-  if (bal >= needAmount) {
+  if (needAmount <= 0n || bal >= needAmount) {
     return { swapped: false, lines: [] };
   }
 
   const shortfall = needAmount - bal;
   const stableMeta = await getTokenMeta(chainId, stableToken);
 
-  // Estimate WETH needed: shortfall_usd ≈ shortfall (stable ~$1), eth = usd / ethPrice * 1.02 buffer
-  const ethPx = (await getTokenPriceUsd(chainId, wrapped)) ?? 0;
+  // Estimate WETH needed: shortfall ≈ USD (stable ~$1), eth = usd / ethPrice * buffer
+  let ethPx = (await getTokenPriceUsd(chainId, wrapped)) ?? 0;
+  // Fallback: quote 0.01 WETH → stable on deepest v3 pool if DexScreener fails
+  if (ethPx <= 0) {
+    try {
+      const pool = await findBestPool(chainId, wrapped, stableToken);
+      if (pool) {
+        const testIn = 10n ** 16n; // 0.01 ETH
+        const out = await estimateAmountOut(
+          chainId,
+          pool.pool,
+          wrapped,
+          testIn,
+          18,
+          stableMeta.decimals,
+        );
+        if (out > 0n) {
+          ethPx = humanToFloat(out, stableMeta.decimals) / 0.01;
+          lines.push(`priced ${CHAINS[chainId].wrappedSymbol} via pool ~$${ethPx.toFixed(2)}`);
+        }
+      }
+    } catch {
+      /* */
+    }
+  }
   if (ethPx <= 0) {
     throw new Error(
       `Need ${formatUnits(shortfall, stableMeta.decimals)} more ${stableMeta.symbol} ` +
-        `but can't price ${CHAINS[chainId].wrappedSymbol} for auto-swap`,
+        `but can't price ${CHAINS[chainId].wrappedSymbol} for auto-swap (DexScreener/pool)`,
     );
   }
+
   const shortfallHuman = humanToFloat(shortfall, stableMeta.decimals);
-  // +3% buffer for fees/slippage
-  const ethNeededHuman = (shortfallHuman / ethPx) * 1.03;
-  let ethNeeded = BigInt(Math.ceil(ethNeededHuman * 1e18));
+  // +5% buffer for fees/slippage
+  const ethNeededHuman = (shortfallHuman / ethPx) * 1.05;
+  let ethNeeded = humanToRaw(ethNeededHuman, 18);
   if (ethNeeded < 10_000_000_000_000n) ethNeeded = 10_000_000_000_000n; // min ~0.00001
 
-  // Prefer WETH ERC20, then wrap native
-  const { ensureWrappedBalance, getEffectiveDepositBalance, GAS_RESERVE_WEI } = await import(
-    './wrap.js'
-  );
+  const { ensureWrappedBalance, getEffectiveDepositBalance } = await import('./wrap.js');
   const eff = await getEffectiveDepositBalance(chainId, wrapped);
-  if (eff.effective < ethNeeded) {
+  if (eff.effective <= 0n) {
     throw new Error(
-      `Need ~${formatUnits(ethNeeded, 18)} ${CHAINS[chainId].wrappedSymbol} to buy ` +
-        `${formatUnits(shortfall, stableMeta.decimals)} ${stableMeta.symbol}, ` +
-        `but only ${formatUnits(eff.effective, 18)} available (after gas reserve)`,
+      `Need ${stableMeta.symbol} for this pool but wallet has 0 ${CHAINS[chainId].nativeSymbol}/WETH ` +
+        `(after gas reserve). Fund native or ${stableMeta.symbol}.`,
     );
   }
 
-  // Cap at available
-  if (ethNeeded > eff.effective) ethNeeded = eff.effective;
+  // Spend up to available ETH (may still leave soft shortfall for percent mints)
+  if (ethNeeded > eff.effective) {
+    lines.push(
+      `note: need ~${formatUnits(ethNeeded, 18)} WETH for full size, ` +
+        `using available ${formatUnits(eff.effective, 18)}`,
+    );
+    ethNeeded = eff.effective;
+  }
 
   const wrapResult = await ensureWrappedBalance(chainId, wrapped, ethNeeded);
   if (wrapResult) {
@@ -864,7 +901,6 @@ export async function ensureStableFromEth(params: {
     );
   }
 
-  // Final WETH bal check
   const wbal = await client.readContract({
     address: wrapped,
     abi: erc20Abi,
@@ -872,31 +908,129 @@ export async function ensureStableFromEth(params: {
     args: [owner],
   });
   const useAmt = wbal < ethNeeded ? wbal : ethNeeded;
-  if (useAmt <= 0n) throw new Error('No WETH to swap for stable');
+  if (useAmt <= 0n) throw new Error('No WETH to swap for stable after wrap');
 
-  // Leave dust for gas if somehow native was fully wrapped — ensureWrappedBalance already respects reserve
-  void GAS_RESERVE_WEI;
-
-  const r = await swapExactIn(chainId, wrapped, stableToken, useAmt, 500);
-  lines.push(
-    `swapped ${formatUnits(useAmt, 18)} ${CHAINS[chainId].wrappedSymbol} → ${stableMeta.symbol}: ${r.txLink}`,
-  );
-
-  const balAfter = await client.readContract({
-    address: stableToken,
-    abi: erc20Abi,
-    functionName: 'balanceOf',
-    args: [owner],
-  });
-  if (balAfter < needAmount) {
-    // Soft: mint will use whatever % of available; warn
+  try {
+    const r = await swapExactIn(chainId, wrapped, stableToken, useAmt, 800); // 8% slip — stable pairs
     lines.push(
-      `warn: ${stableMeta.symbol} bal ${formatUnits(balAfter, stableMeta.decimals)} ` +
-        `< need ${formatUnits(needAmount, stableMeta.decimals)} — mint may use less`,
+      `swapped ${formatUnits(useAmt, 18)} ${CHAINS[chainId].wrappedSymbol} → ${stableMeta.symbol}: ${r.txLink}`,
+    );
+
+    const balAfter = await client.readContract({
+      address: stableToken,
+      abi: erc20Abi,
+      functionName: 'balanceOf',
+      args: [owner],
+    });
+    if (balAfter <= bal) {
+      throw new Error(
+        `Swap mined but ${stableMeta.symbol} balance did not increase ` +
+          `(before ${formatUnits(bal, stableMeta.decimals)}, after ${formatUnits(balAfter, stableMeta.decimals)})`,
+      );
+    }
+    if (balAfter < needAmount) {
+      lines.push(
+        `got ${formatUnits(balAfter, stableMeta.decimals)} ${stableMeta.symbol} ` +
+          `(wanted ${formatUnits(needAmount, stableMeta.decimals)}) — minting with available`,
+      );
+    }
+    return { swapped: true, lines, hash: r.hash };
+  } catch (e) {
+    const msg = e instanceof Error ? e.message : String(e);
+    throw new Error(
+      `ETH→${stableMeta.symbol} swap failed: ${msg.slice(0, 220)}. ` +
+        `Fund ${stableMeta.symbol} directly or check WETH/${stableMeta.symbol} pool liquidity.`,
+    );
+  }
+}
+
+/**
+ * Full mint prep: if deposit is stable and short, auto-swap ETH→stable.
+ * Hard-fails when autoSwap is on and we still can't fund; clear errors when off.
+ */
+export async function prepareStableDepositForMint(params: {
+  chainId: SupportedChainId;
+  stableToken: Address;
+  sizeMode: 'percent' | 'fixed';
+  balancePercent: number;
+  fixedAmountHuman: number;
+  autoSwap: boolean;
+}): Promise<{ lines: string[] }> {
+  const { chainId, stableToken, sizeMode, balancePercent, fixedAmountHuman, autoSwap } = params;
+  const wrapped = CHAINS[chainId].wrapped;
+  const stableMeta = await getTokenMeta(chainId, stableToken);
+  const { getEffectiveDepositBalance } = await import('./wrap.js');
+  const { parsePercentOfBalance } = await import('./tokens.js');
+
+  const stableBal = (await getEffectiveDepositBalance(chainId, stableToken)).erc20;
+  const ethEff = await getEffectiveDepositBalance(chainId, wrapped);
+  let ethPx = (await getTokenPriceUsd(chainId, wrapped)) ?? 0;
+
+  // Desired stable raw amount
+  let need = 0n;
+  if (sizeMode === 'fixed') {
+    need = humanToRaw(fixedAmountHuman, stableMeta.decimals);
+    // If fixed is tiny vs eth wealth (user likely means ~fixed ETH not fixed USDG),
+    // also consider eth-budget conversion as the size.
+    if (ethEff.effective > 0n && ethPx > 0) {
+      const ethBudget = humanToRaw(fixedAmountHuman, 18);
+      const cap = ethBudget > ethEff.effective ? ethEff.effective : ethBudget;
+      const asStable = ethWeiToStableRaw(cap, ethPx, stableMeta.decimals);
+      // Only lift target when fixed looks like an ETH size (e.g. 0.05–2) not $50 USDG
+      if (fixedAmountHuman > 0 && fixedAmountHuman <= 5 && asStable > need) {
+        need = asStable;
+      }
+    }
+  } else {
+    // percent of stable if any; else percent of ETH converted to stable
+    if (stableBal > 0n) {
+      need = parsePercentOfBalance(stableBal, balancePercent);
+    }
+    if (ethEff.effective > 0n) {
+      if (ethPx <= 0) {
+        // still try swap path later with pool pricing inside ensureStableFromEth
+        ethPx = 2000; // provisional floor so we set a non-zero target; real price in swap step
+      }
+      const ethBudget = parsePercentOfBalance(ethEff.effective, balancePercent);
+      const asStable = ethWeiToStableRaw(ethBudget, ethPx, stableMeta.decimals);
+      if (asStable > need) need = asStable;
+    }
+  }
+
+  if (need <= 0n) {
+    if (stableBal > 0n) return { lines: [] };
+    throw new Error(
+      `No ${stableMeta.symbol} and no ${CHAINS[chainId].nativeSymbol}/WETH to fund it. ` +
+        `Fund wallet or pick a WETH pool.`,
     );
   }
 
-  return { swapped: true, lines, hash: r.hash };
+  if (stableBal >= need) {
+    return { lines: [] };
+  }
+
+  // Short of stable
+  if (!autoSwap) {
+    throw new Error(
+      `Pool needs ${stableMeta.symbol} but balance is ${formatUnits(stableBal, stableMeta.decimals)}. ` +
+        `You have ${formatUnits(ethEff.effective, 18)} ETH/WETH — turn ON "Mint→${stableMeta.symbol}" in /settings ` +
+        `to auto-swap, or buy ${stableMeta.symbol} first.`,
+    );
+  }
+
+  if (ethEff.effective <= 0n) {
+    throw new Error(
+      `Need ${formatUnits(need - stableBal, stableMeta.decimals)} more ${stableMeta.symbol} ` +
+        `and no ETH/WETH available to swap.`,
+    );
+  }
+
+  const prep = await ensureStableFromEth({
+    chainId,
+    stableToken,
+    needAmount: need,
+  });
+  return { lines: prep.lines };
 }
 
 /** Chain stable used for auto-swap (USDG preferred on Robinhood, else USDC) */

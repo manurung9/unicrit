@@ -1222,17 +1222,90 @@ export function decodeV4PositionInfo(info: bigint): {
   };
 }
 
+/**
+ * Discover v4 PositionManager NFTs for the hot wallet.
+ *
+ * POSM is ERC-721 but NOT enumerable (no tokenOfOwnerByIndex).
+ * Alchemy `alchemy_getNFTs` also fails on Robinhood (network UNRECOGNIZED).
+ *
+ * Strategy:
+ * 1) ledger token ids (open + closed — re-check owner)
+ * 2) Transfer logs to owner (works on eth_getLogs RPCs)
+ * 3) if balanceOf still short: reverse-scan nextTokenId with ownerOf
+ */
 async function discoverV4TokenIds(chainId: SupportedChainId): Promise<bigint[]> {
   const owner = getHotWalletAddress();
   const posm = CHAINS[chainId].v4PositionManager;
   const ids = new Set<string>();
+  const client = getPublicClient(chainId);
+  const ownerLc = owner.toLowerCase();
 
-  // From our ledger
-  for (const id of listTrackedTokenIds(chainId, 'open')) {
+  // 1) All ledger ids (mint path records these; closed may still be open on-chain)
+  for (const id of listTrackedTokenIds(chainId, 'all')) {
     ids.add(id);
   }
 
-  // Alchemy NFT discovery
+  let bal = 0n;
+  try {
+    bal = (await client.readContract({
+      address: posm,
+      abi: v4PositionManagerAbi,
+      functionName: 'balanceOf',
+      args: [owner],
+    })) as bigint;
+  } catch (e) {
+    console.warn('[v4] balanceOf failed', e instanceof Error ? e.message : e);
+  }
+
+  // 2) Transfer logs → this wallet (primary discovery when not Alchemy-enumerable)
+  if (bal > 0n || ids.size === 0) {
+    try {
+      const transferEvent = {
+        type: 'event',
+        name: 'Transfer',
+        inputs: [
+          { name: 'from', type: 'address', indexed: true },
+          { name: 'to', type: 'address', indexed: true },
+          { name: 'tokenId', type: 'uint256', indexed: true },
+        ],
+      } as const;
+
+      // Chunk from recent history backward so large chains don't blow the RPC
+      const latest = await client.getBlockNumber();
+      const chunk = 40_000n;
+      const maxChunks = 8; // ~320k blocks
+      for (let i = 0; i < maxChunks; i++) {
+        const toBlock = latest - chunk * BigInt(i);
+        if (toBlock < 0n) break;
+        const fromBlock = toBlock >= chunk - 1n ? toBlock - chunk + 1n : 0n;
+        try {
+          const logs = await client.getLogs({
+            address: posm,
+            event: transferEvent,
+            args: { to: owner },
+            fromBlock,
+            toBlock,
+          });
+          for (const log of logs) {
+            const tid = log.args.tokenId;
+            if (tid != null) ids.add(tid.toString());
+          }
+        } catch (e) {
+          console.warn(
+            `[v4] getLogs chunk ${fromBlock}-${toBlock}`,
+            e instanceof Error ? e.message.slice(0, 120) : e,
+          );
+        }
+        if (fromBlock === 0n) break;
+        // Early exit if we already have enough candidates (≥ balance)
+        if (bal > 0n && BigInt(ids.size) >= bal + 5n) break;
+      }
+    } catch (e) {
+      console.warn('[v4] Transfer log discover failed', e instanceof Error ? e.message : e);
+    }
+  }
+
+  // 3) Alchemy NFT API (works on mainnet/BSC Alchemy; not Robinhood)
   const rpc = config.rpc[chainId];
   if (rpc.includes('alchemy.com') || rpc.includes('g.alchemy.com')) {
     try {
@@ -1254,7 +1327,12 @@ async function discoverV4TokenIds(chainId: SupportedChainId): Promise<bigint[]> 
       });
       const j = (await res.json()) as {
         result?: { ownedNfts?: { id?: { tokenId?: string }; tokenId?: string }[] };
+        error?: { message?: string };
       };
+      if (j.error?.message) {
+        // Robinhood: "Specified network [UNRECOGNIZED] not found"
+        console.warn('[v4] alchemy_getNFTs', j.error.message.slice(0, 100));
+      }
       for (const nft of j.result?.ownedNfts ?? []) {
         const raw = nft.id?.tokenId ?? nft.tokenId;
         if (raw) ids.add(BigInt(raw).toString());
@@ -1264,8 +1342,66 @@ async function discoverV4TokenIds(chainId: SupportedChainId): Promise<bigint[]> 
     }
   }
 
-  // Verify ownership
-  const client = getPublicClient(chainId);
+  // 4) Reverse-scan nextTokenId if still short of balanceOf
+  if (bal > 0n) {
+    // Count how many candidates we can already prove owned after verify — do after scan if needed
+    let nextId = 0n;
+    try {
+      nextId = (await client.readContract({
+        address: posm,
+        abi: v4PositionManagerAbi,
+        functionName: 'nextTokenId',
+      })) as bigint;
+    } catch {
+      nextId = 0n;
+    }
+    if (nextId > 1n) {
+      // Pre-count owned among candidates
+      let knownOwned = 0;
+      for (const idStr of ids) {
+        try {
+          const o = await client.readContract({
+            address: posm,
+            abi: v4PositionManagerAbi,
+            functionName: 'ownerOf',
+            args: [BigInt(idStr)],
+          });
+          if ((o as string).toLowerCase() === ownerLc) knownOwned++;
+        } catch {
+          /* */
+        }
+      }
+      if (BigInt(knownOwned) < bal) {
+        const maxScan = 3_000n;
+        let scanned = 0n;
+        for (let id = nextId - 1n; id > 0n && scanned < maxScan; id--, scanned++) {
+          if (ids.has(id.toString())) continue;
+          try {
+            const o = await client.readContract({
+              address: posm,
+              abi: v4PositionManagerAbi,
+              functionName: 'ownerOf',
+              args: [id],
+            });
+            if ((o as string).toLowerCase() === ownerLc) {
+              ids.add(id.toString());
+              knownOwned++;
+              if (BigInt(knownOwned) >= bal) break;
+            }
+          } catch {
+            /* not minted / burned */
+          }
+        }
+        if (BigInt(knownOwned) < bal) {
+          console.warn(
+            `[v4] discover incomplete: balanceOf=${bal} found=${knownOwned} (scanned ${scanned})`,
+          );
+        }
+      }
+    }
+  }
+
+  // Verify ownership (final)
   const owned: bigint[] = [];
   for (const idStr of ids) {
     try {
@@ -1276,11 +1412,14 @@ async function discoverV4TokenIds(chainId: SupportedChainId): Promise<bigint[]> 
         functionName: 'ownerOf',
         args: [id],
       });
-      if (o.toLowerCase() === owner.toLowerCase()) owned.push(id);
+      if ((o as string).toLowerCase() === ownerLc) owned.push(id);
     } catch {
       /* burned or invalid */
     }
   }
+  console.log(
+    `[v4] discover chain=${chainId} balanceOf=${bal} candidates=${ids.size} owned=${owned.length}`,
+  );
   return owned;
 }
 
@@ -1742,6 +1881,86 @@ export async function closeV4Position(
     token1: pos.token1,
     symbol0: pos.symbol0,
     symbol1: pos.symbol1,
+  };
+}
+
+/**
+ * Claim unclaimed fees only (keep liquidity / NFT).
+ * Uses DECREASE(0) + TAKE_PAIR unlock path.
+ */
+export async function claimV4Fees(
+  chainId: SupportedChainId,
+  tokenId: bigint,
+): Promise<{
+  hash: Hash;
+  tokenId: bigint;
+  feesUsd: number;
+  fees0: bigint;
+  fees1: bigint;
+  symbol0: string;
+  symbol1: string;
+  amount0Human: number;
+  amount1Human: number;
+  txLink: string;
+}> {
+  const pos = await getV4Position(chainId, tokenId);
+  if (!pos || !pos.poolKey) throw new Error(`v4 position #${tokenId} not found`);
+
+  const fees0 = pos.tokensOwed0;
+  const fees1 = pos.tokensOwed1;
+  if (fees0 === 0n && fees1 === 0n) {
+    throw new Error(`No unclaimed fees on #${tokenId}`);
+  }
+
+  const client = getPublicClient(chainId);
+  const wallet = getWalletClient(chainId);
+  const posm = CHAINS[chainId].v4PositionManager;
+  const recipient = getHotWalletAddress();
+  const c0 = pos.poolKey.currency0;
+  const c1 = pos.poolKey.currency1;
+  const deadline = BigInt(Math.floor(Date.now() / 1000) + 1800);
+
+  const data = encodeCollectFeesUnlockData({
+    tokenId,
+    currency0: c0,
+    currency1: c1,
+    recipient,
+  });
+
+  console.log(
+    `[claim v4] #${tokenId} fees0=${fees0} fees1=${fees1} estUsd=${pos.unclaimedFeesUsd}`,
+  );
+
+  await client.simulateContract({
+    address: posm,
+    abi: v4PositionManagerAbi,
+    functionName: 'modifyLiquidities',
+    args: [data, deadline],
+    account: recipient,
+  });
+
+  const hash = await wallet.writeContract({
+    address: posm,
+    abi: v4PositionManagerAbi,
+    functionName: 'modifyLiquidities',
+    args: [data, deadline],
+    account: wallet.account!,
+    chain: wallet.chain,
+    gas: 700_000n,
+  });
+  await client.waitForTransactionReceipt({ hash });
+
+  return {
+    hash,
+    tokenId,
+    feesUsd: pos.unclaimedFeesUsd,
+    fees0,
+    fees1,
+    symbol0: pos.symbol0,
+    symbol1: pos.symbol1,
+    amount0Human: humanToFloat(fees0, pos.decimals0),
+    amount1Human: humanToFloat(fees1, pos.decimals1),
+    txLink: txUrl(chainId, hash),
   };
 }
 

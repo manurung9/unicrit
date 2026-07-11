@@ -294,3 +294,86 @@ export async function closePosition(
     symbol1: pos.symbol1,
   };
 }
+
+export type ClaimFeesResult = {
+  protocol: 'v3' | 'v4';
+  hash: Hash;
+  tokenId: bigint;
+  feesUsd: number;
+  amount0Human: number;
+  amount1Human: number;
+  symbol0: string;
+  symbol1: string;
+  txLink: string;
+};
+
+/**
+ * Collect unclaimed fees only (position stays open).
+ * v3: NPM collect · v4: POSM decrease(0)+take
+ */
+export async function claimFees(
+  chainId: SupportedChainId,
+  tokenId: bigint,
+  protocol: 'v3' | 'v4' = 'v3',
+): Promise<ClaimFeesResult> {
+  if (protocol === 'v4') {
+    const { claimV4Fees } = await import('./v4.js');
+    const r = await claimV4Fees(chainId, tokenId);
+    return {
+      protocol: 'v4',
+      hash: r.hash,
+      tokenId: r.tokenId,
+      feesUsd: r.feesUsd,
+      amount0Human: r.amount0Human,
+      amount1Human: r.amount1Human,
+      symbol0: r.symbol0,
+      symbol1: r.symbol1,
+      txLink: r.txLink,
+    };
+  }
+
+  const pos = await getPosition(chainId, tokenId);
+  if (!pos) throw new Error(`Position #${tokenId} not found or empty`);
+  if (pos.tokensOwed0 === 0n && pos.tokensOwed1 === 0n) {
+    throw new Error(`No unclaimed fees on #${tokenId}`);
+  }
+
+  const npm = CHAINS[chainId].npm;
+  const recipient = getHotWalletAddress();
+  const client = getPublicClient(chainId);
+  const wallet = getWalletClient(chainId);
+
+  console.log(
+    `[claim v3] #${tokenId} owed0=${pos.tokensOwed0} owed1=${pos.tokensOwed1} estUsd=${pos.unclaimedFeesUsd}`,
+  );
+
+  const hash = await wallet.writeContract({
+    address: npm,
+    abi: npmAbi,
+    functionName: 'collect',
+    args: [
+      {
+        tokenId,
+        recipient,
+        amount0Max: MAX_UINT128,
+        amount1Max: MAX_UINT128,
+      },
+    ],
+    account: wallet.account!,
+    chain: wallet.chain,
+    gas: 400_000n,
+  });
+  await client.waitForTransactionReceipt({ hash });
+
+  return {
+    protocol: 'v3',
+    hash,
+    tokenId,
+    feesUsd: pos.unclaimedFeesUsd,
+    amount0Human: humanToFloat(pos.tokensOwed0, pos.decimals0),
+    amount1Human: humanToFloat(pos.tokensOwed1, pos.decimals1),
+    symbol0: pos.symbol0,
+    symbol1: pos.symbol1,
+    txLink: txUrl(chainId, hash),
+  };
+}

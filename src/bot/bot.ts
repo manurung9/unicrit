@@ -17,7 +17,7 @@ import { getHotWalletAddress } from '../chain/clients.js';
 import { listPoolsForToken, MIN_POOL_TVL_USD } from '../chain/pools.js';
 import { describeMintPreview, mintSingleSided } from '../chain/mint.js';
 import { formatPositionLine, listPositions } from '../chain/positions.js';
-import { closePosition } from '../chain/close.js';
+import { claimFees, closePosition } from '../chain/close.js';
 import { formatCompactRange, uniswapPositionUrl } from '../chain/prices.js';
 import {
   formatUnits,
@@ -647,61 +647,32 @@ export function createBot(): Bot {
       '⏳ Minting position…\n_(wrap / ETH→stable auto if enabled)_',
       { parse_mode: 'Markdown' },
     );
+    const prepLines: string[] = [];
     try {
       const selected = s.selectedPool;
       const prefs = getUserPrefs(ctx.from!.id);
-      const prepLines: string[] = [];
 
-      // Auto ETH/WETH → USDG/USDC when deposit is stable and we don't have enough
-      if (prefs.autoSwapEthToStable) {
-        const { isStableToken, ensureStableFromEth } = await import('../chain/swap.js');
-        const { resolveDepositAmount, humanToRaw } = await import('../chain/tokens.js');
+      // Auto ETH/WETH → USDG/USDC when deposit is stable (hard-fail if short & can't fund)
+      {
+        const { isStableToken, prepareStableDepositForMint } = await import('../chain/swap.js');
         if (isStableToken(s.chainId, s.depositToken)) {
-          const wrapped = CHAINS[s.chainId].wrapped;
-          const depMeta0 = await getTokenMeta(s.chainId, s.depositToken);
-          const stableBal = (await getEffectiveDepositBalance(s.chainId, s.depositToken)).erc20;
-          const ethEff = await getEffectiveDepositBalance(s.chainId, wrapped);
-          const ethPx = (await getTokenPriceUsd(s.chainId, wrapped)) ?? 0;
-
-          let target = 0n;
-          if (prefs.sizeMode === 'fixed') {
-            // Fixed amount is in deposit-token units (USDG)
-            target = humanToRaw(prefs.fixedAmountHuman, depMeta0.decimals);
-            // If user meant fixed ETH but deposit is stable, fund ~fixed ETH worth of stable
-            // Prefer fixed as stable units; if zero bal and eth available, convert eth→stable for target
-          } else if (stableBal > 0n) {
-            target = parsePercentOfBalance(stableBal, s.balancePercent);
+          try {
+            const prep = await prepareStableDepositForMint({
+              chainId: s.chainId,
+              stableToken: s.depositToken,
+              sizeMode: s.sizeMode,
+              balancePercent: s.balancePercent,
+              fixedAmountHuman: s.fixedAmountHuman,
+              autoSwap: prefs.autoSwapEthToStable,
+            });
+            prepLines.push(...prep.lines);
+          } catch (e) {
+            const msg = e instanceof Error ? e.message : String(e);
+            console.warn('[mint auto stable]', msg);
+            // Fail mint early with clear reason (do not attempt 0-balance mint)
+            await ctx.reply(`❌ Can't fund stable deposit:\n${msg.slice(0, 500)}`);
+            return;
           }
-          if (ethPx > 0 && ethEff.effective > 0n) {
-            let ethBudget: bigint;
-            if (prefs.sizeMode === 'fixed') {
-              // Use fixed ETH amount as eth budget for stable buy when short
-              ethBudget = humanToRaw(prefs.fixedAmountHuman, 18);
-              if (ethBudget > ethEff.effective) ethBudget = ethEff.effective;
-            } else {
-              ethBudget = parsePercentOfBalance(ethEff.effective, s.balancePercent);
-            }
-            const fromEth = BigInt(
-              Math.floor(humanToFloat(ethBudget, 18) * ethPx * 10 ** depMeta0.decimals),
-            );
-            if (fromEth > target) target = fromEth;
-          }
-
-          if (target > stableBal && target > 0n) {
-            try {
-              const prep = await ensureStableFromEth({
-                chainId: s.chainId,
-                stableToken: s.depositToken,
-                needAmount: target,
-              });
-              prepLines.push(...prep.lines);
-            } catch (e) {
-              const msg = e instanceof Error ? e.message : String(e);
-              prepLines.push(`ETH→stable skip: ${msg.slice(0, 160)}`);
-              console.warn('[mint auto stable]', msg);
-            }
-          }
-          void resolveDepositAmount;
         }
       }
 
@@ -793,7 +764,9 @@ export function createBot(): Bot {
       const msg = e instanceof Error ? e.message : String(e);
       console.error('[mint failed]', msg);
       if (e instanceof Error && e.stack) console.error(e.stack);
-      await ctx.reply(`Mint failed:\n${msg.slice(0, 500)}`);
+      const prepHint =
+        prepLines.length > 0 ? `\n\nPrep:\n${prepLines.join('\n').slice(0, 300)}` : '';
+      await ctx.reply(`Mint failed:\n${msg.slice(0, 450)}${prepHint}`);
     }
   });
 
@@ -893,6 +866,41 @@ export function createBot(): Bot {
       await ctx.editMessageText('Close cancelled.');
     } catch {
       /* ignore */
+    }
+  });
+
+  // Claim fees only (position stays open)
+  bot.callbackQuery(/^claim:(v3|v4):(\d+)$/, async (ctx) => {
+    if (!(await requireAuth(ctx))) return;
+    const s = syncSessionFromPrefs(ctx.from!.id);
+    const protocol = ctx.match![1] as 'v3' | 'v4';
+    const tokenId = BigInt(ctx.match![2]!);
+    await ctx.answerCallbackQuery({ text: 'Claiming fees…' });
+    try {
+      await ctx.reply(`⏳ Claiming fees on #${tokenId} [${protocol}]…`);
+      const result = await claimFees(s.chainId, tokenId, protocol);
+      if (result.feesUsd > 0 || result.amount0Human > 0 || result.amount1Human > 0) {
+        recordLedger({
+          chainId: s.chainId,
+          tokenId: tokenId.toString(),
+          kind: 'fee_claim',
+          usd: result.feesUsd,
+          amountHuman: result.amount0Human + result.amount1Human,
+          txHash: result.hash,
+        });
+      }
+      await ctx.reply(
+        `✅ Claimed fees #${tokenId} [${protocol}]\n` +
+          `~${result.amount0Human.toFixed(6)} ${result.symbol0} + ` +
+          `${result.amount1Human.toFixed(6)} ${result.symbol1}\n` +
+          `~${formatUsd(result.feesUsd)}\n` +
+          `tx: ${result.txLink}`,
+        { link_preview_options: { is_disabled: true } },
+      );
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      console.error('[claim failed]', msg);
+      await ctx.reply(`Claim failed:\n${msg.slice(0, 500)}`);
     }
   });
 
@@ -1365,7 +1373,7 @@ async function handleList(ctx: Context, edit = false): Promise<void> {
 
     const kb = new InlineKeyboard();
     kb.text('🔄 Refresh', 'list:refresh').row();
-    for (const p of positions.slice(0, 20)) {
+    for (const p of positions.slice(0, 15)) {
       const name =
         !['WETH', 'WBNB', 'USDC', 'USDG'].includes(p.symbol0.toUpperCase())
           ? p.symbol0
@@ -1373,6 +1381,10 @@ async function handleList(ctx: Context, edit = false): Promise<void> {
             ? p.symbol1
             : `#${p.tokenId}`;
       const ver = p.protocol === 'v4' ? 'v4' : 'v3';
+      const hasFees = p.unclaimedFeesUsd > 0.0001 || p.tokensOwed0 > 0n || p.tokensOwed1 > 0n;
+      if (hasFees) {
+        kb.text(`💰 Claim ${name} #${p.tokenId}`, `claim:${ver}:${p.tokenId}`);
+      }
       kb.text(`🗑 Close ${name} #${p.tokenId} [${ver}]`, `close:${ver}:${p.tokenId}`).row();
     }
 
