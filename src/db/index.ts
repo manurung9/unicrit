@@ -6,12 +6,24 @@ export type LedgerKind = 'deposit' | 'withdrawal' | 'fee_claim';
 
 export type DepositMode = 'auto' | 'wrapped' | 'stable';
 
+/** After close: where to auto-swap recovered tokens */
+export type CloseSwapTarget = 'off' | 'eth' | 'usdg';
+
 export type UserPrefs = {
   chainId: SupportedChainId;
   widthPercent: RangePreset;
   balancePercent: number;
   /** auto = WETH if in pool else stable; wrapped = WETH/WBNB; stable = USDG/USDC */
   depositMode: DepositMode;
+  /**
+   * After close auto-swap:
+   * - off: leave tokens as received
+   * - eth: memes → ETH + any USDG/USDC → ETH
+   * - usdg: memes → USDG/USDC (stable left alone, WETH left alone)
+   */
+  closeSwapTarget: CloseSwapTarget;
+  /** Before mint: if deposit is USDG/USDC and short, swap ETH/WETH → stable */
+  autoSwapEthToStable: boolean;
 };
 
 type PositionRow = {
@@ -28,6 +40,8 @@ type PositionRow = {
   closed_at: number | null;
   /** optional display name / symbol for list */
   label?: string | null;
+  /** uniswap version */
+  protocol?: 'v3' | 'v4';
 };
 
 type LedgerRow = {
@@ -73,11 +87,33 @@ export const DEFAULT_PREFS: UserPrefs = {
   widthPercent: 20,
   balancePercent: 50,
   depositMode: 'auto',
+  closeSwapTarget: 'eth',
+  autoSwapEthToStable: true,
 };
 
 function parseDepositMode(v: unknown): DepositMode {
   if (v === 'wrapped' || v === 'stable' || v === 'auto') return v;
   return 'auto';
+}
+
+function parseBool(v: unknown, fallback: boolean): boolean {
+  if (typeof v === 'boolean') return v;
+  return fallback;
+}
+
+function parseCloseSwapTarget(p: Partial<UserPrefs> | undefined): CloseSwapTarget {
+  if (!p) return 'eth';
+  // New field
+  if (p.closeSwapTarget === 'off' || p.closeSwapTarget === 'eth' || p.closeSwapTarget === 'usdg') {
+    return p.closeSwapTarget;
+  }
+  // Migrate legacy boolean
+  if ('autoSwapToEthOnClose' in p) {
+    return parseBool((p as { autoSwapToEthOnClose?: boolean }).autoSwapToEthOnClose, true)
+      ? 'eth'
+      : 'off';
+  }
+  return 'eth';
 }
 
 export function getUserPrefs(telegramUserId: number): UserPrefs {
@@ -94,6 +130,8 @@ export function getUserPrefs(telegramUserId: number): UserPrefs {
         ? p.balancePercent
         : 50,
     depositMode: parseDepositMode(p.depositMode),
+    closeSwapTarget: parseCloseSwapTarget(p),
+    autoSwapEthToStable: parseBool(p.autoSwapEthToStable, true),
   };
 }
 
@@ -147,10 +185,14 @@ export function recordOpenPosition(row: {
   fee: number;
   tickLower: number;
   tickUpper: number;
+  protocol?: 'v3' | 'v4';
 }): void {
   const s = load();
   const existing = s.positions.find(
-    (p) => p.chain_id === row.chainId && p.token_id === row.tokenId,
+    (p) =>
+      p.chain_id === row.chainId &&
+      p.token_id === row.tokenId &&
+      (p.protocol ?? 'v3') === (row.protocol ?? 'v3'),
   );
   if (existing) {
     existing.status = 'open';
@@ -158,6 +200,7 @@ export function recordOpenPosition(row: {
     existing.pool_address = row.poolAddress;
     existing.tick_lower = row.tickLower;
     existing.tick_upper = row.tickUpper;
+    existing.protocol = row.protocol ?? 'v3';
   } else {
     s.positions.push({
       token_id: row.tokenId,
@@ -171,9 +214,19 @@ export function recordOpenPosition(row: {
       status: 'open',
       opened_at: Date.now(),
       closed_at: null,
+      protocol: row.protocol ?? 'v3',
     });
   }
   persist();
+}
+
+export function getPositionProtocol(
+  chainId: SupportedChainId,
+  tokenId: string,
+): 'v3' | 'v4' {
+  const s = load();
+  const row = s.positions.find((p) => p.chain_id === chainId && p.token_id === tokenId);
+  return row?.protocol === 'v4' ? 'v4' : 'v3';
 }
 
 export function recordLedger(entry: {

@@ -15,9 +15,14 @@ import {
 import { computePositionPnl } from '../pnl/compute.js';
 import { getPositionOpenedAt } from '../db/index.js';
 
+import type { ProtocolVersion } from '../config.js';
+import type { V4PoolKey } from './v4.js';
+import type { Hex } from 'viem';
+
 export type OnChainPosition = {
   tokenId: bigint;
   chainId: SupportedChainId;
+  protocol: ProtocolVersion;
   token0: Address;
   token1: Address;
   fee: number;
@@ -34,11 +39,14 @@ export type OnChainPosition = {
   amount1: bigint;
   inRange: boolean;
   currentTick: number;
-  poolAddress: Address | null;
+  poolAddress: Address | string | null;
   valueUsd: number;
   unclaimedFeesUsd: number;
   amount0Human: number;
   amount1Human: number;
+  /** v4 only */
+  poolKey?: V4PoolKey;
+  poolId?: Hex;
 };
 
 export async function listNpmTokenIds(chainId: SupportedChainId): Promise<bigint[]> {
@@ -148,6 +156,7 @@ export async function getPosition(
   return {
     tokenId,
     chainId,
+    protocol: 'v3',
     token0,
     token1,
     fee,
@@ -173,12 +182,20 @@ export async function getPosition(
 }
 
 export async function listPositions(chainId: SupportedChainId): Promise<OnChainPosition[]> {
-  const ids = await listNpmTokenIds(chainId);
+  const { listV4Positions } = await import('./v4.js');
+  const [v3Ids, v4] = await Promise.all([
+    listNpmTokenIds(chainId),
+    listV4Positions(chainId).catch((e) => {
+      console.warn('[list] v4 failed', e instanceof Error ? e.message : e);
+      return [] as OnChainPosition[];
+    }),
+  ]);
   const out: OnChainPosition[] = [];
-  for (const id of ids) {
+  for (const id of v3Ids) {
     const p = await getPosition(chainId, id);
     if (p) out.push(p);
   }
+  out.push(...v4);
   return out;
 }
 
@@ -195,7 +212,7 @@ function displayName(p: OnChainPosition): string {
  * CashDog | Age: 2h | Val: E 0.0096 | Unclaimed: E 0.0000 | PnL: -12.50% | 🟢 IN | Range: …
  */
 export async function formatPositionLine(p: OnChainPosition): Promise<string> {
-  const name = displayName(p);
+  const name = `${displayName(p)}${p.protocol === 'v4' ? ' [v4]' : ''}`;
   const opened = getPositionOpenedAt(p.chainId, p.tokenId.toString());
   const age = formatAge(opened);
   const pnl = await computePositionPnl(p.chainId, p.tokenId, p);
@@ -253,7 +270,7 @@ export async function formatPositionLine(p: OnChainPosition): Promise<string> {
     currentTick: p.currentTick,
   });
 
-  const link = uniswapPositionUrl(p.chainId, p.tokenId);
+  const link = uniswapPositionUrl(p.chainId, p.tokenId, p.protocol);
 
   // Attach corrected valueUsd for portfolio totals via side-effect-free return
   // (caller should use recomputed values — we patch object for list totals)

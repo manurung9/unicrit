@@ -55,6 +55,9 @@ const swapRouter02Abi = [
 
 const ZERO = '0x0000000000000000000000000000000000000000';
 
+/** Default 15% — meme pools move a lot between preview and send */
+export const DEFAULT_SWAP_SLIPPAGE_BPS = 1500;
+
 export type SwapPreview = {
   tokenIn: Address;
   symbol: string;
@@ -64,10 +67,12 @@ export type SwapPreview = {
   valueUsd: number;
   fee: number;
   poolAddress: Address;
-  estimatedOutHuman?: number;
+  estimatedOut: bigint;
+  estimatedOutHuman: number;
+  amountOutMinimum: bigint;
+  slippageBps: number;
 };
 
-/** Find deepest Uniswap v3 pool between token and WETH/WBNB */
 export async function findBestPoolToWrapped(
   chainId: SupportedChainId,
   token: Address,
@@ -91,6 +96,7 @@ export async function findBestPoolToWrapped(
         abi: poolAbi,
         functionName: 'liquidity',
       });
+      if (liq === 0n) continue;
       if (!best || liq > best.liquidity) {
         best = { pool: pool as Address, fee, liquidity: liq as bigint };
       }
@@ -99,6 +105,82 @@ export async function findBestPoolToWrapped(
     }
   }
   return best;
+}
+
+/** All liquid pools token↔wrapped, deepest first */
+export async function listPoolsToWrapped(
+  chainId: SupportedChainId,
+  token: Address,
+): Promise<{ pool: Address; fee: number; liquidity: bigint }[]> {
+  const client = getPublicClient(chainId);
+  const factory = CHAINS[chainId].factory;
+  const wrapped = CHAINS[chainId].wrapped;
+  const out: { pool: Address; fee: number; liquidity: bigint }[] = [];
+
+  for (const fee of FEE_TIERS) {
+    try {
+      const pool = await client.readContract({
+        address: factory,
+        abi: factoryAbi,
+        functionName: 'getPool',
+        args: [token, wrapped, fee],
+      });
+      if (!pool || pool.toLowerCase() === ZERO) continue;
+      const liq = await client.readContract({
+        address: pool as Address,
+        abi: poolAbi,
+        functionName: 'liquidity',
+      });
+      if ((liq as bigint) > 0n) {
+        out.push({ pool: pool as Address, fee, liquidity: liq as bigint });
+      }
+    } catch {
+      /* skip */
+    }
+  }
+  out.sort((a, b) => (a.liquidity < b.liquidity ? 1 : -1));
+  return out;
+}
+
+/**
+ * Rough amountOut from slot0 (no tick-crossing). Good enough for minOut floor.
+ */
+export async function estimateAmountOut(
+  chainId: SupportedChainId,
+  poolAddress: Address,
+  tokenIn: Address,
+  amountIn: bigint,
+  decimalsIn: number,
+  decimalsOut: number,
+): Promise<bigint> {
+  const client = getPublicClient(chainId);
+  const [token0, slot0] = await Promise.all([
+    client.readContract({ address: poolAddress, abi: poolAbi, functionName: 'token0' }),
+    client.readContract({ address: poolAddress, abi: poolAbi, functionName: 'slot0' }),
+  ]);
+  const sqrtPriceX96 = slot0[0] as bigint;
+  if (sqrtPriceX96 === 0n || amountIn === 0n) return 0n;
+
+  // price = (sqrtP / 2^96)^2 = token1 per token0 (raw)
+  // use float carefully for estimate only
+  const sqrtP = Number(sqrtPriceX96) / 2 ** 96;
+  if (!Number.isFinite(sqrtP) || sqrtP <= 0) return 0n;
+  const price1Per0 = sqrtP * sqrtP;
+
+  const zeroForOne = tokenIn.toLowerCase() === (token0 as string).toLowerCase();
+  const amountInHuman = Number(amountIn) / 10 ** decimalsIn;
+  let outHuman: number;
+  if (zeroForOne) {
+    // selling token0 → get token1
+    outHuman = amountInHuman * price1Per0;
+  } else {
+    // selling token1 → get token0
+    outHuman = amountInHuman / price1Per0;
+  }
+  if (!Number.isFinite(outHuman) || outHuman <= 0) return 0n;
+  // apply ~pool fee already small; leave for slippage param
+  const raw = BigInt(Math.floor(outHuman * 10 ** decimalsOut));
+  return raw > 0n ? raw : 0n;
 }
 
 async function ensureAllowance(
@@ -132,6 +214,7 @@ export async function previewSwapToNative(
   chainId: SupportedChainId,
   token: Address,
   amountIn?: bigint,
+  slippageBps = DEFAULT_SWAP_SLIPPAGE_BPS,
 ): Promise<SwapPreview> {
   const meta = await getTokenMeta(chainId, token);
   const client = getPublicClient(chainId);
@@ -146,9 +229,26 @@ export async function previewSwapToNative(
   if (amt <= 0n) throw new Error(`No balance of ${meta.symbol}`);
 
   const pool = await findBestPoolToWrapped(chainId, token);
-  if (!pool || pool.liquidity === 0n) {
-    throw new Error(`No Uniswap v3 pool ${meta.symbol}→${CHAINS[chainId].wrappedSymbol}`);
+  if (!pool) {
+    throw new Error(
+      `No Uniswap v3 pool ${meta.symbol}→${CHAINS[chainId].wrappedSymbol}. ` +
+        `Only v3 SwapRouter02 is supported for /tokens swaps (not v4-only pairs).`,
+    );
   }
+
+  const estimatedOut = await estimateAmountOut(
+    chainId,
+    pool.pool,
+    token,
+    amt,
+    meta.decimals,
+    18,
+  );
+  // minOut with slippage; floor at 0 if estimate failed
+  const amountOutMinimum =
+    estimatedOut > 0n
+      ? (estimatedOut * BigInt(10_000 - slippageBps)) / 10_000n
+      : 0n;
 
   const human = humanToFloat(amt, meta.decimals);
   const px = (await getTokenPriceUsd(chainId, token)) ?? 0;
@@ -162,19 +262,62 @@ export async function previewSwapToNative(
     valueUsd: human * px,
     fee: pool.fee,
     poolAddress: pool.pool,
+    estimatedOut,
+    estimatedOutHuman: humanToFloat(estimatedOut, 18),
+    amountOutMinimum,
+    slippageBps,
   };
+}
+
+async function tryExactInputSingle(params: {
+  chainId: SupportedChainId;
+  tokenIn: Address;
+  fee: number;
+  amountIn: bigint;
+  amountOutMinimum: bigint;
+  toRouter: boolean;
+}): Promise<{ ok: true } | { ok: false; error: string }> {
+  const client = getPublicClient(params.chainId);
+  const owner = getHotWalletAddress();
+  const router = CHAINS[params.chainId].swapRouter02;
+  const wrapped = CHAINS[params.chainId].wrapped;
+  try {
+    await client.simulateContract({
+      address: router,
+      abi: swapRouter02Abi,
+      functionName: 'exactInputSingle',
+      args: [
+        {
+          tokenIn: params.tokenIn,
+          tokenOut: wrapped,
+          fee: params.fee,
+          recipient: params.toRouter ? router : owner,
+          amountIn: params.amountIn,
+          amountOutMinimum: params.amountOutMinimum,
+          sqrtPriceLimitX96: 0n,
+        },
+      ],
+      account: owner,
+    });
+    return { ok: true };
+  } catch (e) {
+    const msg = e instanceof Error ? e.message : String(e);
+    return { ok: false, error: msg };
+  }
 }
 
 /**
  * Swap 100% of token → WETH/WBNB via SwapRouter02, then unwrap to native ETH/BNB.
+ * Retries: fee tiers, then lower minOut (down to 0) if price moved.
  */
 export async function swapTokenToNative(
   chainId: SupportedChainId,
   token: Address,
   amountIn?: bigint,
-  slippageBps = 300, // 3% default for thin meme pools
+  slippageBps = DEFAULT_SWAP_SLIPPAGE_BPS,
 ): Promise<{ hash: Hash; txLink: string; amountIn: bigint; symbol: string }> {
-  const preview = await previewSwapToNative(chainId, token, amountIn);
+  // Live balance — never trust stale session amounts
+  const preview = await previewSwapToNative(chainId, token, amountIn, slippageBps);
   const router = CHAINS[chainId].swapRouter02;
   const wrapped = CHAINS[chainId].wrapped;
   const owner = getHotWalletAddress();
@@ -183,137 +326,562 @@ export async function swapTokenToNative(
 
   await ensureAllowance(chainId, token, router, preview.amountIn);
 
-  // amountOutMinimum: 0 for simplicity on thin pools is dangerous;
-  // use 0 with user confirm, or rough min from USD if we had eth out estimate
-  const amountOutMinimum = 0n;
+  const pools = await listPoolsToWrapped(chainId, token);
+  if (!pools.length) {
+    throw new Error(`No liquid v3 pool for ${preview.symbol}→${CHAINS[chainId].wrappedSymbol}`);
+  }
 
-  const swapData = encodeFunctionData({
-    abi: swapRouter02Abi,
-    functionName: 'exactInputSingle',
-    args: [
-      {
-        tokenIn: token,
-        tokenOut: wrapped,
-        fee: preview.fee,
-        recipient: router, // keep WETH on router for unwrap
-        amountIn: preview.amountIn,
-        amountOutMinimum,
-        sqrtPriceLimitX96: 0n,
-      },
-    ],
-  });
+  // Try deepest pools first; minOut cascade: slippage → half → 0
+  const minOutLevels = [
+    preview.amountOutMinimum,
+    preview.amountOutMinimum / 2n,
+    0n,
+  ].filter((v, i, a) => a.indexOf(v) === i); // unique
 
-  const unwrapData = encodeFunctionData({
-    abi: swapRouter02Abi,
-    functionName: 'unwrapWETH9',
-    args: [0n, owner],
-  });
+  let chosenFee: number | null = null;
+  let chosenMin = 0n;
+  let lastErr = '';
 
-  // Simulate multicall
-  try {
-    await client.simulateContract({
-      address: router,
-      abi: swapRouter02Abi,
-      functionName: 'multicall',
-      args: [[swapData, unwrapData]],
-      account: owner,
-    });
-  } catch (e) {
-    // Fallback: swap to wallet then unwrap separately
-    console.warn('[swap] multicall sim failed, trying single swap to wallet', e);
-    await client.simulateContract({
-      address: router,
-      abi: swapRouter02Abi,
-      functionName: 'exactInputSingle',
-      args: [
-        {
-          tokenIn: token,
-          tokenOut: wrapped,
-          fee: preview.fee,
-          recipient: owner,
-          amountIn: preview.amountIn,
-          amountOutMinimum,
-          sqrtPriceLimitX96: 0n,
-        },
-      ],
-      account: owner,
-    });
-
-    const hash1 = await wallet.writeContract({
-      address: router,
-      abi: swapRouter02Abi,
-      functionName: 'exactInputSingle',
-      args: [
-        {
-          tokenIn: token,
-          tokenOut: wrapped,
-          fee: preview.fee,
-          recipient: owner,
-          amountIn: preview.amountIn,
-          amountOutMinimum,
-          sqrtPriceLimitX96: 0n,
-        },
-      ],
-      account: wallet.account!,
-      chain: wallet.chain,
-      gas: 500_000n,
-    });
-    await client.waitForTransactionReceipt({ hash: hash1 });
-
-    const wbal = await client.readContract({
-      address: wrapped,
-      abi: erc20Abi,
-      functionName: 'balanceOf',
-      args: [owner],
-    });
-    if (wbal > 0n) {
-      const hash2 = await wallet.writeContract({
-        address: wrapped,
-        abi: weth9Abi,
-        functionName: 'withdraw',
-        args: [wbal],
-        account: wallet.account!,
-        chain: wallet.chain,
+  for (const p of pools) {
+    for (const minOut of minOutLevels) {
+      // Prefer multicall path (swap to router + unwrap)
+      const swapData = encodeFunctionData({
+        abi: swapRouter02Abi,
+        functionName: 'exactInputSingle',
+        args: [
+          {
+            tokenIn: token,
+            tokenOut: wrapped,
+            fee: p.fee,
+            recipient: router,
+            amountIn: preview.amountIn,
+            amountOutMinimum: minOut,
+            sqrtPriceLimitX96: 0n,
+          },
+        ],
       });
-      await client.waitForTransactionReceipt({ hash: hash2 });
+      const unwrapData = encodeFunctionData({
+        abi: swapRouter02Abi,
+        functionName: 'unwrapWETH9',
+        args: [minOut, owner],
+      });
+      try {
+        await client.simulateContract({
+          address: router,
+          abi: swapRouter02Abi,
+          functionName: 'multicall',
+          args: [[swapData, unwrapData]],
+          account: owner,
+        });
+        chosenFee = p.fee;
+        chosenMin = minOut;
+        // execute multicall
+        const hash = await wallet.writeContract({
+          address: router,
+          abi: swapRouter02Abi,
+          functionName: 'multicall',
+          args: [[swapData, unwrapData]],
+          account: wallet.account!,
+          chain: wallet.chain,
+          gas: 700_000n,
+        });
+        const receipt = await client.waitForTransactionReceipt({ hash });
+        if (receipt.status !== 'success') {
+          throw new Error(`Swap tx reverted: ${hash}`);
+        }
+        console.log(
+          `[swap] ok multicall fee=${p.fee} minOut=${minOut} amtIn=${preview.amountIn}`,
+        );
+        return {
+          hash,
+          txLink: txUrl(chainId, hash),
+          amountIn: preview.amountIn,
+          symbol: preview.symbol,
+        };
+      } catch (e) {
+        lastErr = e instanceof Error ? e.message : String(e);
+        // try single swap to wallet
+        const single = await tryExactInputSingle({
+          chainId,
+          tokenIn: token,
+          fee: p.fee,
+          amountIn: preview.amountIn,
+          amountOutMinimum: minOut,
+          toRouter: false,
+        });
+        if (single.ok) {
+          chosenFee = p.fee;
+          chosenMin = minOut;
+          const hash1 = await wallet.writeContract({
+            address: router,
+            abi: swapRouter02Abi,
+            functionName: 'exactInputSingle',
+            args: [
+              {
+                tokenIn: token,
+                tokenOut: wrapped,
+                fee: p.fee,
+                recipient: owner,
+                amountIn: preview.amountIn,
+                amountOutMinimum: minOut,
+                sqrtPriceLimitX96: 0n,
+              },
+            ],
+            account: wallet.account!,
+            chain: wallet.chain,
+            gas: 500_000n,
+          });
+          await client.waitForTransactionReceipt({ hash: hash1 });
+
+          const wbal = await client.readContract({
+            address: wrapped,
+            abi: erc20Abi,
+            functionName: 'balanceOf',
+            args: [owner],
+          });
+          if (wbal > 0n) {
+            const hash2 = await wallet.writeContract({
+              address: wrapped,
+              abi: weth9Abi,
+              functionName: 'withdraw',
+              args: [wbal],
+              account: wallet.account!,
+              chain: wallet.chain,
+            });
+            await client.waitForTransactionReceipt({ hash: hash2 });
+          }
+          console.log(
+            `[swap] ok single fee=${chosenFee} minOut=${chosenMin} amtIn=${preview.amountIn}`,
+          );
+          return {
+            hash: hash1,
+            txLink: txUrl(chainId, hash1),
+            amountIn: preview.amountIn,
+            symbol: preview.symbol,
+          };
+        }
+        lastErr = single.error;
+      }
     }
-
-    return {
-      hash: hash1,
-      txLink: txUrl(chainId, hash1),
-      amountIn: preview.amountIn,
-      symbol: preview.symbol,
-    };
   }
 
-  const hash = await wallet.writeContract({
-    address: router,
-    abi: swapRouter02Abi,
-    functionName: 'multicall',
-    args: [[swapData, unwrapData]],
-    account: wallet.account!,
-    chain: wallet.chain,
-    gas: 600_000n,
-  });
-  const receipt = await client.waitForTransactionReceipt({ hash });
-  if (receipt.status !== 'success') {
-    throw new Error(`Swap tx reverted: ${hash}`);
-  }
-
-  return {
-    hash,
-    txLink: txUrl(chainId, hash),
-    amountIn: preview.amountIn,
-    symbol: preview.symbol,
-  };
+  const short = lastErr.slice(0, 280);
+  throw new Error(
+    `Swap failed after trying ${pools.length} fee tier(s). ` +
+      `Often: no liquidity, transfer-tax token, or pool only on v4. ` +
+      `Last error: ${short}`,
+  );
 }
 
 export function formatSwapPreview(p: SwapPreview, chainId: SupportedChainId): string {
+  const slip = (p.slippageBps / 100).toFixed(1);
+  const est =
+    p.estimatedOut > 0n
+      ? `Est. out ~${formatUnits(p.estimatedOut, 18)} ${CHAINS[chainId].nativeSymbol}\n` +
+        `Min out (${slip}% slip) ~${formatUnits(p.amountOutMinimum, 18)} ${CHAINS[chainId].nativeSymbol}\n`
+      : `Est. out: n/a (will use open min if needed)\n`;
   return (
     `Swap ${formatUnits(p.amountIn, p.decimals)} ${p.symbol} → ${CHAINS[chainId].nativeSymbol}\n` +
     `Value ~${formatUsd(p.valueUsd)}\n` +
-    `Pool fee ${(p.fee / 10000).toFixed(2)}%\n` +
-    `Slippage: open (thin pools)\n` +
-    `Router: SwapRouter02`
+    `Pool fee ${(p.fee / 10000).toFixed(2)}% · live balance\n` +
+    est +
+    `Router: SwapRouter02 (v3)`
   );
 }
+
+// ── Generic token→token (v3) ─────────────────────────────────────────
+
+export async function findBestPool(
+  chainId: SupportedChainId,
+  tokenA: Address,
+  tokenB: Address,
+): Promise<{ pool: Address; fee: number; liquidity: bigint } | null> {
+  const client = getPublicClient(chainId);
+  const factory = CHAINS[chainId].factory;
+  let best: { pool: Address; fee: number; liquidity: bigint } | null = null;
+  for (const fee of FEE_TIERS) {
+    try {
+      const pool = await client.readContract({
+        address: factory,
+        abi: factoryAbi,
+        functionName: 'getPool',
+        args: [tokenA, tokenB, fee],
+      });
+      if (!pool || pool.toLowerCase() === ZERO) continue;
+      const liq = await client.readContract({
+        address: pool as Address,
+        abi: poolAbi,
+        functionName: 'liquidity',
+      });
+      if ((liq as bigint) === 0n) continue;
+      if (!best || (liq as bigint) > best.liquidity) {
+        best = { pool: pool as Address, fee, liquidity: liq as bigint };
+      }
+    } catch {
+      /* skip */
+    }
+  }
+  return best;
+}
+
+/**
+ * Exact-in swap tokenIn → tokenOut via deepest v3 pool. Recipient = wallet.
+ */
+export async function swapExactIn(
+  chainId: SupportedChainId,
+  tokenIn: Address,
+  tokenOut: Address,
+  amountIn: bigint,
+  slippageBps = 500, // 5% for stable/WETH pairs
+): Promise<{ hash: Hash; txLink: string; amountIn: bigint }> {
+  if (amountIn <= 0n) throw new Error('amountIn is 0');
+  if (tokenIn.toLowerCase() === tokenOut.toLowerCase()) {
+    throw new Error('tokenIn === tokenOut');
+  }
+
+  const pool = await findBestPool(chainId, tokenIn, tokenOut);
+  if (!pool) {
+    const mIn = await getTokenMeta(chainId, tokenIn);
+    const mOut = await getTokenMeta(chainId, tokenOut);
+    throw new Error(`No v3 pool ${mIn.symbol}→${mOut.symbol}`);
+  }
+
+  const [metaIn, metaOut] = await Promise.all([
+    getTokenMeta(chainId, tokenIn),
+    getTokenMeta(chainId, tokenOut),
+  ]);
+  const est = await estimateAmountOut(
+    chainId,
+    pool.pool,
+    tokenIn,
+    amountIn,
+    metaIn.decimals,
+    metaOut.decimals,
+  );
+  const minLevels = [
+    est > 0n ? (est * BigInt(10_000 - slippageBps)) / 10_000n : 0n,
+    est > 0n ? (est * BigInt(10_000 - slippageBps * 2)) / 10_000n : 0n,
+    0n,
+  ].filter((v, i, a) => a.indexOf(v) === i);
+
+  const router = CHAINS[chainId].swapRouter02;
+  const owner = getHotWalletAddress();
+  const wallet = getWalletClient(chainId);
+  const client = getPublicClient(chainId);
+
+  await ensureAllowance(chainId, tokenIn, router, amountIn);
+
+  let lastErr = '';
+  for (const minOut of minLevels) {
+    try {
+      await client.simulateContract({
+        address: router,
+        abi: swapRouter02Abi,
+        functionName: 'exactInputSingle',
+        args: [
+          {
+            tokenIn,
+            tokenOut,
+            fee: pool.fee,
+            recipient: owner,
+            amountIn,
+            amountOutMinimum: minOut,
+            sqrtPriceLimitX96: 0n,
+          },
+        ],
+        account: owner,
+      });
+      const hash = await wallet.writeContract({
+        address: router,
+        abi: swapRouter02Abi,
+        functionName: 'exactInputSingle',
+        args: [
+          {
+            tokenIn,
+            tokenOut,
+            fee: pool.fee,
+            recipient: owner,
+            amountIn,
+            amountOutMinimum: minOut,
+            sqrtPriceLimitX96: 0n,
+          },
+        ],
+        account: wallet.account!,
+        chain: wallet.chain,
+        gas: 450_000n,
+      });
+      const receipt = await client.waitForTransactionReceipt({ hash });
+      if (receipt.status !== 'success') throw new Error(`swap reverted ${hash}`);
+      console.log(`[swapExactIn] ${metaIn.symbol}→${metaOut.symbol} fee=${pool.fee} min=${minOut}`);
+      return { hash, txLink: txUrl(chainId, hash), amountIn };
+    } catch (e) {
+      lastErr = e instanceof Error ? e.message : String(e);
+    }
+  }
+  throw new Error(`swapExactIn failed: ${lastErr.slice(0, 240)}`);
+}
+
+const CORE_SYMBOLS = new Set([
+  'WETH',
+  'WBNB',
+  'ETH',
+  'BNB',
+  'USDG',
+  'USDC',
+  'USDT',
+  'DAI',
+]);
+
+export function isCoreToken(
+  chainId: SupportedChainId,
+  address: Address,
+  symbol?: string,
+): boolean {
+  const c = CHAINS[chainId];
+  const lower = address.toLowerCase();
+  if (lower === c.wrapped.toLowerCase()) return true;
+  if (c.usdg && lower === c.usdg.toLowerCase()) return true;
+  if (c.usdc && lower === c.usdc.toLowerCase()) return true;
+  if (lower === ZERO) return true;
+  if (symbol && CORE_SYMBOLS.has(symbol.toUpperCase())) return true;
+  return false;
+}
+
+export type CloseSwapMode = 'eth' | 'usdg';
+
+async function tokenBalance(chainId: SupportedChainId, token: Address): Promise<bigint> {
+  const client = getPublicClient(chainId);
+  return client.readContract({
+    address: token,
+    abi: erc20Abi,
+    functionName: 'balanceOf',
+    args: [getHotWalletAddress()],
+  });
+}
+
+async function isDust(
+  chainId: SupportedChainId,
+  token: Address,
+  bal: bigint,
+): Promise<{ dust: boolean; symbol: string; note?: string }> {
+  const meta = await getTokenMeta(chainId, token).catch(() => null);
+  const symbol = meta?.symbol ?? token.slice(0, 10);
+  if (bal === 0n) return { dust: true, symbol };
+  const human = meta ? humanToFloat(bal, meta.decimals) : 0;
+  const px = (await getTokenPriceUsd(chainId, token)) ?? 0;
+  if (px > 0 && human * px < 0.05) {
+    return { dust: true, symbol, note: `skip dust ${symbol} (~$${(human * px).toFixed(3)})` };
+  }
+  // No price: still try if raw is non-trivial
+  if (px === 0 && meta && bal < 10n ** BigInt(Math.max(0, meta.decimals - 4))) {
+    return { dust: true, symbol, note: `skip dust ${symbol}` };
+  }
+  return { dust: false, symbol };
+}
+
+/**
+ * After close auto-swap:
+ * - eth: memes → native; then any USDG/USDC balance → native
+ * - usdg: memes → primary stable (USDG/USDC); leave WETH and stable as-is
+ */
+export async function swapAfterClose(
+  chainId: SupportedChainId,
+  mode: CloseSwapMode,
+  positionTokens: { address: Address; symbol: string }[],
+): Promise<{ lines: string[] }> {
+  const lines: string[] = [];
+  const seen = new Set<string>();
+  const c = CHAINS[chainId];
+  const stable = primaryStable(chainId);
+  const nativeSym = c.nativeSymbol;
+  const stableSym = chainId === 4663 ? 'USDG' : 'USDC';
+
+  // 1) Swap memes (non-core) to target
+  for (const t of positionTokens) {
+    const key = t.address.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    if (isCoreToken(chainId, t.address, t.symbol)) continue;
+
+    let bal: bigint;
+    try {
+      bal = await tokenBalance(chainId, t.address);
+    } catch {
+      continue;
+    }
+    const d = await isDust(chainId, t.address, bal);
+    if (d.dust) {
+      if (d.note) lines.push(d.note);
+      continue;
+    }
+
+    try {
+      if (mode === 'eth') {
+        const r = await swapTokenToNative(chainId, t.address, bal);
+        lines.push(`swapped ${d.symbol} → ${nativeSym}: ${r.txLink}`);
+      } else {
+        if (!stable) {
+          lines.push(`no stable on chain — skip ${d.symbol}→USDG`);
+          continue;
+        }
+        const r = await swapExactIn(chainId, t.address, stable, bal, DEFAULT_SWAP_SLIPPAGE_BPS);
+        lines.push(`swapped ${d.symbol} → ${stableSym}: ${r.txLink}`);
+      }
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      lines.push(`swap ${d.symbol} failed: ${msg.slice(0, 120)}`);
+      console.error('[autoSwap close meme]', d.symbol, msg);
+    }
+  }
+
+  // 2) Mode eth: also dump any USDG/USDC sitting in wallet → ETH
+  if (mode === 'eth') {
+    const stables: Address[] = [];
+    if (c.usdg) stables.push(c.usdg);
+    if (c.usdc) stables.push(c.usdc);
+    for (const st of stables) {
+      try {
+        const bal = await tokenBalance(chainId, st);
+        const d = await isDust(chainId, st, bal);
+        if (d.dust) {
+          if (d.note && bal > 0n) lines.push(d.note);
+          continue;
+        }
+        // Prefer direct stable→WETH pool then unwrap via swapTokenToNative path
+        // swapTokenToNative expects meme→wrapped; works if stable/WETH pool exists
+        const r = await swapTokenToNative(chainId, st, bal);
+        lines.push(`swapped ${d.symbol} → ${nativeSym}: ${r.txLink}`);
+      } catch (e) {
+        const msg = e instanceof Error ? e.message : String(e);
+        lines.push(`swap stable→${nativeSym} failed: ${msg.slice(0, 120)}`);
+        console.error('[autoSwap close stable→eth]', msg);
+      }
+    }
+  }
+
+  return { lines };
+}
+
+/** @deprecated use swapAfterClose */
+export async function swapMemeTokensToNative(
+  chainId: SupportedChainId,
+  tokens: { address: Address; symbol: string }[],
+): Promise<{ lines: string[] }> {
+  return swapAfterClose(chainId, 'eth', tokens);
+}
+
+/**
+ * Ensure enough stable (USDG/USDC) for mint by swapping WETH/native → stable.
+ * @returns notes for user; throws only on hard failure when shortfall remains.
+ */
+export async function ensureStableFromEth(params: {
+  chainId: SupportedChainId;
+  stableToken: Address;
+  /** Minimum stable balance desired after this call */
+  needAmount: bigint;
+}): Promise<{ swapped: boolean; lines: string[]; hash?: Hash }> {
+  const { chainId, stableToken, needAmount } = params;
+  const client = getPublicClient(chainId);
+  const owner = getHotWalletAddress();
+  const wrapped = CHAINS[chainId].wrapped;
+  const lines: string[] = [];
+
+  const bal = await client.readContract({
+    address: stableToken,
+    abi: erc20Abi,
+    functionName: 'balanceOf',
+    args: [owner],
+  });
+  if (bal >= needAmount) {
+    return { swapped: false, lines: [] };
+  }
+
+  const shortfall = needAmount - bal;
+  const stableMeta = await getTokenMeta(chainId, stableToken);
+
+  // Estimate WETH needed: shortfall_usd ≈ shortfall (stable ~$1), eth = usd / ethPrice * 1.02 buffer
+  const ethPx = (await getTokenPriceUsd(chainId, wrapped)) ?? 0;
+  if (ethPx <= 0) {
+    throw new Error(
+      `Need ${formatUnits(shortfall, stableMeta.decimals)} more ${stableMeta.symbol} ` +
+        `but can't price ${CHAINS[chainId].wrappedSymbol} for auto-swap`,
+    );
+  }
+  const shortfallHuman = humanToFloat(shortfall, stableMeta.decimals);
+  // +3% buffer for fees/slippage
+  const ethNeededHuman = (shortfallHuman / ethPx) * 1.03;
+  let ethNeeded = BigInt(Math.ceil(ethNeededHuman * 1e18));
+  if (ethNeeded < 10_000_000_000_000n) ethNeeded = 10_000_000_000_000n; // min ~0.00001
+
+  // Prefer WETH ERC20, then wrap native
+  const { ensureWrappedBalance, getEffectiveDepositBalance, GAS_RESERVE_WEI } = await import(
+    './wrap.js'
+  );
+  const eff = await getEffectiveDepositBalance(chainId, wrapped);
+  if (eff.effective < ethNeeded) {
+    throw new Error(
+      `Need ~${formatUnits(ethNeeded, 18)} ${CHAINS[chainId].wrappedSymbol} to buy ` +
+        `${formatUnits(shortfall, stableMeta.decimals)} ${stableMeta.symbol}, ` +
+        `but only ${formatUnits(eff.effective, 18)} available (after gas reserve)`,
+    );
+  }
+
+  // Cap at available
+  if (ethNeeded > eff.effective) ethNeeded = eff.effective;
+
+  const wrapResult = await ensureWrappedBalance(chainId, wrapped, ethNeeded);
+  if (wrapResult) {
+    lines.push(
+      `wrapped ${formatUnits(wrapResult.amount, 18)} native → ${CHAINS[chainId].wrappedSymbol}`,
+    );
+  }
+
+  // Final WETH bal check
+  const wbal = await client.readContract({
+    address: wrapped,
+    abi: erc20Abi,
+    functionName: 'balanceOf',
+    args: [owner],
+  });
+  const useAmt = wbal < ethNeeded ? wbal : ethNeeded;
+  if (useAmt <= 0n) throw new Error('No WETH to swap for stable');
+
+  // Leave dust for gas if somehow native was fully wrapped — ensureWrappedBalance already respects reserve
+  void GAS_RESERVE_WEI;
+
+  const r = await swapExactIn(chainId, wrapped, stableToken, useAmt, 500);
+  lines.push(
+    `swapped ${formatUnits(useAmt, 18)} ${CHAINS[chainId].wrappedSymbol} → ${stableMeta.symbol}: ${r.txLink}`,
+  );
+
+  const balAfter = await client.readContract({
+    address: stableToken,
+    abi: erc20Abi,
+    functionName: 'balanceOf',
+    args: [owner],
+  });
+  if (balAfter < needAmount) {
+    // Soft: mint will use whatever % of available; warn
+    lines.push(
+      `warn: ${stableMeta.symbol} bal ${formatUnits(balAfter, stableMeta.decimals)} ` +
+        `< need ${formatUnits(needAmount, stableMeta.decimals)} — mint may use less`,
+    );
+  }
+
+  return { swapped: true, lines, hash: r.hash };
+}
+
+/** Chain stable used for auto-swap (USDG preferred on Robinhood, else USDC) */
+export function primaryStable(chainId: SupportedChainId): Address | null {
+  const c = CHAINS[chainId];
+  return c.usdg ?? c.usdc ?? null;
+}
+
+export function isStableToken(chainId: SupportedChainId, token: Address): boolean {
+  const c = CHAINS[chainId];
+  const lower = token.toLowerCase();
+  if (c.usdg && c.usdg.toLowerCase() === lower) return true;
+  if (c.usdc && c.usdc.toLowerCase() === lower) return true;
+  return false;
+}
+

@@ -27,7 +27,28 @@ const MAX_UINT128 = (1n << 128n) - 1n;
 export async function closePosition(
   chainId: SupportedChainId,
   tokenId: bigint,
+  protocol: 'v3' | 'v4' = 'v3',
 ): Promise<CloseResult> {
+  if (protocol === 'v4') {
+    const { closeV4Position } = await import('./v4.js');
+    const r = await closeV4Position(chainId, tokenId);
+    return {
+      hash: r.hash,
+      tokenId: r.tokenId,
+      amount0: r.amount0,
+      amount1: r.amount1,
+      amount0Human: r.amount0Human,
+      amount1Human: r.amount1Human,
+      withdrawalUsd: r.withdrawalUsd,
+      feesPortionUsd: r.feesPortionUsd,
+      txLink: r.txLink,
+      token0: r.token0,
+      token1: r.token1,
+      symbol0: r.symbol0,
+      symbol1: r.symbol1,
+    };
+  }
+
   const pos = await getPosition(chainId, tokenId);
   if (!pos) throw new Error(`Position #${tokenId} not found or already empty`);
 

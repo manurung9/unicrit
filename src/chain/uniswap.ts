@@ -9,6 +9,8 @@ const require = createRequire(import.meta.url);
 // eslint-disable-next-line @typescript-eslint/no-require-imports
 export const v3Sdk = require('@uniswap/v3-sdk') as typeof import('@uniswap/v3-sdk');
 // eslint-disable-next-line @typescript-eslint/no-require-imports
+export const v4Sdk = require('@uniswap/v4-sdk') as typeof import('@uniswap/v4-sdk');
+// eslint-disable-next-line @typescript-eslint/no-require-imports
 export const sdkCore = require('@uniswap/sdk-core') as typeof import('@uniswap/sdk-core');
 
 export const {
@@ -22,4 +24,10 @@ export const {
   priceToClosestTick,
 } = v3Sdk;
 
-export const { Token } = sdkCore;
+export const {
+  Pool: V4Pool,
+  Position: V4Position,
+  V4PositionManager,
+} = v4Sdk;
+
+export const { Token, Percent, Ether } = sdkCore;

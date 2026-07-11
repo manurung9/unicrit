@@ -140,9 +140,14 @@ export function formatPriceRange(params: {
   return line;
 }
 
-export function uniswapPositionUrl(chainId: SupportedChainId, tokenId: string | bigint): string {
+export function uniswapPositionUrl(
+  chainId: SupportedChainId,
+  tokenId: string | bigint,
+  protocol: 'v3' | 'v4' = 'v3',
+): string {
   const appSlug = chainId === 56 ? 'bnb' : CHAINS[chainId].dexscreenerSlug;
-  return `https://app.uniswap.org/positions/v3/${appSlug}/${tokenId.toString()}`;
+  const ver = protocol === 'v4' ? 'v4' : 'v3';
+  return `https://app.uniswap.org/positions/${ver}/${appSlug}/${tokenId.toString()}`;
 }
 
 export function formatAge(openedAtMs: number | null | undefined): string {

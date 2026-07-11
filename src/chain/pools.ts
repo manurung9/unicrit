@@ -1,9 +1,10 @@
-import type { Address } from 'viem';
-import { CHAINS, type SupportedChainId } from '../config.js';
+import type { Address, Hex } from 'viem';
+import { CHAINS, type ProtocolVersion, type SupportedChainId } from '../config.js';
 import { factoryAbi, poolAbi } from './abis.js';
 import { getPublicClient } from './clients.js';
 import { fetchUniswapV3PoolsForToken, type DexPair } from '../price/dexscreener.js';
 import { getTokenMeta, type TokenMeta } from './tokens.js';
+import { listV4PoolsForToken, type ListedV4Pool, type V4PoolKey } from './v4.js';
 
 export type PoolInfo = {
   address: Address;
@@ -22,8 +23,10 @@ export type PoolInfo = {
 };
 
 export type ListedPool = {
+  protocol: ProtocolVersion;
   pair: DexPair;
-  poolAddress: Address;
+  /** v3: pool contract address; v4: poolId (bytes32 hex) */
+  poolAddress: string;
   fee: number | null;
   tvlUsd: number;
   token0: Address;
@@ -31,11 +34,50 @@ export type ListedPool = {
   otherSymbol: string;
   otherAddress: Address;
   label: string;
+  /** v4 only */
+  poolId?: Hex;
+  poolKey?: V4PoolKey;
 };
 
 const ZERO = '0x0000000000000000000000000000000000000000';
 
 export async function listPoolsForToken(
+  chainId: SupportedChainId,
+  tokenCa: Address,
+): Promise<ListedPool[]> {
+  const [v3, v4] = await Promise.all([
+    listV3PoolsForToken(chainId, tokenCa),
+    listV4PoolsForToken(chainId, tokenCa).catch((e) => {
+      console.warn('[listPools] v4 failed', e instanceof Error ? e.message : e);
+      return [] as ListedV4Pool[];
+    }),
+  ]);
+
+  const merged: ListedPool[] = [
+    ...v3,
+    ...v4.map(
+      (p): ListedPool => ({
+        protocol: 'v4',
+        pair: p.pair,
+        poolAddress: p.poolId,
+        fee: p.fee,
+        tvlUsd: p.tvlUsd,
+        token0: p.token0,
+        token1: p.token1,
+        otherSymbol: p.otherSymbol,
+        otherAddress: p.otherAddress,
+        label: p.label,
+        poolId: p.poolId,
+        poolKey: p.poolKey,
+      }),
+    ),
+  ];
+
+  merged.sort((a, b) => b.tvlUsd - a.tvlUsd);
+  return merged;
+}
+
+async function listV3PoolsForToken(
   chainId: SupportedChainId,
   tokenCa: Address,
 ): Promise<ListedPool[]> {
@@ -59,42 +101,38 @@ export async function listPoolsForToken(
 
       const otherIs0 = t0 !== ca;
       const otherAddress = (otherIs0 ? token0 : token1) as Address;
-      const otherSymbol = otherIs0
-        ? pair.baseToken.address.toLowerCase() === otherAddress.toLowerCase()
-          ? pair.baseToken.symbol
-          : pair.quoteToken.symbol
-        : pair.quoteToken.address.toLowerCase() === otherAddress.toLowerCase()
-          ? pair.quoteToken.symbol
-          : pair.baseToken.symbol;
 
-      // Prefer symbol from pair tokens
-      let sym = otherSymbol;
+      let sym = otherAddress;
+      let symbol = '?';
       if (pair.baseToken.address.toLowerCase() === otherAddress.toLowerCase()) {
-        sym = pair.baseToken.symbol;
+        symbol = pair.baseToken.symbol;
       } else if (pair.quoteToken.address.toLowerCase() === otherAddress.toLowerCase()) {
-        sym = pair.quoteToken.symbol;
+        symbol = pair.quoteToken.symbol;
+      } else {
+        symbol = otherIs0 ? pair.baseToken.symbol : pair.quoteToken.symbol;
       }
+      void sym;
 
       const feeNum = Number(fee);
       const tvlUsd = pair.liquidity?.usd ?? 0;
       const feeLabel = feeNum ? `${(feeNum / 10000).toFixed(2)}%` : '?';
       out.push({
+        protocol: 'v3',
         pair,
         poolAddress,
         fee: feeNum,
         tvlUsd,
         token0: token0 as Address,
         token1: token1 as Address,
-        otherSymbol: sym,
+        otherSymbol: symbol,
         otherAddress,
-        label: `${sym} · fee ${feeLabel} · TVL $${tvlUsd.toFixed(0)}`,
+        label: `v3 · ${symbol} · fee ${feeLabel} · TVL $${tvlUsd.toFixed(0)}`,
       });
     } catch {
       // skip non-v3 or broken
     }
   }
 
-  // Dedupe by pool address
   const seen = new Set<string>();
   const unique = out.filter((p) => {
     const k = p.poolAddress.toLowerCase();

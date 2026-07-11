@@ -43,7 +43,31 @@ export async function fetchUniswapV3PoolsForToken(
     const dex = (p.dexId ?? '').toLowerCase();
     if (dex !== 'uniswap') return false;
     const labels = (p.labels ?? []).map((l) => l.toLowerCase());
+    // Exclude v2 and v4; accept unlabeled (legacy) or explicit v3
+    if (labels.includes('v2') || labels.includes('v4')) return false;
     if (labels.length && !labels.includes('v3')) return false;
+    // v4 poolIds are 32-byte hex (66 chars incl 0x); v3 addresses are 20-byte
+    if ((p.pairAddress?.length ?? 0) > 42) return false;
+    return true;
+  });
+
+  filtered.sort((a, b) => (b.liquidity?.usd ?? 0) - (a.liquidity?.usd ?? 0));
+  return filtered;
+}
+
+/** Uniswap v4 pairs on our chain (labels include v4; pairAddress is poolId bytes32) */
+export async function fetchUniswapV4PoolsForToken(
+  chainId: SupportedChainId,
+  tokenAddress: Address,
+): Promise<DexPair[]> {
+  const slug = CHAINS[chainId].dexscreenerSlug;
+  const pairs = await fetchTokenPairs(tokenAddress);
+  const filtered = pairs.filter((p) => {
+    if (p.chainId?.toLowerCase() !== slug) return false;
+    const dex = (p.dexId ?? '').toLowerCase();
+    if (dex !== 'uniswap') return false;
+    const labels = (p.labels ?? []).map((l) => l.toLowerCase());
+    if (!labels.includes('v4')) return false;
     return true;
   });
 

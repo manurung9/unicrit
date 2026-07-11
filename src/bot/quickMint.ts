@@ -7,6 +7,8 @@ import type { UserSession } from './session.js';
 
 import type { DepositMode } from '../db/index.js';
 
+const NATIVE = '0x0000000000000000000000000000000000000000';
+
 /** Pick deposit asset from prefs + pool membership. */
 export function pickDepositAsset(
   chainId: SupportedChainId,
@@ -14,17 +16,24 @@ export function pickDepositAsset(
   mode: DepositMode = 'auto',
 ): { address: Address; symbol: string } | null {
   const assets = depositAssets(chainId);
-  const inPool = (a: Address) =>
-    pool.token0.toLowerCase() === a.toLowerCase() ||
-    pool.token1.toLowerCase() === a.toLowerCase();
+  const wrapped = CHAINS[chainId].wrapped.toLowerCase();
+  const inPool = (a: Address) => {
+    const lower = a.toLowerCase();
+    const t0 = pool.token0.toLowerCase();
+    const t1 = pool.token1.toLowerCase();
+    if (t0 === lower || t1 === lower) return true;
+    // v4 native currency (address zero) pairs with wrapped deposit
+    if (lower === wrapped && (t0 === NATIVE || t1 === NATIVE)) return true;
+    return false;
+  };
 
-  const wrapped = assets.find(
+  const wrappedAsset = assets.find(
     (a) => a.address.toLowerCase() === CHAINS[chainId].wrapped.toLowerCase(),
   );
   const stable = assets.find(
     (a) => (a.symbol === 'USDG' || a.symbol === 'USDC') && inPool(a.address),
   );
-  const wrappedIn = wrapped && inPool(wrapped.address) ? wrapped : null;
+  const wrappedIn = wrappedAsset && inPool(wrappedAsset.address) ? wrappedAsset : null;
 
   if (mode === 'wrapped') {
     if (wrappedIn) return wrappedIn;
@@ -55,7 +64,7 @@ export async function buildQuickMintConfirm(
 
   const pools = await listPoolsForToken(s.chainId, ca);
   if (!pools.length) {
-    throw new Error('No Uniswap v3 pools for this token on the selected chain');
+    throw new Error('No Uniswap v3/v4 pools for this token on the selected chain');
   }
 
   const pool = pools[0]!;
@@ -73,6 +82,9 @@ export async function buildQuickMintConfirm(
     depositToken: dep.address,
     balancePercent: s.balancePercent,
     widthPercent: s.widthPercent,
+    protocol: pool.protocol,
+    poolKey: pool.poolKey,
+    poolId: pool.poolId,
   });
 
   const tvl =
@@ -80,8 +92,9 @@ export async function buildQuickMintConfirm(
       ? `$${(pool.tvlUsd / 1000).toFixed(1)}k`
       : `$${pool.tvlUsd.toFixed(0)}`;
 
+  const ver = pool.protocol === 'v4' ? 'v4' : 'v3';
   const text =
-    `Confirm mint · ${CHAINS[s.chainId].name}\n` +
+    `Confirm mint · ${CHAINS[s.chainId].name} · ${ver}\n` +
     `${pool.otherSymbol} · fee ${((pool.fee ?? 0) / 10000).toFixed(2)}% · TVL ${tvl}\n` +
     `width ${s.widthPercent}% · ${meta.symbol}\n\n` +
     `${detail}`;

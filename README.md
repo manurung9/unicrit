@@ -1,6 +1,6 @@
-# Uniswap v3 LP Telegram Bot
+# Uniswap v3/v4 LP Telegram Bot
 
-Telegram bot for **single-sided Uniswap v3 LP** on **Robinhood Chain (4663)** and **BSC (56)**.
+Telegram bot for **single-sided Uniswap v3 & v4 LP** on **Robinhood Chain (4663)** and **BSC (56)**.
 
 Paste a token CA → confirm → mint. Manage positions, close LP, and swap leftover tokens to native.
 
@@ -8,18 +8,19 @@ Paste a token CA → confirm → mint. Manage positions, close LP, and swap left
 
 | Feature | Description |
 |---------|-------------|
-| **Quick mint** | Paste CA → auto top-TVL pool → confirm (uses saved settings) |
+| **Quick mint** | Paste CA → auto top-TVL **v3 or v4** pool → confirm (uses saved settings) |
+| **v4 pools** | DexScreener discovery · PositionManager mint/burn · StateView reads |
 | **Settings** | Full inline menu: chain, range width, amount %, deposit mode |
 | **Single-sided LP** | Correct Uniswap orientation (token0 above market / token1 below) |
 | **Auto-wrap** | Native → WETH/WBNB when depositing wrapped |
-| **List / close** | Compact positions + close buttons |
+| **List / close** | Compact positions + close buttons (v3 NPM + v4 POSM) |
 | **PnL** | Deposit / withdrawal ledger + live mark (DexScreener) |
 | **Tokens** | List non-core ERC-20s (Alchemy) · swap → ETH via SwapRouter02 |
 
 ## Stack
 
 - TypeScript · Node.js · [grammY](https://grammy.dev) · [viem](https://viem.sh)
-- `@uniswap/v3-sdk` · `@uniswap/sdk-core`
+- `@uniswap/v3-sdk` · `@uniswap/v4-sdk` · `@uniswap/sdk-core`
 - DexScreener API · JSON local ledger (`data/`)
 
 ## Quick start

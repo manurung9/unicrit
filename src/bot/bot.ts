@@ -36,7 +36,6 @@ import {
   setPositionLabel,
 } from '../db/index.js';
 import { computePositionPnl, portfolioSummary } from '../pnl/compute.js';
-import { buildQuickMintConfirm } from './quickMint.js';
 import type { Address } from 'viem';
 
 async function withTimeout<T>(p: Promise<T>, ms: number, label: string): Promise<T> {
@@ -53,24 +52,19 @@ async function withTimeout<T>(p: Promise<T>, ms: number, label: string): Promise
   }
 }
 
-const HELP = `Uniswap v3 LP Bot
+const HELP = `Uniswap v3/v4 LP Bot
 
-Quick mint (default)
-1. Set once: /settings (chain · range width · amount %)
-2. Paste token CA → Confirm → done
-   (auto: top TVL pool · WETH/stable · saved width & %)
+Mint flow
+1. /settings — chain · width · amount · deposit · auto-swaps
+2. Paste CA → pick pool → Confirm
+   (optional: ETH→USDG if pool needs stable)
+
+Close flow
+1. /list → Close → Confirm (anti fat-finger)
+2. Auto-swap (settings): OFF · →ETH (meme+USDG) · →USDG (meme)
 
 Commands
-/settings — chain, range width, amount % (persistent)
-/chain — set chain only
-/wallet — balances
-/list — positions + Close buttons
-/close — close position menu
-/tokens — non-ETH/WETH/USDG balances · swap → ETH
-/pnl — portfolio PnL
-/add — full wizard (pick pool/asset)
-/cancel — reset flow
-/help
+/settings · /wallet · /list · /close · /tokens · /pnl · /add · /cancel · /help
 
 Defaults persist across sessions.`;
 
@@ -180,15 +174,44 @@ export function createBot(): Bot {
     await replySettings(ctx, true);
   });
 
+  bot.callbackQuery(/^set:close:(off|eth|usdg)$/, async (ctx) => {
+    if (!(await requireAuth(ctx))) return;
+    const target = ctx.match![1] as 'off' | 'eth' | 'usdg';
+    setUserPrefs(ctx.from!.id, { closeSwapTarget: target });
+    syncSessionFromPrefs(ctx.from!.id);
+    const label =
+      target === 'off' ? 'OFF' : target === 'eth' ? `→${CHAINS[getUserPrefs(ctx.from!.id).chainId].nativeSymbol}` : '→USDG';
+    await ctx.answerCallbackQuery({ text: `Close auto-swap ${label}` });
+    await replySettings(ctx, true);
+  });
+
+  bot.callbackQuery(/^set:autoswap:stable:(on|off)$/, async (ctx) => {
+    if (!(await requireAuth(ctx))) return;
+    const on = ctx.match![1] === 'on';
+    setUserPrefs(ctx.from!.id, { autoSwapEthToStable: on });
+    await ctx.answerCallbackQuery({
+      text: `Auto ETH→stable on mint: ${on ? 'ON' : 'OFF'}`,
+    });
+    syncSessionFromPrefs(ctx.from!.id);
+    await replySettings(ctx, true);
+  });
+
   bot.callbackQuery('set:done', async (ctx) => {
     if (!(await requireAuth(ctx))) return;
     const p = getUserPrefs(ctx.from!.id);
     await ctx.answerCallbackQuery({ text: 'Saved' });
+    const closeL =
+      p.closeSwapTarget === 'off'
+        ? 'OFF'
+        : p.closeSwapTarget === 'eth'
+          ? `→${CHAINS[p.chainId].nativeSymbol}`
+          : '→USDG';
     try {
       await ctx.editMessageText(
         `Settings saved.\n` +
-          `${CHAINS[p.chainId].name} · width ${p.widthPercent}% · amount ${p.balancePercent}% · deposit ${p.depositMode}\n\n` +
-          `Paste a token CA to quick-mint.`,
+          `${CHAINS[p.chainId].name} · width ${p.widthPercent}% · amount ${p.balancePercent}% · deposit ${p.depositMode}\n` +
+          `Close auto-swap: ${closeL} · Mint ETH→stable: ${p.autoSwapEthToStable ? 'ON' : 'OFF'}\n\n` +
+          `Paste a token CA to mint.`,
       );
     } catch {
       await ctx.reply('Settings saved. Paste a CA to mint.');
@@ -250,14 +273,21 @@ export function createBot(): Bot {
     const sess = getSession(ctx.from!.id);
     sess.step = 'await_ca';
     await ctx.reply(
-      `Full wizard on ${CHAINS[s.chainId].name}.\n` +
-        `Or just paste a CA for quick mint (uses /settings: width ${s.widthPercent}% · amount ${s.balancePercent}%).`,
+      `Mint on ${CHAINS[s.chainId].name}.\n` +
+        `Paste a token CA → pick pool.\n` +
+        `(settings: width ${s.widthPercent}% · amount ${s.balancePercent}% · deposit ${s.depositMode})`,
     );
   });
 
   bot.command('list', async (ctx) => {
     if (!(await requireAuth(ctx))) return;
-    await handleList(ctx);
+    await handleList(ctx, false);
+  });
+
+  bot.callbackQuery('list:refresh', async (ctx) => {
+    if (!(await requireAuth(ctx))) return;
+    await ctx.answerCallbackQuery({ text: 'Refreshing…' });
+    await handleList(ctx, true);
   });
 
   bot.command('tokens', async (ctx) => {
@@ -275,25 +305,112 @@ export function createBot(): Bot {
     await handleCloseMenu(ctx);
   });
 
-  // Pool pick
+  // Pool pick → confirm with saved settings (width / amount / deposit mode)
   bot.callbackQuery(/^pool:(\d+)$/, async (ctx) => {
     if (!(await requireAuth(ctx))) return;
-    const s = getSession(ctx.from!.id);
+    const s = syncSessionFromPrefs(ctx.from!.id);
     const idx = Number(ctx.match![1]);
     if (!s.pools?.[idx] || !s.chainId) {
       await ctx.answerCallbackQuery({ text: 'Session expired — paste CA again' });
       return;
     }
     s.selectedPool = s.pools[idx];
+    await ctx.answerCallbackQuery({ text: 'Loading preview…' });
+
+    try {
+      const { pickDepositAsset } = await import('./quickMint.js');
+      const dep = pickDepositAsset(s.chainId, s.selectedPool, s.depositMode ?? 'auto');
+      if (!dep) {
+        // Fallback: let user pick deposit asset
+        s.step = 'pick_asset';
+        const assets = depositAssets(s.chainId);
+        const kb = new InlineKeyboard();
+        for (const a of assets) {
+          kb.text(a.symbol, `asset:${a.address}`).row();
+        }
+        kb.text('⚙️ Change width first', 'pool:pickwidth').row();
+        await ctx.editMessageText(
+          `Pool: ${s.selectedPool.label}\n\n` +
+            `No WETH/stable in this pool for deposit mode *${s.depositMode}*.\n` +
+            `Pick deposit asset:`,
+          { reply_markup: kb, parse_mode: 'Markdown' },
+        );
+        return;
+      }
+
+      s.depositToken = dep.address;
+      s.depositSymbol = dep.symbol;
+      const preview = await describeMintPreview({
+        chainId: s.chainId,
+        poolAddress: s.selectedPool.poolAddress,
+        depositToken: dep.address,
+        balancePercent: s.balancePercent,
+        widthPercent: s.widthPercent,
+        protocol: s.selectedPool.protocol,
+        poolKey: s.selectedPool.poolKey,
+        poolId: s.selectedPool.poolId,
+      });
+      s.step = 'confirm_mint';
+      const ver = s.selectedPool.protocol === 'v4' ? 'v4' : 'v3';
+      const tvl =
+        s.selectedPool.tvlUsd >= 1000
+          ? `$${(s.selectedPool.tvlUsd / 1000).toFixed(1)}k`
+          : `$${s.selectedPool.tvlUsd.toFixed(0)}`;
+      const kb = new InlineKeyboard()
+        .text('✅ Confirm mint', 'mint:confirm')
+        .text('❌ Cancel', 'mint:cancel')
+        .row()
+        .text('⚙️ Width…', 'pool:pickwidth')
+        .text('💱 Asset…', 'pool:pickasset');
+      await ctx.editMessageText(
+        `Confirm mint · ${CHAINS[s.chainId].name} · ${ver}\n` +
+          `${s.selectedPool.otherSymbol} · fee ${((s.selectedPool.fee ?? 0) / 10000).toFixed(2)}% · TVL ${tvl}\n` +
+          `width ${s.widthPercent}% · amount ${s.balancePercent}% · ${dep.symbol}\n\n` +
+          `${preview}`,
+        { reply_markup: kb },
+      );
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      await ctx.editMessageText(`Preview failed:\n${msg.slice(0, 400)}`);
+    }
+  });
+
+  bot.callbackQuery('pool:pickwidth', async (ctx) => {
+    if (!(await requireAuth(ctx))) return;
+    const s = getSession(ctx.from!.id);
+    if (!s.selectedPool) {
+      await ctx.answerCallbackQuery({ text: 'Pick a pool first' });
+      return;
+    }
     s.step = 'pick_width';
     const kb = new InlineKeyboard();
     for (const w of RANGE_PRESETS) {
-      kb.text(`${w}%`, `width:${w}`).row();
+      kb.text(mark(s.widthPercent === w, `${w}%`), `width:${w}`).row();
     }
     await ctx.answerCallbackQuery();
     await ctx.editMessageText(
-      `Pool: \`${s.selectedPool.poolAddress}\`\n${s.selectedPool.label}\n\nSelect range width (from 1 tick off market):`,
-      { reply_markup: kb, parse_mode: 'Markdown' },
+      `Pool: ${s.selectedPool.label}\n\nSelect range width:`,
+      { reply_markup: kb },
+    );
+  });
+
+  bot.callbackQuery('pool:pickasset', async (ctx) => {
+    if (!(await requireAuth(ctx))) return;
+    const s = getSession(ctx.from!.id);
+    if (!s.selectedPool || !s.chainId) {
+      await ctx.answerCallbackQuery({ text: 'Pick a pool first' });
+      return;
+    }
+    s.step = 'pick_asset';
+    const assets = depositAssets(s.chainId);
+    const kb = new InlineKeyboard();
+    for (const a of assets) {
+      kb.text(a.symbol, `asset:${a.address}`).row();
+    }
+    await ctx.answerCallbackQuery();
+    await ctx.editMessageText(
+      `Pool: ${s.selectedPool.label}\nWidth ${s.widthPercent}%.\nPick deposit asset:`,
+      { reply_markup: kb },
     );
   });
 
@@ -307,13 +424,45 @@ export function createBot(): Bot {
     }
     s.widthPercent = w;
     setUserPrefs(ctx.from!.id, { widthPercent: w });
+    await ctx.answerCallbackQuery({ text: `Width ${w}% ✓` });
+
+    // If deposit already chosen → re-preview; else pick asset
+    if (s.depositToken) {
+      try {
+        const preview = await describeMintPreview({
+          chainId: s.chainId,
+          poolAddress: s.selectedPool.poolAddress,
+          depositToken: s.depositToken,
+          balancePercent: s.balancePercent,
+          widthPercent: s.widthPercent,
+          protocol: s.selectedPool.protocol,
+          poolKey: s.selectedPool.poolKey,
+          poolId: s.selectedPool.poolId,
+        });
+        s.step = 'confirm_mint';
+        const kb = new InlineKeyboard()
+          .text('✅ Confirm mint', 'mint:confirm')
+          .text('❌ Cancel', 'mint:cancel')
+          .row()
+          .text('⚙️ Width…', 'pool:pickwidth')
+          .text('💱 Asset…', 'pool:pickasset');
+        await ctx.editMessageText(
+          `Confirm mint · width ${w}%\n\n${preview}`,
+          { reply_markup: kb },
+        );
+      } catch (e) {
+        const msg = e instanceof Error ? e.message : String(e);
+        await ctx.editMessageText(`Preview failed: ${msg.slice(0, 300)}`);
+      }
+      return;
+    }
+
     s.step = 'pick_asset';
     const assets = depositAssets(s.chainId);
     const kb = new InlineKeyboard();
     for (const a of assets) {
       kb.text(a.symbol, `asset:${a.address}`).row();
     }
-    await ctx.answerCallbackQuery();
     await ctx.editMessageText(
       `Width ${w}% (saved).\nPick deposit asset (single-sided):`,
       { reply_markup: kb },
@@ -329,9 +478,14 @@ export function createBot(): Bot {
     }
     const token = ctx.match![1] as Address;
     const pool = s.selectedPool;
+    const tLower = token.toLowerCase();
+    const wrapped = CHAINS[s.chainId].wrapped.toLowerCase();
+    const native = '0x0000000000000000000000000000000000000000';
     const inPool =
-      pool.token0.toLowerCase() === token.toLowerCase() ||
-      pool.token1.toLowerCase() === token.toLowerCase();
+      pool.token0.toLowerCase() === tLower ||
+      pool.token1.toLowerCase() === tLower ||
+      (tLower === wrapped &&
+        (pool.token0.toLowerCase() === native || pool.token1.toLowerCase() === native));
     if (!inPool) {
       await ctx.answerCallbackQuery({
         text: 'Asset not in this pool — pick another',
@@ -371,16 +525,64 @@ export function createBot(): Bot {
     }
     await ctx.answerCallbackQuery({ text: 'Minting…' });
     await ctx.editMessageText(
-      '⏳ Minting position…\n_(auto-wraps native→WETH/WBNB if needed)_',
+      '⏳ Minting position…\n_(wrap / ETH→stable auto if enabled)_',
       { parse_mode: 'Markdown' },
     );
     try {
+      const selected = s.selectedPool;
+      const prefs = getUserPrefs(ctx.from!.id);
+      const prepLines: string[] = [];
+
+      // Auto ETH/WETH → USDG/USDC when deposit is stable and we don't have enough
+      if (prefs.autoSwapEthToStable) {
+        const { isStableToken, ensureStableFromEth } = await import('../chain/swap.js');
+        if (isStableToken(s.chainId, s.depositToken)) {
+          const wrapped = CHAINS[s.chainId].wrapped;
+          const depMeta0 = await getTokenMeta(s.chainId, s.depositToken);
+          const stableBal = (await getEffectiveDepositBalance(s.chainId, s.depositToken)).erc20;
+          const ethEff = await getEffectiveDepositBalance(s.chainId, wrapped);
+          const ethPx = (await getTokenPriceUsd(s.chainId, wrapped)) ?? 0;
+
+          // Target: balancePercent of (stable + eth-valued-as-stable)
+          let target = 0n;
+          if (stableBal > 0n) {
+            target = parsePercentOfBalance(stableBal, s.balancePercent);
+          }
+          if (ethPx > 0 && ethEff.effective > 0n) {
+            const ethBudget = parsePercentOfBalance(ethEff.effective, s.balancePercent);
+            const fromEth = BigInt(
+              Math.floor(humanToFloat(ethBudget, 18) * ethPx * 10 ** depMeta0.decimals),
+            );
+            // Use max of stable-only % and eth budget — typical case: 0 stable, fund from ETH
+            if (fromEth > target) target = fromEth;
+          }
+
+          if (target > stableBal && target > 0n) {
+            try {
+              const prep = await ensureStableFromEth({
+                chainId: s.chainId,
+                stableToken: s.depositToken,
+                needAmount: target,
+              });
+              prepLines.push(...prep.lines);
+            } catch (e) {
+              const msg = e instanceof Error ? e.message : String(e);
+              prepLines.push(`ETH→stable skip: ${msg.slice(0, 160)}`);
+              console.warn('[mint auto stable]', msg);
+            }
+          }
+        }
+      }
+
       const result = await mintSingleSided({
         chainId: s.chainId,
-        poolAddress: s.selectedPool.poolAddress,
+        poolAddress: selected.poolAddress,
         depositToken: s.depositToken,
         balancePercent: s.balancePercent,
         widthPercent: s.widthPercent,
+        protocol: selected.protocol ?? 'v3',
+        poolKey: selected.poolKey,
+        poolId: selected.poolId,
       });
 
       const depMeta = await getTokenMeta(s.chainId, s.depositToken);
@@ -391,12 +593,13 @@ export function createBot(): Bot {
       recordOpenPosition({
         chainId: s.chainId,
         tokenId: result.tokenId.toString(),
-        poolAddress: result.poolAddress,
+        poolAddress: String(result.poolAddress),
         token0: result.token0,
         token1: result.token1,
         fee: result.fee,
         tickLower: result.tickLower,
         tickUpper: result.tickUpper,
+        protocol: result.protocol ?? selected.protocol ?? 'v3',
       });
       recordLedger({
         chainId: s.chainId,
@@ -439,10 +642,13 @@ export function createBot(): Bot {
         tickUpper: result.tickUpper,
         currentTick: result.currentTick,
       });
-      const uniLink = uniswapPositionUrl(s.chainId, result.tokenId);
+      const ver = result.protocol ?? selected.protocol ?? 'v3';
+      const uniLink = uniswapPositionUrl(s.chainId, result.tokenId, ver);
 
+      const prepBlock = prepLines.length ? prepLines.join('\n') + '\n' : '';
       await ctx.reply(
-        `✅ ${name} #${result.tokenId}\n` +
+        `✅ ${name} #${result.tokenId} [${ver}]\n` +
+          prepBlock +
           wrapLine +
           `Range: ${compact}\n` +
           `Deposited ~${formatUnits(result.depositAmount, depMeta.decimals)} ${depMeta.symbol} (${formatUsd(depUsd)})\n` +
@@ -467,18 +673,79 @@ export function createBot(): Bot {
     await ctx.editMessageText('Mint cancelled.');
   });
 
-  bot.callbackQuery(/^close:(\d+)$/, async (ctx) => {
+  // Close step 1: confirmation (anti fat-finger)
+  bot.callbackQuery(/^close:(?:(v3|v4):)?(\d+)$/, async (ctx) => {
     if (!(await requireAuth(ctx))) return;
     const s = syncSessionFromPrefs(ctx.from!.id);
-    const tokenId = BigInt(ctx.match![1]);
+    const protocol = (ctx.match![1] as 'v3' | 'v4' | undefined) ?? 'v3';
+    const tokenId = BigInt(ctx.match![2]!);
+    const prefs = getUserPrefs(ctx.from!.id);
+    await ctx.answerCallbackQuery();
+
+    let detail = `#${tokenId} [${protocol}]`;
+    try {
+      const positions = await listPositions(s.chainId);
+      const p = positions.find(
+        (x) => x.tokenId === tokenId && (x.protocol ?? 'v3') === protocol,
+      );
+      if (p) {
+        detail =
+          `#${tokenId} [${protocol}] ${p.symbol0}/${p.symbol1}\n` +
+          `Val ~${formatUsd(p.valueUsd)} · ${p.inRange ? '🟢 IN' : '🔴 OUT'}`;
+      }
+    } catch {
+      /* preview optional */
+    }
+
+    const autoNote =
+      prefs.closeSwapTarget === 'off'
+        ? `\nAuto-swap after close: OFF`
+        : prefs.closeSwapTarget === 'eth'
+          ? `\n⚡ After close: meme → ${CHAINS[s.chainId].nativeSymbol} + USDG → ${CHAINS[s.chainId].nativeSymbol}`
+          : `\n⚡ After close: meme → USDG (stable pairs)`;
+
+    const kb = new InlineKeyboard()
+      .text('✅ Confirm close', `closego:${protocol}:${tokenId}`)
+      .row()
+      .text('❌ Cancel', 'close:cancel');
+    try {
+      await ctx.editMessageText(
+        `⚠️ Close position?\n\n${detail}${autoNote}\n\nThis fully exits LP (decrease + collect).`,
+        { reply_markup: kb },
+      );
+    } catch {
+      await ctx.reply(
+        `⚠️ Close position?\n\n${detail}${autoNote}\n\nThis fully exits LP (decrease + collect).`,
+        { reply_markup: kb },
+      );
+    }
+  });
+
+  bot.callbackQuery('close:cancel', async (ctx) => {
+    if (!(await requireAuth(ctx))) return;
+    await ctx.answerCallbackQuery({ text: 'Cancelled' });
+    try {
+      await ctx.editMessageText('Close cancelled.');
+    } catch {
+      /* ignore */
+    }
+  });
+
+  // Close step 2: execute
+  bot.callbackQuery(/^closego:(v3|v4):(\d+)$/, async (ctx) => {
+    if (!(await requireAuth(ctx))) return;
+    const s = syncSessionFromPrefs(ctx.from!.id);
+    const protocol = ctx.match![1] as 'v3' | 'v4';
+    const tokenId = BigInt(ctx.match![2]!);
+    const prefs = getUserPrefs(ctx.from!.id);
     await ctx.answerCallbackQuery({ text: 'Closing…' });
     try {
-      await ctx.editMessageText(`⏳ Closing #${tokenId}…`);
+      await ctx.editMessageText(`⏳ Closing #${tokenId} (${protocol})…`);
     } catch {
-      await ctx.reply(`⏳ Closing #${tokenId}…`);
+      await ctx.reply(`⏳ Closing #${tokenId} (${protocol})…`);
     }
     try {
-      const result = await closePosition(s.chainId, tokenId);
+      const result = await closePosition(s.chainId, tokenId, protocol);
       recordLedger({
         chainId: s.chainId,
         tokenId: tokenId.toString(),
@@ -500,11 +767,39 @@ export function createBot(): Bot {
       resetFlow(ctx.from!.id);
       syncSessionFromPrefs(ctx.from!.id);
 
+      let swapBlock = '';
+      if (prefs.closeSwapTarget !== 'off') {
+        const mode = prefs.closeSwapTarget === 'usdg' ? 'usdg' : 'eth';
+        const dest =
+          mode === 'eth' ? CHAINS[s.chainId].nativeSymbol : s.chainId === 4663 ? 'USDG' : 'USDC';
+        try {
+          await ctx.reply(`🔄 Auto-swapping after close → ${dest}…`);
+          const { swapAfterClose } = await import('../chain/swap.js');
+          const { lines } = await swapAfterClose(
+            s.chainId,
+            mode,
+            [
+              { address: result.token0, symbol: result.symbol0 },
+              { address: result.token1, symbol: result.symbol1 },
+            ],
+          );
+          if (lines.length) {
+            swapBlock = '\n' + lines.join('\n');
+          } else {
+            swapBlock = '\n(nothing to auto-swap)';
+          }
+        } catch (e) {
+          const msg = e instanceof Error ? e.message : String(e);
+          swapBlock = `\nauto-swap error: ${msg.slice(0, 200)}`;
+        }
+      }
+
       await ctx.reply(
         `✅ Closed #${tokenId}\n` +
           `Received ~${result.amount0Human.toFixed(6)} ${result.symbol0} + ${result.amount1Human.toFixed(6)} ${result.symbol1}\n` +
           `Withdrawal value ~${formatUsd(result.withdrawalUsd)}\n` +
-          `tx: ${result.txLink}`,
+          `tx: ${result.txLink}` +
+          swapBlock,
         { link_preview_options: { is_disabled: true } },
       );
     } catch (e) {
@@ -514,21 +809,20 @@ export function createBot(): Bot {
   });
 
   // /tokens → swap to native
-  bot.callbackQuery(/^swap:(\d+)$/, async (ctx) => {
+  // Callback encodes token address so buttons survive bot restarts (no session index).
+  bot.callbackQuery(/^swap:(0x[a-fA-F0-9]{40})$/, async (ctx) => {
     if (!(await requireAuth(ctx))) return;
     const s = syncSessionFromPrefs(ctx.from!.id);
-    const idx = Number(ctx.match![1]);
-    const tok = s.walletTokens?.[idx];
-    if (!tok) {
-      await ctx.answerCallbackQuery({ text: 'Stale list — /tokens again' });
-      return;
-    }
+    const token = ctx.match![1] as Address;
     await ctx.answerCallbackQuery({ text: 'Building swap…' });
     try {
       const { previewSwapToNative, formatSwapPreview } = await import('../chain/swap.js');
-      const preview = await previewSwapToNative(s.chainId, tok.address);
+      const preview = await previewSwapToNative(s.chainId, token);
       const kb = new InlineKeyboard()
-        .text(`✅ Swap all ${preview.symbol} → ${CHAINS[s.chainId].nativeSymbol}`, `swapgo:${idx}`)
+        .text(
+          `✅ Swap all ${preview.symbol} → ${CHAINS[s.chainId].nativeSymbol}`,
+          `swapgo:${token}`,
+        )
         .row()
         .text('❌ Cancel', 'swap:cancel');
       await ctx.reply(formatSwapPreview(preview, s.chainId), { reply_markup: kb });
@@ -538,24 +832,27 @@ export function createBot(): Bot {
     }
   });
 
-  bot.callbackQuery(/^swapgo:(\d+)$/, async (ctx) => {
+  bot.callbackQuery(/^swapgo:(0x[a-fA-F0-9]{40})$/, async (ctx) => {
     if (!(await requireAuth(ctx))) return;
     const s = syncSessionFromPrefs(ctx.from!.id);
-    const idx = Number(ctx.match![1]);
-    const tok = s.walletTokens?.[idx];
-    if (!tok) {
-      await ctx.answerCallbackQuery({ text: 'Stale — /tokens again' });
-      return;
-    }
+    const token = ctx.match![1] as Address;
     await ctx.answerCallbackQuery({ text: 'Swapping…' });
+    let symbol = token.slice(0, 10);
     try {
-      await ctx.editMessageText(`⏳ Swapping ${tok.symbol} → ${CHAINS[s.chainId].nativeSymbol}…`);
+      const meta = await getTokenMeta(s.chainId, token);
+      symbol = meta.symbol;
+    } catch {
+      /* ok */
+    }
+    try {
+      await ctx.editMessageText(`⏳ Swapping ${symbol} → ${CHAINS[s.chainId].nativeSymbol}…`);
     } catch {
       /* ignore */
     }
     try {
       const { swapTokenToNative } = await import('../chain/swap.js');
-      const result = await swapTokenToNative(s.chainId, tok.address);
+      // Live balance + multi fee-tier + slippage cascade (not session list)
+      const result = await swapTokenToNative(s.chainId, token);
       await ctx.reply(
         `✅ Swapped ${result.symbol} → ${CHAINS[s.chainId].nativeSymbol}\n` +
           `tx: ${result.txLink}`,
@@ -586,7 +883,7 @@ export function createBot(): Bot {
 
     const s = syncSessionFromPrefs(ctx.from!.id);
 
-    // CA paste → quick mint (defaults) unless in full wizard await_ca with explicit multi-pick
+    // CA paste → always pick pool first (v3/v4 list)
     if (s.step === 'await_ca' || /^0x[a-fA-F0-9]{40}$/i.test(text)) {
       let ca: Address;
       try {
@@ -596,57 +893,38 @@ export function createBot(): Bot {
         return;
       }
 
-      // /add sets step await_ca → full pool picker; otherwise quick mint
-      if (s.step === 'await_ca') {
-        await ctx.reply('Fetching Uniswap v3 pools (TVL)…');
-        try {
-          const pools = await listPoolsForToken(s.chainId, ca);
-          if (!pools.length) {
-            await ctx.reply('No Uniswap v3 pools found for this token on the selected chain.');
-            return;
-          }
-          s.tokenCa = ca;
-          s.pools = pools.slice(0, 20);
-          s.step = 'pick_pool';
-          const kb = new InlineKeyboard();
-          s.pools.forEach((p, i) => {
-            const tvl =
-              p.tvlUsd >= 1000 ? `$${(p.tvlUsd / 1000).toFixed(1)}k` : `$${p.tvlUsd.toFixed(0)}`;
-            kb.text(
-              `${i + 1}. ${p.otherSymbol} ${((p.fee ?? 0) / 10000).toFixed(2)}% TVL ${tvl}`,
-              `pool:${i}`,
-            ).row();
-          });
-          await ctx.reply(
-            `Found ${s.pools.length} pool(s) on ${CHAINS[s.chainId].name}. Pick one (or next time just paste CA for quick mint):`,
-            { reply_markup: kb },
-          );
-        } catch (e) {
-          const msg = e instanceof Error ? e.message : String(e);
-          await ctx.reply(`Failed to list pools: ${msg}`);
-        }
-        return;
-      }
-
-      // Quick mint
       await ctx.reply(
-        `Quick mint on ${CHAINS[s.chainId].name} · width ${s.widthPercent}% · amount ${s.balancePercent}%…`,
+        `Fetching Uniswap v3/v4 pools on ${CHAINS[s.chainId].name}…\n` +
+          `(width ${s.widthPercent}% · amount ${s.balancePercent}% · deposit ${s.depositMode})`,
       );
       try {
-        const q = await buildQuickMintConfirm(s, ca);
+        const pools = await listPoolsForToken(s.chainId, ca);
+        if (!pools.length) {
+          await ctx.reply('No Uniswap v3/v4 pools found for this token on the selected chain.');
+          return;
+        }
         s.tokenCa = ca;
-        s.selectedPool = q.pool;
-        s.pools = [q.pool];
-        s.depositToken = q.depositToken;
-        s.depositSymbol = q.depositSymbol;
-        s.step = 'confirm_mint';
-        const kb = new InlineKeyboard()
-          .text('✅ Confirm mint', 'mint:confirm')
-          .text('❌ Cancel', 'mint:cancel');
-        await ctx.reply(q.text, { reply_markup: kb });
+        s.pools = pools.slice(0, 20);
+        s.selectedPool = undefined;
+        s.depositToken = undefined;
+        s.step = 'pick_pool';
+        const kb = new InlineKeyboard();
+        s.pools.forEach((p, i) => {
+          const tvl =
+            p.tvlUsd >= 1000 ? `$${(p.tvlUsd / 1000).toFixed(1)}k` : `$${p.tvlUsd.toFixed(0)}`;
+          const ver = p.protocol === 'v4' ? 'v4' : 'v3';
+          kb.text(
+            `${i + 1}. [${ver}] ${p.otherSymbol} ${((p.fee ?? 0) / 10000).toFixed(2)}% · ${tvl}`,
+            `pool:${i}`,
+          ).row();
+        });
+        await ctx.reply(
+          `Found ${s.pools.length} pool(s). Pick one:`,
+          { reply_markup: kb },
+        );
       } catch (e) {
         const msg = e instanceof Error ? e.message : String(e);
-        await ctx.reply(`Quick mint failed: ${msg}`);
+        await ctx.reply(`Failed to list pools: ${msg}`);
       }
       return;
     }
@@ -672,6 +950,9 @@ export function createBot(): Bot {
           depositToken: s.depositToken,
           balancePercent: pct,
           widthPercent: s.widthPercent,
+          protocol: s.selectedPool.protocol,
+          poolKey: s.selectedPool.poolKey,
+          poolId: s.selectedPool.poolId,
         });
         const eff = await getEffectiveDepositBalance(s.chainId, s.depositToken);
         const meta = await getTokenMeta(s.chainId, s.depositToken);
@@ -712,12 +993,22 @@ async function replySettings(ctx: Context, edit = false): Promise<void> {
           : 'USDC'
         : 'Auto';
 
+  const native = CHAINS[prefs.chainId].nativeSymbol;
+  const stableName = prefs.chainId === 4663 ? 'USDG' : 'USDC';
+  const closeLabel =
+    prefs.closeSwapTarget === 'off'
+      ? 'OFF'
+      : prefs.closeSwapTarget === 'eth'
+        ? `→${native} (meme+USDG)`
+        : `→${stableName} (meme)`;
   const text =
     `⚙️ Settings (all inline · saved)\n\n` +
     `Chain: ${CHAINS[prefs.chainId].name} (${prefs.chainId})\n` +
     `Range width: ${prefs.widthPercent}%\n` +
     `Amount: ${prefs.balancePercent}% of balance\n` +
-    `Deposit: ${depLabel}\n\n` +
+    `Deposit: ${depLabel}\n` +
+    `Close auto-swap: ${closeLabel}\n` +
+    `Mint ${native}→${stableName}: ${prefs.autoSwapEthToStable ? 'ON' : 'OFF'}\n\n` +
     `Tap to change · then paste a CA to mint.`;
 
   const kb = new InlineKeyboard()
@@ -744,6 +1035,17 @@ async function replySettings(ctx: Context, edit = false): Promise<void> {
     )
     .text(mark(prefs.depositMode === 'stable', 'Stable'), 'set:dep:stable')
     .row()
+    // Close auto-swap: off | eth | usdg
+    .text(mark(prefs.closeSwapTarget === 'off', 'Close OFF'), 'set:close:off')
+    .text(mark(prefs.closeSwapTarget === 'eth', `Close→${native}`), 'set:close:eth')
+    .text(mark(prefs.closeSwapTarget === 'usdg', `Close→${stableName}`), 'set:close:usdg')
+    .row()
+    // Mint ETH→stable
+    .text(
+      mark(prefs.autoSwapEthToStable, `Mint→${stableName}`),
+      `set:autoswap:stable:${prefs.autoSwapEthToStable ? 'off' : 'on'}`,
+    )
+    .row()
     .text('🔄 Refresh', 'set:refresh')
     .text('✅ Done', 'set:done');
 
@@ -758,13 +1060,36 @@ async function replySettings(ctx: Context, edit = false): Promise<void> {
   await ctx.reply(text, { reply_markup: kb });
 }
 
-async function handleList(ctx: Context): Promise<void> {
+async function handleList(ctx: Context, edit = false): Promise<void> {
   const s = syncSessionFromPrefs(ctx.from!.id);
-  await ctx.reply(`Loading positions on ${CHAINS[s.chainId].name}…`);
+  const loading = `Loading positions on ${CHAINS[s.chainId].name}…`;
+
+  if (edit && ctx.callbackQuery) {
+    try {
+      await ctx.editMessageText(loading);
+    } catch {
+      /* ignore */
+    }
+  } else {
+    await ctx.reply(loading);
+  }
+
   try {
     const positions = await listPositions(s.chainId);
     if (!positions.length) {
-      await ctx.reply('No open NPM positions for the hot wallet on this chain.');
+      const empty =
+        `No open v3/v4 positions on ${CHAINS[s.chainId].name}.\n` +
+        `Paste a CA to mint.`;
+      const kbEmpty = new InlineKeyboard().text('🔄 Refresh', 'list:refresh');
+      if (edit && ctx.callbackQuery) {
+        try {
+          await ctx.editMessageText(empty, { reply_markup: kbEmpty });
+          return;
+        } catch {
+          /* fall through */
+        }
+      }
+      await ctx.reply(empty, { reply_markup: kbEmpty });
       return;
     }
     const chunks: string[] = [];
@@ -778,11 +1103,12 @@ async function handleList(ctx: Context): Promise<void> {
       unclaimed += p.unclaimedFeesUsd;
     }
     const header = await portfolioSummary(s.chainId, live, unclaimed);
-    let msg = header + '\n\n' + chunks.join('\n\n');
+    const ts = new Date().toLocaleTimeString('en-US', { hour12: false });
+    let msg = `${header}\nupdated ${ts}\n\n` + chunks.join('\n\n');
     if (msg.length > 3500) msg = msg.slice(0, 3490) + '\n…';
 
-    // Close buttons (up to 8 per keyboard row limit comfort)
     const kb = new InlineKeyboard();
+    kb.text('🔄 Refresh', 'list:refresh').row();
     for (const p of positions.slice(0, 20)) {
       const name =
         !['WETH', 'WBNB', 'USDC', 'USDG'].includes(p.symbol0.toUpperCase())
@@ -790,15 +1116,37 @@ async function handleList(ctx: Context): Promise<void> {
           : !['WETH', 'WBNB', 'USDC', 'USDG'].includes(p.symbol1.toUpperCase())
             ? p.symbol1
             : `#${p.tokenId}`;
-      kb.text(`🗑 Close ${name} #${p.tokenId}`, `close:${p.tokenId}`).row();
+      const ver = p.protocol === 'v4' ? 'v4' : 'v3';
+      kb.text(`🗑 Close ${name} #${p.tokenId} [${ver}]`, `close:${ver}:${p.tokenId}`).row();
     }
 
-    await ctx.reply(msg, {
+    const opts = {
       reply_markup: kb,
       link_preview_options: { is_disabled: true },
-    });
+    };
+
+    if (edit && ctx.callbackQuery) {
+      try {
+        await ctx.editMessageText(msg, opts);
+        return;
+      } catch (e) {
+        // Telegram errors if content identical — still ok
+        const m = e instanceof Error ? e.message : String(e);
+        if (/message is not modified/i.test(m)) return;
+        /* fall through to reply */
+      }
+    }
+    await ctx.reply(msg, opts);
   } catch (e) {
     const msg = e instanceof Error ? e.message : String(e);
+    if (edit && ctx.callbackQuery) {
+      try {
+        await ctx.editMessageText(`List failed: ${msg}`);
+        return;
+      } catch {
+        /* fall through */
+      }
+    }
     await ctx.reply(`List failed: ${msg}`);
   }
 }
@@ -826,7 +1174,8 @@ async function handleTokens(ctx: Context): Promise<void> {
     const kb = new InlineKeyboard();
     for (let i = 0; i < Math.min(tokens.length, 20); i++) {
       const t = tokens[i]!;
-      kb.text(`🔄 Swap ${t.symbol}`, `swap:${i}`).row();
+      // Address in callback — survives restarts; no "stale list" from index
+      kb.text(`🔄 Swap ${t.symbol}`, `swap:${t.address}`).row();
     }
     await ctx.reply(msg, { reply_markup: kb, link_preview_options: { is_disabled: true } });
   } catch (e) {
@@ -866,9 +1215,10 @@ async function handleCloseMenu(ctx: Context): Promise<void> {
     s.closeTokenIds = positions.map((p) => p.tokenId.toString());
     const kb = new InlineKeyboard();
     for (const p of positions.slice(0, 20)) {
+      const ver = p.protocol === 'v4' ? 'v4' : 'v3';
       kb.text(
-        `#${p.tokenId} ${p.symbol0}/${p.symbol1} $${p.valueUsd.toFixed(0)}`,
-        `close:${p.tokenId}`,
+        `#${p.tokenId} [${ver}] ${p.symbol0}/${p.symbol1} $${p.valueUsd.toFixed(0)}`,
+        `close:${ver}:${p.tokenId}`,
       ).row();
     }
     await ctx.reply('Select position to fully close:', { reply_markup: kb });

@@ -29,7 +29,7 @@ import { getTokenPriceUsd, formatUsd } from '../price/dexscreener.js';
 
 export type MintParams = {
   chainId: SupportedChainId;
-  poolAddress: Address;
+  poolAddress: Address | string;
   depositToken: Address;
   balancePercent: number;
   widthPercent: RangePreset;
@@ -48,11 +48,12 @@ export type MintResult = {
   depositToken: Address;
   depositAmount: bigint;
   txLink: string;
-  poolAddress: Address;
+  poolAddress: Address | string;
   fee: number;
   token0: Address;
   token1: Address;
   wrap?: WrapResult;
+  protocol?: 'v3' | 'v4';
 };
 
 async function ensureAllowance(
@@ -83,7 +84,44 @@ async function ensureAllowance(
   await client.waitForTransactionReceipt({ hash });
 }
 
-export async function mintSingleSided(params: MintParams): Promise<MintResult> {
+export type MintParamsWithProtocol = MintParams & {
+  protocol?: 'v3' | 'v4';
+  poolKey?: import('./v4.js').V4PoolKey;
+  poolId?: import('viem').Hex;
+};
+
+export async function mintSingleSided(params: MintParamsWithProtocol): Promise<MintResult> {
+  if (params.protocol === 'v4' && params.poolKey && params.poolId) {
+    const { mintV4SingleSided } = await import('./v4.js');
+    const r = await mintV4SingleSided({
+      chainId: params.chainId,
+      poolId: params.poolId,
+      poolKey: params.poolKey,
+      depositToken: params.depositToken,
+      balancePercent: params.balancePercent,
+      widthPercent: params.widthPercent,
+      edgeBufferPercent: params.edgeBufferPercent,
+    });
+    return {
+      hash: r.hash,
+      tokenId: r.tokenId,
+      amount0: r.amount0,
+      amount1: r.amount1,
+      tickLower: r.tickLower,
+      tickUpper: r.tickUpper,
+      currentTick: r.currentTick,
+      depositToken: r.depositToken,
+      depositAmount: r.depositAmount,
+      txLink: r.txLink,
+      poolAddress: r.poolAddress,
+      fee: r.fee,
+      token0: r.token0,
+      token1: r.token1,
+      wrap: r.wrap,
+      protocol: 'v4',
+    };
+  }
+
   const {
     chainId,
     poolAddress,
@@ -93,8 +131,10 @@ export async function mintSingleSided(params: MintParams): Promise<MintResult> {
     edgeBufferPercent = 1,
   } = params;
 
+  const v3PoolAddress = poolAddress as Address;
+
   // Fresh pool state right before building ticks (avoid stale price → in-range mint)
-  let pool = await loadPool(chainId, poolAddress);
+  let pool = await loadPool(chainId, v3PoolAddress);
   const depositLower = depositToken.toLowerCase();
   const isToken0 = pool.token0.address.toLowerCase() === depositLower;
   const isToken1 = pool.token1.address.toLowerCase() === depositLower;
@@ -119,7 +159,7 @@ export async function mintSingleSided(params: MintParams): Promise<MintResult> {
   if (wrapResult) wrap = wrapResult;
 
   // Re-load tick after wrap (time passed)
-  pool = await loadPool(chainId, poolAddress);
+  pool = await loadPool(chainId, v3PoolAddress);
 
   const { tickLower, tickUpper, edgeBufferTicks, side } = computeSingleSidedRange({
     currentTick: pool.tick,
@@ -156,7 +196,7 @@ export async function mintSingleSided(params: MintParams): Promise<MintResult> {
   await ensureAllowance(chainId, depositToken, npm, depositAmount);
 
   // Refresh tick once more right before submit (price may have moved)
-  pool = await loadPool(chainId, poolAddress);
+  pool = await loadPool(chainId, v3PoolAddress);
   assertOutOfRange({
     currentTick: pool.tick,
     tickLower,
@@ -308,13 +348,29 @@ export async function mintSingleSided(params: MintParams): Promise<MintResult> {
  */
 export async function describeMintPreview(params: {
   chainId: SupportedChainId;
-  poolAddress: Address;
+  poolAddress: Address | string;
   depositToken: Address;
   balancePercent: number;
   widthPercent: RangePreset;
   edgeBufferPercent?: number;
+  protocol?: 'v3' | 'v4';
+  poolKey?: import('./v4.js').V4PoolKey;
+  poolId?: import('viem').Hex;
 }): Promise<string> {
-  const pool = await loadPool(params.chainId, params.poolAddress);
+  if (params.protocol === 'v4' && params.poolKey && params.poolId) {
+    const { describeV4MintPreview } = await import('./v4.js');
+    return describeV4MintPreview({
+      chainId: params.chainId,
+      poolId: params.poolId,
+      poolKey: params.poolKey,
+      depositToken: params.depositToken,
+      balancePercent: params.balancePercent,
+      widthPercent: params.widthPercent,
+      edgeBufferPercent: params.edgeBufferPercent,
+    });
+  }
+
+  const pool = await loadPool(params.chainId, params.poolAddress as Address);
   const depMeta = await getTokenMeta(params.chainId, params.depositToken);
   const eff = await getEffectiveDepositBalance(params.chainId, params.depositToken);
   const amount = parsePercentOfBalance(eff.effective, params.balancePercent);

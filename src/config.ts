@@ -28,7 +28,10 @@ export function isSupportedChainId(id: number): id is SupportedChainId {
   return (SUPPORTED_CHAIN_IDS as readonly number[]).includes(id);
 }
 
-/** Official Uniswap v3 + known tokens per chain */
+/** Canonical Permit2 (same on most EVM chains Uniswap deploys to) */
+export const PERMIT2 = '0x000000000022D473030F116dDEE9F6B43aC78BA3' as Address;
+
+/** Official Uniswap v3 + v4 + known tokens per chain */
 export const CHAINS = {
   4663: {
     id: 4663 as const,
@@ -47,6 +50,10 @@ export const CHAINS = {
     /** Primary stable on Robinhood */
     usdg: '0x5fc5360D0400a0Fd4f2af552ADD042D716F1d168' as Address,
     usdc: (process.env.USDC_4663 as Address | undefined) ?? undefined,
+    // Uniswap v4 (official deployments)
+    v4PoolManager: '0x8366a39cc670b4001a1121b8f6a443a643e40951' as Address,
+    v4PositionManager: '0x58daec3116aae6d93017baaea7749052e8a04fa7' as Address,
+    v4StateView: '0xf3334192d15450cdd385c8b70e03f9a6bd9e673b' as Address,
   },
   56: {
     id: 56 as const,
@@ -64,8 +71,14 @@ export const CHAINS = {
     wrapped: '0xbb4CdB9CBd36B01bD1cBaEBF2De08d9173bc095c' as Address,
     usdg: undefined as Address | undefined,
     usdc: '0x8AC76a51cc950d9822D68b83fE1Ad97B32Cd580d' as Address,
+    // Uniswap v4 (official deployments)
+    v4PoolManager: '0x28e2ea090877bf75740558f6bfb36a5ffee9e9df' as Address,
+    v4PositionManager: '0x7a4a5c919ae2541aed11041a1aeee68f1287f95b' as Address,
+    v4StateView: '0xd13dd3d6e93f276fafc9db9e6bb47c1180aee0c4' as Address,
   },
 } as const;
+
+export type ProtocolVersion = 'v3' | 'v4';
 
 export const RANGE_PRESETS = [20, 30, 50] as const;
 export type RangePreset = (typeof RANGE_PRESETS)[number];
