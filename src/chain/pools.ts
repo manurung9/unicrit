@@ -6,6 +6,9 @@ import { fetchUniswapV3PoolsForToken, type DexPair } from '../price/dexscreener.
 import { getTokenMeta, type TokenMeta } from './tokens.js';
 import { listV4PoolsForToken, type ListedV4Pool, type V4PoolKey } from './v4.js';
 
+/** Hide dust / noise pools in the picker (USD TVL) */
+export const MIN_POOL_TVL_USD = 2_000;
+
 export type PoolInfo = {
   address: Address;
   token0: TokenMeta;
@@ -73,8 +76,18 @@ export async function listPoolsForToken(
     ),
   ];
 
-  merged.sort((a, b) => b.tvlUsd - a.tvlUsd);
-  return merged;
+  const filtered = merged.filter((p) => (p.tvlUsd ?? 0) >= MIN_POOL_TVL_USD);
+  filtered.sort((a, b) => b.tvlUsd - a.tvlUsd);
+  if (merged.length && !filtered.length) {
+    console.warn(
+      `[pools] all ${merged.length} pool(s) below min TVL $${MIN_POOL_TVL_USD}`,
+    );
+  } else if (merged.length > filtered.length) {
+    console.log(
+      `[pools] showing ${filtered.length}/${merged.length} (min TVL $${MIN_POOL_TVL_USD})`,
+    );
+  }
+  return filtered;
 }
 
 async function listV3PoolsForToken(

@@ -14,7 +14,7 @@ import {
 import { requireAuth } from './auth.js';
 import { getSession, resetFlow, syncSessionFromPrefs } from './session.js';
 import { getHotWalletAddress } from '../chain/clients.js';
-import { listPoolsForToken } from '../chain/pools.js';
+import { listPoolsForToken, MIN_POOL_TVL_USD } from '../chain/pools.js';
 import { describeMintPreview, mintSingleSided } from '../chain/mint.js';
 import { formatPositionLine, listPositions } from '../chain/positions.js';
 import { closePosition } from '../chain/close.js';
@@ -960,7 +960,10 @@ export function createBot(): Bot {
       try {
         const pools = await listPoolsForToken(s.chainId, ca);
         if (!pools.length) {
-          await ctx.reply('No Uniswap v3/v4 pools found for this token on the selected chain.');
+          await ctx.reply(
+            `No Uniswap v3/v4 pools with TVL ≥ $${MIN_POOL_TVL_USD.toLocaleString()} ` +
+              `on ${CHAINS[s.chainId].name} for this token.`,
+          );
           return;
         }
         s.tokenCa = ca;
