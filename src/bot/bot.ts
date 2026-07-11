@@ -390,8 +390,21 @@ export function createBot(): Bot {
       lines.push(`\n${CHAINS[chainId].name} (${chainId})`);
       try {
         const native = await withTimeout(getNativeBalance(chainId), 12_000, 'native');
+        const nativeHuman = humanToFloat(native, 18);
+        // Price native via wrapped (WETH/WBNB) — same USD rate
+        let usdStr = '';
+        try {
+          const usd = await withTimeout(
+            valueUsd(chainId, CHAINS[chainId].wrapped, nativeHuman),
+            8_000,
+            'native price',
+          );
+          if (usd > 0) usdStr = ` (~${formatUsd(usd)})`;
+        } catch {
+          /* price optional */
+        }
         lines.push(
-          `  ${CHAINS[chainId].nativeSymbol} (native): ${formatUnits(native, 18)}`,
+          `  ${CHAINS[chainId].nativeSymbol} (native): ${formatUnits(native, 18)}${usdStr}`,
         );
       } catch (e) {
         const msg = e instanceof Error ? e.message : 'error';
@@ -405,7 +418,7 @@ export function createBot(): Bot {
           let usdStr = '';
           try {
             const usd = await withTimeout(valueUsd(chainId, asset.address, human), 8_000, 'price');
-            usdStr = ` (~${formatUsd(usd)})`;
+            if (usd > 0) usdStr = ` (~${formatUsd(usd)})`;
           } catch {
             /* price optional */
           }
@@ -1196,6 +1209,38 @@ function mark(on: boolean, label: string): string {
   return on ? `✓ ${label}` : label;
 }
 
+/** Size line with ~USD (fixed uses deposit mode unit: WETH or USDG/USDC). */
+async function formatSizeLineWithUsd(
+  prefs: ReturnType<typeof getUserPrefs>,
+): Promise<string> {
+  if (prefs.sizeMode === 'percent') {
+    return `${prefs.balancePercent}% of balance`;
+  }
+  const chainId = prefs.chainId;
+  const c = CHAINS[chainId];
+  const amt = prefs.fixedAmountHuman;
+  const stableName = chainId === 4663 ? 'USDG' : 'USDC';
+  const wrappedSym = c.wrappedSymbol;
+
+  try {
+    if (prefs.depositMode === 'stable') {
+      // Stables ≈ $1
+      return `${amt} ${stableName} (fixed) · ~${formatUsd(amt)}`;
+    }
+    if (prefs.depositMode === 'wrapped') {
+      const usd = await valueUsd(chainId, c.wrapped, amt);
+      const usdPart = usd > 0 ? ` · ~${formatUsd(usd)}` : '';
+      return `${amt} ${wrappedSym} (fixed)${usdPart}`;
+    }
+    // Auto: show both units so USDG users see stable $ too
+    const wUsd = await valueUsd(chainId, c.wrapped, amt);
+    const wPart = wUsd > 0 ? `~${formatUsd(wUsd)} as ${wrappedSym}` : wrappedSym;
+    return `${amt} fixed · ${wPart} / ~${formatUsd(amt)} as ${stableName}`;
+  } catch {
+    return formatSizePref(prefs);
+  }
+}
+
 async function replySettings(ctx: Context, edit = false): Promise<void> {
   const prefs = getUserPrefs(ctx.from!.id);
   syncSessionFromPrefs(ctx.from!.id);
@@ -1217,13 +1262,14 @@ async function replySettings(ctx: Context, edit = false): Promise<void> {
       : prefs.closeSwapTarget === 'eth'
         ? `→${native} (meme+USDG)`
         : `→${stableName} (meme)`;
-  const sizeLine = formatSizePref(prefs);
+  const sizeLine = await formatSizeLineWithUsd(prefs);
   const text =
     `⚙️ Settings (all inline · saved)\n\n` +
     `Chain: ${CHAINS[prefs.chainId].name} (${prefs.chainId})\n` +
     `Range width: ${prefs.widthPercent}%\n` +
     `Size: ${sizeLine}\n` +
-    `  (% of balance OR fixed deposit-token amount, e.g. 0.1 WETH)\n` +
+    `  (% of balance OR fixed deposit-token amount)\n` +
+    `  e.g. 0.1 WETH · ~$X  or  50 USDG · ~$50\n` +
     `  Custom: tap Custom% / Custom fix, then type a number\n` +
     `Deposit: ${depLabel}\n` +
     `Close auto-swap: ${closeLabel}\n` +
