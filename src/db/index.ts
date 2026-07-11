@@ -9,10 +9,19 @@ export type DepositMode = 'auto' | 'wrapped' | 'stable';
 /** After close: where to auto-swap recovered tokens */
 export type CloseSwapTarget = 'off' | 'eth' | 'usdg';
 
+/** percent of balance vs fixed deposit-token amount (e.g. 0.1 WETH) */
+export type SizeMode = 'percent' | 'fixed';
+
+export const FIXED_AMOUNT_PRESETS = [0.05, 0.1, 0.25, 0.5] as const;
+
 export type UserPrefs = {
   chainId: SupportedChainId;
   widthPercent: RangePreset;
   balancePercent: number;
+  /** percent = use balancePercent; fixed = use fixedAmountHuman of deposit token */
+  sizeMode: SizeMode;
+  /** Human units of deposit asset when sizeMode=fixed (e.g. 0.1 ETH/WETH) */
+  fixedAmountHuman: number;
   /** auto = WETH if in pool else stable; wrapped = WETH/WBNB; stable = USDG/USDC */
   depositMode: DepositMode;
   /**
@@ -86,6 +95,8 @@ export const DEFAULT_PREFS: UserPrefs = {
   chainId: 4663,
   widthPercent: 20,
   balancePercent: 50,
+  sizeMode: 'percent',
+  fixedAmountHuman: 0.1,
   depositMode: 'auto',
   closeSwapTarget: 'eth',
   autoSwapEthToStable: true,
@@ -116,6 +127,16 @@ function parseCloseSwapTarget(p: Partial<UserPrefs> | undefined): CloseSwapTarge
   return 'eth';
 }
 
+function parseSizeMode(v: unknown): SizeMode {
+  return v === 'fixed' ? 'fixed' : 'percent';
+}
+
+function parseFixedAmount(v: unknown): number {
+  const n = Number(v);
+  if (Number.isFinite(n) && n > 0 && n <= 1_000_000) return n;
+  return DEFAULT_PREFS.fixedAmountHuman;
+}
+
 export function getUserPrefs(telegramUserId: number): UserPrefs {
   const s = load();
   const p = s.prefs[String(telegramUserId)] as Partial<UserPrefs> | undefined;
@@ -129,10 +150,18 @@ export function getUserPrefs(telegramUserId: number): UserPrefs {
       typeof p.balancePercent === 'number' && p.balancePercent > 0 && p.balancePercent <= 100
         ? p.balancePercent
         : 50,
+    sizeMode: parseSizeMode(p.sizeMode),
+    fixedAmountHuman: parseFixedAmount(p.fixedAmountHuman),
     depositMode: parseDepositMode(p.depositMode),
     closeSwapTarget: parseCloseSwapTarget(p),
     autoSwapEthToStable: parseBool(p.autoSwapEthToStable, true),
   };
+}
+
+/** Human-readable size line for settings / previews */
+export function formatSizePref(p: Pick<UserPrefs, 'sizeMode' | 'balancePercent' | 'fixedAmountHuman'>): string {
+  if (p.sizeMode === 'fixed') return `${p.fixedAmountHuman} (fixed)`;
+  return `${p.balancePercent}% of balance`;
 }
 
 export function setUserPrefs(

@@ -35,6 +35,8 @@ import {
   setUserPrefs,
   getUserPrefs,
   setPositionLabel,
+  formatSizePref,
+  FIXED_AMOUNT_PRESETS,
 } from '../db/index.js';
 import { computePositionPnl, portfolioSummary } from '../pnl/compute.js';
 import type { Address } from 'viem';
@@ -160,9 +162,23 @@ export function createBot(): Bot {
       await ctx.answerCallbackQuery({ text: 'Invalid' });
       return;
     }
-    setUserPrefs(ctx.from!.id, { balancePercent: pct });
+    setUserPrefs(ctx.from!.id, { sizeMode: 'percent', balancePercent: pct });
     syncSessionFromPrefs(ctx.from!.id);
     await ctx.answerCallbackQuery({ text: `Amount ${pct}% ✓` });
+    await replySettings(ctx, true);
+  });
+
+  // Fixed deposit amount (deposit-token units, e.g. 0.1 WETH)
+  bot.callbackQuery(/^set:fix:(0\.05|0\.1|0\.25|0\.5)$/, async (ctx) => {
+    if (!(await requireAuth(ctx))) return;
+    const amt = Number(ctx.match![1]);
+    if (!FIXED_AMOUNT_PRESETS.includes(amt as (typeof FIXED_AMOUNT_PRESETS)[number])) {
+      await ctx.answerCallbackQuery({ text: 'Invalid' });
+      return;
+    }
+    setUserPrefs(ctx.from!.id, { sizeMode: 'fixed', fixedAmountHuman: amt });
+    syncSessionFromPrefs(ctx.from!.id);
+    await ctx.answerCallbackQuery({ text: `Fixed ${amt} ✓` });
     await replySettings(ctx, true);
   });
 
@@ -210,7 +226,7 @@ export function createBot(): Bot {
     try {
       await ctx.editMessageText(
         `Settings saved.\n` +
-          `${CHAINS[p.chainId].name} · width ${p.widthPercent}% · amount ${p.balancePercent}% · deposit ${p.depositMode}\n` +
+          `${CHAINS[p.chainId].name} · width ${p.widthPercent}% · size ${formatSizePref(p)} · deposit ${p.depositMode}\n` +
           `Close auto-swap: ${closeL} · Mint ETH→stable: ${p.autoSwapEthToStable ? 'ON' : 'OFF'}\n\n` +
           `Paste a token CA to mint.`,
       );
@@ -331,7 +347,7 @@ export function createBot(): Bot {
     await ctx.reply(
       `Mint on ${CHAINS[s.chainId].name}.\n` +
         `Paste a token CA → pick pool.\n` +
-        `(settings: width ${s.widthPercent}% · amount ${s.balancePercent}% · deposit ${s.depositMode})`,
+        `(settings: width ${s.widthPercent}% · size ${formatSizePref(s)} · deposit ${s.depositMode})`,
     );
   });
 
@@ -401,6 +417,8 @@ export function createBot(): Bot {
         poolAddress: s.selectedPool.poolAddress,
         depositToken: dep.address,
         balancePercent: s.balancePercent,
+        sizeMode: s.sizeMode,
+        fixedAmountHuman: s.fixedAmountHuman,
         widthPercent: s.widthPercent,
         protocol: s.selectedPool.protocol,
         poolKey: s.selectedPool.poolKey,
@@ -421,7 +439,7 @@ export function createBot(): Bot {
       await ctx.editMessageText(
         `Confirm mint · ${CHAINS[s.chainId].name} · ${ver}\n` +
           `${s.selectedPool.otherSymbol} · fee ${((s.selectedPool.fee ?? 0) / 10000).toFixed(2)}% · TVL ${tvl}\n` +
-          `width ${s.widthPercent}% · amount ${s.balancePercent}% · ${dep.symbol}\n\n` +
+          `width ${s.widthPercent}% · size ${formatSizePref(s)} · ${dep.symbol}\n\n` +
           `${preview}`,
         { reply_markup: kb },
       );
@@ -490,6 +508,8 @@ export function createBot(): Bot {
           poolAddress: s.selectedPool.poolAddress,
           depositToken: s.depositToken,
           balancePercent: s.balancePercent,
+          sizeMode: s.sizeMode,
+          fixedAmountHuman: s.fixedAmountHuman,
           widthPercent: s.widthPercent,
           protocol: s.selectedPool.protocol,
           poolKey: s.selectedPool.poolKey,
@@ -503,7 +523,7 @@ export function createBot(): Bot {
           .text('⚙️ Width…', 'pool:pickwidth')
           .text('💱 Asset…', 'pool:pickasset');
         await ctx.editMessageText(
-          `Confirm mint · width ${w}%\n\n${preview}`,
+          `Confirm mint · width ${w}% · size ${formatSizePref(s)}\n\n${preview}`,
           { reply_markup: kb },
         );
       } catch (e) {
@@ -592,6 +612,7 @@ export function createBot(): Bot {
       // Auto ETH/WETH → USDG/USDC when deposit is stable and we don't have enough
       if (prefs.autoSwapEthToStable) {
         const { isStableToken, ensureStableFromEth } = await import('../chain/swap.js');
+        const { resolveDepositAmount, humanToRaw } = await import('../chain/tokens.js');
         if (isStableToken(s.chainId, s.depositToken)) {
           const wrapped = CHAINS[s.chainId].wrapped;
           const depMeta0 = await getTokenMeta(s.chainId, s.depositToken);
@@ -599,17 +620,27 @@ export function createBot(): Bot {
           const ethEff = await getEffectiveDepositBalance(s.chainId, wrapped);
           const ethPx = (await getTokenPriceUsd(s.chainId, wrapped)) ?? 0;
 
-          // Target: balancePercent of (stable + eth-valued-as-stable)
           let target = 0n;
-          if (stableBal > 0n) {
+          if (prefs.sizeMode === 'fixed') {
+            // Fixed amount is in deposit-token units (USDG)
+            target = humanToRaw(prefs.fixedAmountHuman, depMeta0.decimals);
+            // If user meant fixed ETH but deposit is stable, fund ~fixed ETH worth of stable
+            // Prefer fixed as stable units; if zero bal and eth available, convert eth→stable for target
+          } else if (stableBal > 0n) {
             target = parsePercentOfBalance(stableBal, s.balancePercent);
           }
           if (ethPx > 0 && ethEff.effective > 0n) {
-            const ethBudget = parsePercentOfBalance(ethEff.effective, s.balancePercent);
+            let ethBudget: bigint;
+            if (prefs.sizeMode === 'fixed') {
+              // Use fixed ETH amount as eth budget for stable buy when short
+              ethBudget = humanToRaw(prefs.fixedAmountHuman, 18);
+              if (ethBudget > ethEff.effective) ethBudget = ethEff.effective;
+            } else {
+              ethBudget = parsePercentOfBalance(ethEff.effective, s.balancePercent);
+            }
             const fromEth = BigInt(
               Math.floor(humanToFloat(ethBudget, 18) * ethPx * 10 ** depMeta0.decimals),
             );
-            // Use max of stable-only % and eth budget — typical case: 0 stable, fund from ETH
             if (fromEth > target) target = fromEth;
           }
 
@@ -627,6 +658,7 @@ export function createBot(): Bot {
               console.warn('[mint auto stable]', msg);
             }
           }
+          void resolveDepositAmount;
         }
       }
 
@@ -635,6 +667,8 @@ export function createBot(): Bot {
         poolAddress: selected.poolAddress,
         depositToken: s.depositToken,
         balancePercent: s.balancePercent,
+        sizeMode: s.sizeMode,
+        fixedAmountHuman: s.fixedAmountHuman,
         widthPercent: s.widthPercent,
         protocol: selected.protocol ?? 'v3',
         poolKey: selected.poolKey,
@@ -955,7 +989,7 @@ export function createBot(): Bot {
 
       await ctx.reply(
         `Fetching Uniswap v3/v4 pools on ${CHAINS[s.chainId].name}…\n` +
-          `(width ${s.widthPercent}% · amount ${s.balancePercent}% · deposit ${s.depositMode})`,
+          `(width ${s.widthPercent}% · size ${formatSizePref(s)} · deposit ${s.depositMode})`,
       );
       try {
         const pools = await listPoolsForToken(s.chainId, ca);
@@ -1004,7 +1038,8 @@ export function createBot(): Bot {
         return;
       }
       s.balancePercent = pct;
-      setUserPrefs(ctx.from!.id, { balancePercent: pct });
+      s.sizeMode = 'percent';
+      setUserPrefs(ctx.from!.id, { sizeMode: 'percent', balancePercent: pct });
       s.step = 'confirm_mint';
       try {
         const preview = await describeMintPreview({
@@ -1012,14 +1047,13 @@ export function createBot(): Bot {
           poolAddress: s.selectedPool.poolAddress,
           depositToken: s.depositToken,
           balancePercent: pct,
+          sizeMode: 'percent',
+          fixedAmountHuman: s.fixedAmountHuman,
           widthPercent: s.widthPercent,
           protocol: s.selectedPool.protocol,
           poolKey: s.selectedPool.poolKey,
           poolId: s.selectedPool.poolId,
         });
-        const eff = await getEffectiveDepositBalance(s.chainId, s.depositToken);
-        const meta = await getTokenMeta(s.chainId, s.depositToken);
-        const amt = parsePercentOfBalance(eff.effective, pct);
         const kb = new InlineKeyboard()
           .text('✅ Confirm mint', 'mint:confirm')
           .text('❌ Cancel', 'mint:cancel');
@@ -1064,11 +1098,13 @@ async function replySettings(ctx: Context, edit = false): Promise<void> {
       : prefs.closeSwapTarget === 'eth'
         ? `→${native} (meme+USDG)`
         : `→${stableName} (meme)`;
+  const sizeLine = formatSizePref(prefs);
   const text =
     `⚙️ Settings (all inline · saved)\n\n` +
     `Chain: ${CHAINS[prefs.chainId].name} (${prefs.chainId})\n` +
     `Range width: ${prefs.widthPercent}%\n` +
-    `Amount: ${prefs.balancePercent}% of balance\n` +
+    `Size: ${sizeLine}\n` +
+    `  (% of balance OR fixed deposit-token amount, e.g. 0.1 WETH)\n` +
     `Deposit: ${depLabel}\n` +
     `Close auto-swap: ${closeLabel}\n` +
     `Mint ${native}→${stableName}: ${prefs.autoSwapEthToStable ? 'ON' : 'OFF'}\n\n` +
@@ -1085,10 +1121,40 @@ async function replySettings(ctx: Context, edit = false): Promise<void> {
     .text(mark(prefs.widthPercent === 50, 'Width 50%'), 'set:width:50')
     .row()
     // Amount %
-    .text(mark(prefs.balancePercent === 10, 'Amt 10%'), 'set:amt:10')
-    .text(mark(prefs.balancePercent === 25, 'Amt 25%'), 'set:amt:25')
-    .text(mark(prefs.balancePercent === 50, 'Amt 50%'), 'set:amt:50')
-    .text(mark(prefs.balancePercent === 100, 'Amt 100%'), 'set:amt:100')
+    .text(
+      mark(prefs.sizeMode === 'percent' && prefs.balancePercent === 10, 'Amt 10%'),
+      'set:amt:10',
+    )
+    .text(
+      mark(prefs.sizeMode === 'percent' && prefs.balancePercent === 25, 'Amt 25%'),
+      'set:amt:25',
+    )
+    .text(
+      mark(prefs.sizeMode === 'percent' && prefs.balancePercent === 50, 'Amt 50%'),
+      'set:amt:50',
+    )
+    .text(
+      mark(prefs.sizeMode === 'percent' && prefs.balancePercent === 100, 'Amt 100%'),
+      'set:amt:100',
+    )
+    .row()
+    // Fixed amounts (deposit token units)
+    .text(
+      mark(prefs.sizeMode === 'fixed' && prefs.fixedAmountHuman === 0.05, 'Fix 0.05'),
+      'set:fix:0.05',
+    )
+    .text(
+      mark(prefs.sizeMode === 'fixed' && prefs.fixedAmountHuman === 0.1, 'Fix 0.1'),
+      'set:fix:0.1',
+    )
+    .text(
+      mark(prefs.sizeMode === 'fixed' && prefs.fixedAmountHuman === 0.25, 'Fix 0.25'),
+      'set:fix:0.25',
+    )
+    .text(
+      mark(prefs.sizeMode === 'fixed' && prefs.fixedAmountHuman === 0.5, 'Fix 0.5'),
+      'set:fix:0.5',
+    )
     .row()
     // Deposit mode
     .text(mark(prefs.depositMode === 'auto', 'Dep Auto'), 'set:dep:auto')

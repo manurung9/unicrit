@@ -12,8 +12,9 @@ import { assertOutOfRange, computeSingleSidedRange } from './ticks.js';
 import {
   formatUnits,
   getTokenMeta,
-  parsePercentOfBalance,
+  resolveDepositAmount,
   humanToFloat,
+  type SizeMode,
 } from './tokens.js';
 import {
   ensureWrappedBalance,
@@ -32,6 +33,9 @@ export type MintParams = {
   poolAddress: Address | string;
   depositToken: Address;
   balancePercent: number;
+  /** percent (default) or fixed deposit-token amount */
+  sizeMode?: SizeMode;
+  fixedAmountHuman?: number;
   widthPercent: RangePreset;
   /** Near-edge buffer below/above market in % price (default 1) */
   edgeBufferPercent?: number;
@@ -99,6 +103,8 @@ export async function mintSingleSided(params: MintParamsWithProtocol): Promise<M
       poolKey: params.poolKey,
       depositToken: params.depositToken,
       balancePercent: params.balancePercent,
+      sizeMode: params.sizeMode,
+      fixedAmountHuman: params.fixedAmountHuman,
       widthPercent: params.widthPercent,
       edgeBufferPercent: params.edgeBufferPercent,
     });
@@ -127,6 +133,8 @@ export async function mintSingleSided(params: MintParamsWithProtocol): Promise<M
     poolAddress,
     depositToken,
     balancePercent,
+    sizeMode = 'percent',
+    fixedAmountHuman = 0.1,
     widthPercent,
     edgeBufferPercent = 1,
   } = params;
@@ -151,8 +159,14 @@ export async function mintSingleSided(params: MintParamsWithProtocol): Promise<M
     );
   }
 
-  const depositAmount = parsePercentOfBalance(eff.effective, balancePercent);
-  if (depositAmount <= 0n) throw new Error('Deposit amount is 0 — increase %');
+  const depMetaEarly = await getTokenMeta(chainId, depositToken);
+  const depositAmount = resolveDepositAmount(eff.effective, {
+    sizeMode,
+    balancePercent,
+    fixedAmountHuman,
+    decimals: depMetaEarly.decimals,
+    symbol: depMetaEarly.symbol,
+  });
 
   let wrap: WrapResult | undefined;
   const wrapResult = await ensureWrappedBalance(chainId, depositToken, depositAmount);
@@ -351,6 +365,8 @@ export async function describeMintPreview(params: {
   poolAddress: Address | string;
   depositToken: Address;
   balancePercent: number;
+  sizeMode?: SizeMode;
+  fixedAmountHuman?: number;
   widthPercent: RangePreset;
   edgeBufferPercent?: number;
   protocol?: 'v3' | 'v4';
@@ -365,6 +381,8 @@ export async function describeMintPreview(params: {
       poolKey: params.poolKey,
       depositToken: params.depositToken,
       balancePercent: params.balancePercent,
+      sizeMode: params.sizeMode,
+      fixedAmountHuman: params.fixedAmountHuman,
       widthPercent: params.widthPercent,
       edgeBufferPercent: params.edgeBufferPercent,
     });
@@ -373,10 +391,20 @@ export async function describeMintPreview(params: {
   const pool = await loadPool(params.chainId, params.poolAddress as Address);
   const depMeta = await getTokenMeta(params.chainId, params.depositToken);
   const eff = await getEffectiveDepositBalance(params.chainId, params.depositToken);
-  const amount = parsePercentOfBalance(eff.effective, params.balancePercent);
+  const amount = resolveDepositAmount(eff.effective, {
+    sizeMode: params.sizeMode ?? 'percent',
+    balancePercent: params.balancePercent,
+    fixedAmountHuman: params.fixedAmountHuman ?? 0.1,
+    decimals: depMeta.decimals,
+    symbol: depMeta.symbol,
+  });
   const amountHuman = humanToFloat(amount, depMeta.decimals);
   const px = (await getTokenPriceUsd(params.chainId, params.depositToken)) ?? 0;
   const valueUsd = amountHuman * px;
+  const sizeLabel =
+    (params.sizeMode ?? 'percent') === 'fixed'
+      ? `${params.fixedAmountHuman ?? 0.1} fixed`
+      : `${params.balancePercent}%`;
 
   const isToken0 = pool.token0.address.toLowerCase() === params.depositToken.toLowerCase();
   const { tickLower, tickUpper, side } = computeSingleSidedRange({
@@ -427,7 +455,7 @@ export async function describeMintPreview(params: {
 
   return (
     `Value deposited: ${formatUnits(amount, depMeta.decimals)} ${depMeta.symbol}` +
-    ` (${params.balancePercent}% · ${formatUsd(valueUsd)})\n` +
+    ` (${sizeLabel} · ${formatUsd(valueUsd)})\n` +
     `Range: ${range}\n` +
     `Current price: ${currentPriceStr}\n` +
     `Pool: ${pool.token0.symbol}/${pool.token1.symbol} ${(pool.fee / 10000).toFixed(2)}% · ${sideNote}` +

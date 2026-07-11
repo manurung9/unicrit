@@ -1,7 +1,7 @@
 import type { Address } from 'viem';
 import type { RangePreset, SupportedChainId } from '../config.js';
 import type { ListedPool } from '../chain/pools.js';
-import { getUserPrefs, type DepositMode } from '../db/index.js';
+import { getUserPrefs, type DepositMode, type SizeMode } from '../db/index.js';
 
 export type FlowStep =
   | 'idle'
@@ -17,6 +17,8 @@ export type UserSession = {
   chainId: SupportedChainId;
   widthPercent: RangePreset;
   balancePercent: number;
+  sizeMode: SizeMode;
+  fixedAmountHuman: number;
   depositMode: DepositMode;
   step: FlowStep;
   tokenCa?: Address;
@@ -39,6 +41,8 @@ export function getSession(userId: number): UserSession {
       chainId: prefs.chainId,
       widthPercent: prefs.widthPercent,
       balancePercent: prefs.balancePercent,
+      sizeMode: prefs.sizeMode,
+      fixedAmountHuman: prefs.fixedAmountHuman,
       depositMode: prefs.depositMode,
       step: 'idle',
     };
@@ -54,6 +58,8 @@ export function syncSessionFromPrefs(userId: number): UserSession {
   s.chainId = prefs.chainId;
   s.widthPercent = prefs.widthPercent;
   s.balancePercent = prefs.balancePercent;
+  s.sizeMode = prefs.sizeMode;
+  s.fixedAmountHuman = prefs.fixedAmountHuman;
   s.depositMode = prefs.depositMode;
   return s;
 }
@@ -61,7 +67,7 @@ export function syncSessionFromPrefs(userId: number): UserSession {
 /** Reset mint/close flow; keep persistent prefs. */
 export function resetFlow(userId: number): void {
   const s = getSession(userId);
-  const { chainId, widthPercent, balancePercent, depositMode } = s;
+  const { chainId, widthPercent, balancePercent, sizeMode, fixedAmountHuman, depositMode } = s;
   s.step = 'idle';
   s.tokenCa = undefined;
   s.pools = undefined;
@@ -72,6 +78,8 @@ export function resetFlow(userId: number): void {
   s.chainId = chainId;
   s.widthPercent = widthPercent;
   s.balancePercent = balancePercent;
+  s.sizeMode = sizeMode;
+  s.fixedAmountHuman = fixedAmountHuman;
   s.depositMode = depositMode;
 }
 

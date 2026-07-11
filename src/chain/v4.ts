@@ -40,7 +40,13 @@ import {
   formatUsd,
 } from '../price/dexscreener.js';
 import { fetchTopV4Pools } from '../price/uniswapExplore.js';
-import { getTokenMeta, formatUnits, humanToFloat, parsePercentOfBalance } from './tokens.js';
+import {
+  getTokenMeta,
+  formatUnits,
+  humanToFloat,
+  resolveDepositAmount,
+  type SizeMode,
+} from './tokens.js';
 import {
   ensureWrappedBalance,
   getEffectiveDepositBalance,
@@ -788,6 +794,8 @@ export type V4MintParams = {
   poolKey: V4PoolKey;
   depositToken: Address;
   balancePercent: number;
+  sizeMode?: SizeMode;
+  fixedAmountHuman?: number;
   widthPercent: RangePreset;
   edgeBufferPercent?: number;
 };
@@ -829,6 +837,8 @@ export async function mintV4SingleSided(params: V4MintParams): Promise<V4MintRes
     poolKey,
     depositToken,
     balancePercent,
+    sizeMode = 'percent',
+    fixedAmountHuman = 0.1,
     widthPercent,
     edgeBufferPercent = 1,
   } = params;
@@ -858,8 +868,14 @@ export async function mintV4SingleSided(params: V4MintParams): Promise<V4MintRes
     );
   }
 
-  const depositAmount = parsePercentOfBalance(eff.effective, balancePercent);
-  if (depositAmount <= 0n) throw new Error('Deposit amount is 0 — increase %');
+  const depMetaEarly = await getTokenMeta(chainId, effToken);
+  const depositAmount = resolveDepositAmount(eff.effective, {
+    sizeMode,
+    balancePercent,
+    fixedAmountHuman,
+    decimals: depMetaEarly.decimals,
+    symbol: depMetaEarly.symbol,
+  });
 
   let wrap: WrapResult | undefined;
   // If pool uses wrapped ERC20 currency, wrap native as needed.
@@ -1118,6 +1134,8 @@ export async function describeV4MintPreview(params: {
   poolKey: V4PoolKey;
   depositToken: Address;
   balancePercent: number;
+  sizeMode?: SizeMode;
+  fixedAmountHuman?: number;
   widthPercent: RangePreset;
   edgeBufferPercent?: number;
 }): Promise<string> {
@@ -1130,10 +1148,20 @@ export async function describeV4MintPreview(params: {
   const effToken = depositIsNative ? wrapped : params.depositToken;
   const depMeta = await getTokenMeta(params.chainId, effToken);
   const eff = await getEffectiveDepositBalance(params.chainId, effToken);
-  const amount = parsePercentOfBalance(eff.effective, params.balancePercent);
+  const amount = resolveDepositAmount(eff.effective, {
+    sizeMode: params.sizeMode ?? 'percent',
+    balancePercent: params.balancePercent,
+    fixedAmountHuman: params.fixedAmountHuman ?? 0.1,
+    decimals: depMeta.decimals,
+    symbol: depMeta.symbol,
+  });
   const amountHuman = humanToFloat(amount, depMeta.decimals);
   const px = (await getTokenPriceUsd(params.chainId, effToken)) ?? 0;
   const valueUsd = amountHuman * px;
+  const sizeLabel =
+    (params.sizeMode ?? 'percent') === 'fixed'
+      ? `${params.fixedAmountHuman ?? 0.1} fixed`
+      : `${params.balancePercent}%`;
 
   const { tickLower, tickUpper, side } = computeSingleSidedRange({
     currentTick: pool.tick,
@@ -1178,7 +1206,7 @@ export async function describeV4MintPreview(params: {
 
   return (
     `Value deposited: ${formatUnits(amount, depMeta.decimals)} ${depMeta.symbol}` +
-    ` (${params.balancePercent}% · ${formatUsd(valueUsd)})\n` +
+    ` (${sizeLabel} · ${formatUsd(valueUsd)})\n` +
     `Range: ${range}\n` +
     `Current price: ${currentPriceStr}\n` +
     `Pool: v4 ${pool.token0.symbol}/${pool.token1.symbol} ${(pool.fee / 10000).toFixed(2)}% · ${sideNote}`

@@ -73,6 +73,57 @@ export function parsePercentOfBalance(balance: bigint, percent: number): bigint 
   return (balance * BigInt(scaled)) / 10000n;
 }
 
+/** Human float → raw units (avoids float dust; max 8 fractional digits) */
+export function humanToRaw(amount: number, decimals: number): bigint {
+  if (!Number.isFinite(amount) || amount <= 0) return 0n;
+  const places = Math.min(Math.max(decimals, 0), 18);
+  const s = amount.toFixed(Math.min(places, 8));
+  const neg = s.startsWith('-');
+  const bare = neg ? s.slice(1) : s;
+  const [w, f = ''] = bare.split('.');
+  const whole = BigInt(w || '0');
+  const frac = (f + '0'.repeat(places)).slice(0, places);
+  const raw = whole * 10n ** BigInt(places) + BigInt(frac || '0');
+  return neg ? -raw : raw;
+}
+
+export type SizeMode = 'percent' | 'fixed';
+
+/**
+ * Resolve mint deposit size from prefs.
+ * - percent: balancePercent of effective balance
+ * - fixed: fixedAmountHuman in deposit-token units (e.g. 0.1 WETH)
+ * Caps at effective; throws if zero / below dust.
+ */
+export function resolveDepositAmount(
+  effective: bigint,
+  opts: {
+    sizeMode: SizeMode;
+    balancePercent: number;
+    fixedAmountHuman: number;
+    decimals: number;
+    symbol?: string;
+  },
+): bigint {
+  let amount: bigint;
+  if (opts.sizeMode === 'fixed') {
+    amount = humanToRaw(opts.fixedAmountHuman, opts.decimals);
+    if (amount <= 0n) {
+      throw new Error(`Fixed amount is 0 — set Fix 0.05/0.1/… in /settings`);
+    }
+    if (amount > effective) {
+      const have = Number(effective) / 10 ** opts.decimals;
+      throw new Error(
+        `Need ${opts.fixedAmountHuman} ${opts.symbol ?? 'tokens'} but only ~${have.toFixed(6)} available`,
+      );
+    }
+  } else {
+    amount = parsePercentOfBalance(effective, opts.balancePercent);
+    if (amount <= 0n) throw new Error('Deposit amount is 0 — increase % or fund wallet');
+  }
+  return amount;
+}
+
 export function humanToFloat(amount: bigint, decimals: number): number {
   return Number(amount) / 10 ** decimals;
 }
