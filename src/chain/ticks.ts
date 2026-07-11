@@ -15,10 +15,12 @@ function alignUp(tick: number, spacing: number): number {
 }
 
 /**
- * How far (in usable ticks) to place the near edge from market.
- * max(1 tick spacing, ~edgeBufferPercent of price).
+ * How far (in raw ticks) to place the near edge from market.
+ * - 0 (default): as close as Uniswap allows (adjacent usable tick / on-boundary for token1)
+ * - >0: max(1 tick spacing, ~edgeBufferPercent of price), aligned to spacing
  */
-export function edgeBufferTicks(tickSpacing: number, edgeBufferPercent = 1): number {
+export function edgeBufferTicks(tickSpacing: number, edgeBufferPercent = 0): number {
+  if (edgeBufferPercent <= 0) return 0;
   const pct = Math.min(Math.max(edgeBufferPercent, 0.01), 50);
   const fromPct = ticksForPriceRatio(1 - pct / 100);
   const raw = Math.max(tickSpacing, fromPct);
@@ -33,11 +35,12 @@ export function edgeBufferTicks(tickSpacing: number, edgeBufferPercent = 1): num
  * - current price **above** range  (tick >= tickUpper) → only **token1**
  * - in-range → both tokens (L = min → 0 if one side is 0 → mint reverts)
  *
- * So:
- * - deposit token0 → place range **ABOVE** market (~1% up, then width further up)
- * - deposit token1 → place range **BELOW** market (~1% down, then width further down)
+ * So (default: near edge as tight as possible to market):
+ * - deposit token0 → range **ABOVE** market (tickLower = next usable tick above current)
+ * - deposit token1 → range **BELOW** market (tickUpper = current usable tick or next below)
  *
  * That matches "limit / range-order" single-sided inventory.
+ * Optional edgeBufferPercent pushes the near edge further away for a cushion.
  */
 export function computeSingleSidedRange(params: {
   currentTick: number;
@@ -45,7 +48,7 @@ export function computeSingleSidedRange(params: {
   widthPercent: number;
   /** true if depositing token0 */
   depositIsToken0: boolean;
-  /** % of price for near-edge buffer (default 1) */
+  /** % of price for near-edge buffer (default 0 = tightest legal gap) */
   edgeBufferPercent?: number;
 }): { tickLower: number; tickUpper: number; edgeBufferTicks: number; side: 'above' | 'below' } {
   const {
@@ -53,7 +56,7 @@ export function computeSingleSidedRange(params: {
     tickSpacing,
     widthPercent,
     depositIsToken0,
-    edgeBufferPercent = 1,
+    edgeBufferPercent = 0,
   } = params;
 
   if (widthPercent <= 0 || widthPercent >= 100) {
@@ -69,8 +72,9 @@ export function computeSingleSidedRange(params: {
   const widthAligned = Math.ceil(widthTicks / spacing) * spacing;
 
   if (depositIsToken0) {
-    // Need price BELOW range → currentTick < tickLower → range ABOVE market
-    let tickLower = alignUp(currentTick + edge, spacing);
+    // Need currentTick < tickLower → range ABOVE market (only token0)
+    // Tightest: next usable tick strictly above current (+ optional edge buffer)
+    let tickLower = alignUp(currentTick + Math.max(edge, 1), spacing);
     while (tickLower <= currentTick) {
       tickLower += spacing;
     }
@@ -94,10 +98,13 @@ export function computeSingleSidedRange(params: {
     return { tickLower, tickUpper, edgeBufferTicks: edge, side: 'above' };
   }
 
-  // deposit token1: need price ABOVE range → currentTick >= tickUpper → range BELOW market
+  // deposit token1: need currentTick >= tickUpper → range BELOW market (only token1)
+  // Tightest: highest usable tick at or below current (− optional edge buffer).
+  // On-boundary tickUpper === currentTick is valid (in-range is tick < tickUpper).
   let tickUpper = alignDown(currentTick - edge, spacing);
-  while (tickUpper >= currentTick) {
-    tickUpper -= spacing;
+  if (tickUpper > currentTick) {
+    // only if edge were negative; keep out-of-range
+    tickUpper = alignDown(currentTick, spacing);
   }
   if (tickUpper < minTick + spacing) {
     throw new Error('Cannot place token1 range below market near min tick');

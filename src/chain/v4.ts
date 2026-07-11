@@ -836,7 +836,7 @@ export async function mintV4SingleSided(params: V4MintParams): Promise<V4MintRes
     sizeMode = 'percent',
     fixedAmountHuman = 0.1,
     widthPercent,
-    edgeBufferPercent = 1,
+    edgeBufferPercent = 0,
   } = params;
 
   let pool = await loadV4Pool(chainId, poolKey);
@@ -1164,7 +1164,7 @@ export async function describeV4MintPreview(params: {
     tickSpacing: pool.tickSpacing,
     widthPercent: params.widthPercent,
     depositIsToken0: isToken0,
-    edgeBufferPercent: params.edgeBufferPercent ?? 1,
+    edgeBufferPercent: params.edgeBufferPercent ?? 0,
   });
 
   const range = formatCompactRange({

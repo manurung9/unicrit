@@ -33,7 +33,7 @@ export type MintParams = {
   sizeMode?: SizeMode;
   fixedAmountHuman?: number;
   widthPercent: RangePreset;
-  /** Near-edge buffer below/above market in % price (default 1) */
+  /** Near-edge buffer below/above market in % price (default 0 = tightest) */
   edgeBufferPercent?: number;
 };
 
@@ -132,7 +132,7 @@ export async function mintSingleSided(params: MintParamsWithProtocol): Promise<M
     sizeMode = 'percent',
     fixedAmountHuman = 0.1,
     widthPercent,
-    edgeBufferPercent = 1,
+    edgeBufferPercent = 0,
   } = params;
 
   const v3PoolAddress = poolAddress as Address;
@@ -408,7 +408,7 @@ export async function describeMintPreview(params: {
     tickSpacing: pool.tickSpacing,
     widthPercent: params.widthPercent,
     depositIsToken0: isToken0,
-    edgeBufferPercent: params.edgeBufferPercent ?? 1,
+    edgeBufferPercent: params.edgeBufferPercent ?? 0,
   });
 
   const range = formatCompactRange({
