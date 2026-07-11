@@ -78,9 +78,18 @@ export function priceAtTick(params: {
   return { price, inverse };
 }
 
+function nativeUnit(symbol: string): 'ETH' | 'BNB' | null {
+  const s = symbol.toUpperCase();
+  if (s === 'WETH' || s === 'ETH') return 'ETH';
+  if (s === 'WBNB' || s === 'BNB') return 'BNB';
+  return null;
+}
+
 /**
- * Prefer quote as "base per quote" inverse when pair looks like WETH/meme
- * (show WETH per token which is usually the tiny number in the example).
+ * Compact range for list / mint confirm.
+ * When pair includes WETH/WBNB, always show **native per alt token** (price in ETH/BNB),
+ * regardless of token0/token1 order (handles inverted pairs).
+ * Example: `0.0₅185–0.0₅210 (now 0.0₅190) ETH`
  */
 export function formatCompactRange(params: {
   chainId: number;
@@ -100,20 +109,53 @@ export function formatCompactRange(params: {
   const hi = priceAtTick({ ...params, tick: params.tickUpper });
   const cur = priceAtTick({ ...params, tick: params.currentTick });
 
-  // token1/token0 is "price"; inverse is token0/token1
-  // Example style uses tiny numbers (WETH per meme). Use inverse if either is wrapped native.
-  const s0 = params.symbol0.toUpperCase();
-  const s1 = params.symbol1.toUpperCase();
-  const wrapped = new Set(['WETH', 'WBNB', 'ETH', 'BNB']);
-  const useInverse = wrapped.has(s0) || wrapped.has(s1);
+  // Uniswap price = token1 per token0; inverse = token0 per token1
+  const n0 = nativeUnit(params.symbol0);
+  const n1 = nativeUnit(params.symbol1);
 
-  if (useInverse) {
-    // For token0=WETH token1=MEME: inverse = WETH per MEME (tiny)
-    // lower tick → lower token1/token0 → higher inverse
-    // Range low→high in inverse: hi.inverse → lo.inverse
-    return `${formatSubscriptPrice(hi.inverse)}–${formatSubscriptPrice(lo.inverse)} (now ${formatSubscriptPrice(cur.inverse)})`;
+  // Prefer "ETH (or BNB) per 1 alt token" so inverted WETH-as-token1 pairs
+  // don't show huge alt-per-ETH numbers.
+  if (n0 && !n1) {
+    // token0=native, token1=alt → native/alt = inverse
+    // tickLower → higher inverse; tickUpper → lower inverse → low–high = hi.inv–lo.inv
+    const unit = n0;
+    return `${formatSubscriptPrice(hi.inverse)}–${formatSubscriptPrice(lo.inverse)} (now ${formatSubscriptPrice(cur.inverse)}) ${unit}`;
   }
+  if (n1 && !n0) {
+    // token1=native, token0=alt (inverted) → native/alt = price
+    // tickLower → lower price; tickUpper → higher price
+    const unit = n1;
+    return `${formatSubscriptPrice(lo.price)}–${formatSubscriptPrice(hi.price)} (now ${formatSubscriptPrice(cur.price)}) ${unit}`;
+  }
+
+  // No native in pair: plain token1/token0
   return `${formatSubscriptPrice(lo.price)}–${formatSubscriptPrice(hi.price)} (now ${formatSubscriptPrice(cur.price)})`;
+}
+
+/**
+ * Current spot as native-per-alt when possible, else token1/token0.
+ * e.g. `0.0₅190 ETH` or `1.2345 USDC/TOKEN`
+ */
+export function formatSpotPrice(params: {
+  chainId: number;
+  token0: string;
+  token1: string;
+  decimals0: number;
+  decimals1: number;
+  symbol0: string;
+  symbol1: string;
+  tick: number;
+}): string {
+  const cur = priceAtTick({ ...params, tick: params.tick });
+  const n0 = nativeUnit(params.symbol0);
+  const n1 = nativeUnit(params.symbol1);
+  if (n0 && !n1) {
+    return `${formatSubscriptPrice(cur.inverse)} ${n0}`;
+  }
+  if (n1 && !n0) {
+    return `${formatSubscriptPrice(cur.price)} ${n1}`;
+  }
+  return `${formatSubscriptPrice(cur.price)} ${params.symbol1}/${params.symbol0}`;
 }
 
 export function formatPriceRange(params: {

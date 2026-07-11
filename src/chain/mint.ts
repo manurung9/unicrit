@@ -21,11 +21,7 @@ import {
   getEffectiveDepositBalance,
   type WrapResult,
 } from './wrap.js';
-import {
-  formatCompactRange,
-  formatSubscriptPrice,
-  priceAtTick,
-} from './prices.js';
+import { formatCompactRange, formatSpotPrice } from './prices.js';
 import { getTokenPriceUsd, formatUsd } from '../price/dexscreener.js';
 
 export type MintParams = {
@@ -428,8 +424,7 @@ export async function describeMintPreview(params: {
     currentTick: pool.tick,
   });
 
-  // Standalone current price (prefer WETH-per-token style when applicable)
-  const cur = priceAtTick({
+  const currentPriceStr = formatSpotPrice({
     chainId: params.chainId,
     token0: pool.token0.address,
     token1: pool.token1.address,
@@ -439,13 +434,6 @@ export async function describeMintPreview(params: {
     symbol1: pool.token1.symbol,
     tick: pool.tick,
   });
-  const wrapped = new Set(['WETH', 'WBNB', 'ETH', 'BNB']);
-  const useInverse =
-    wrapped.has(pool.token0.symbol.toUpperCase()) ||
-    wrapped.has(pool.token1.symbol.toUpperCase());
-  const currentPriceStr = useInverse
-    ? `${formatSubscriptPrice(cur.inverse)} ${pool.token0.symbol}/${pool.token1.symbol}`
-    : `${formatSubscriptPrice(cur.price)} ${pool.token1.symbol}/${pool.token0.symbol}`;
 
   const sideNote = side === 'above' ? 'range ABOVE market' : 'range BELOW market';
   const wrapNote =
