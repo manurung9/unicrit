@@ -308,7 +308,9 @@ async function tryExactInputSingle(params: {
 
 /**
  * Swap 100% of token → WETH/WBNB via SwapRouter02, then unwrap to native ETH/BNB.
- * Retries: fee tiers, then lower minOut (down to 0) if price moved.
+ * Retries:
+ * - outer: 3 full rounds (refresh balance/pools between rounds)
+ * - fee tiers × minOut (slip → half → 0) × multicall / single+unwrap
  */
 export async function swapTokenToNative(
   chainId: SupportedChainId,
@@ -316,104 +318,40 @@ export async function swapTokenToNative(
   amountIn?: bigint,
   slippageBps = DEFAULT_SWAP_SLIPPAGE_BPS,
 ): Promise<{ hash: Hash; txLink: string; amountIn: bigint; symbol: string }> {
-  // Live balance — never trust stale session amounts
-  const preview = await previewSwapToNative(chainId, token, amountIn, slippageBps);
-  const router = CHAINS[chainId].swapRouter02;
-  const wrapped = CHAINS[chainId].wrapped;
-  const owner = getHotWalletAddress();
-  const wallet = getWalletClient(chainId);
-  const client = getPublicClient(chainId);
+  const { withRetries } = await import('./retry.js');
+  return withRetries(
+    async (round) => {
+      // Live balance every round
+      const preview = await previewSwapToNative(chainId, token, amountIn, slippageBps);
+      const router = CHAINS[chainId].swapRouter02;
+      const wrapped = CHAINS[chainId].wrapped;
+      const owner = getHotWalletAddress();
+      const wallet = getWalletClient(chainId);
+      const client = getPublicClient(chainId);
 
-  await ensureAllowance(chainId, token, router, preview.amountIn);
+      await ensureAllowance(chainId, token, router, preview.amountIn);
 
-  const pools = await listPoolsToWrapped(chainId, token);
-  if (!pools.length) {
-    throw new Error(`No liquid v3 pool for ${preview.symbol}→${CHAINS[chainId].wrappedSymbol}`);
-  }
-
-  // Try deepest pools first; minOut cascade: slippage → half → 0
-  const minOutLevels = [
-    preview.amountOutMinimum,
-    preview.amountOutMinimum / 2n,
-    0n,
-  ].filter((v, i, a) => a.indexOf(v) === i); // unique
-
-  let chosenFee: number | null = null;
-  let chosenMin = 0n;
-  let lastErr = '';
-
-  for (const p of pools) {
-    for (const minOut of minOutLevels) {
-      // Prefer multicall path (swap to router + unwrap)
-      const swapData = encodeFunctionData({
-        abi: swapRouter02Abi,
-        functionName: 'exactInputSingle',
-        args: [
-          {
-            tokenIn: token,
-            tokenOut: wrapped,
-            fee: p.fee,
-            recipient: router,
-            amountIn: preview.amountIn,
-            amountOutMinimum: minOut,
-            sqrtPriceLimitX96: 0n,
-          },
-        ],
-      });
-      const unwrapData = encodeFunctionData({
-        abi: swapRouter02Abi,
-        functionName: 'unwrapWETH9',
-        args: [minOut, owner],
-      });
-      try {
-        await client.simulateContract({
-          address: router,
-          abi: swapRouter02Abi,
-          functionName: 'multicall',
-          args: [[swapData, unwrapData]],
-          account: owner,
-        });
-        chosenFee = p.fee;
-        chosenMin = minOut;
-        // execute multicall
-        const hash = await wallet.writeContract({
-          address: router,
-          abi: swapRouter02Abi,
-          functionName: 'multicall',
-          args: [[swapData, unwrapData]],
-          account: wallet.account!,
-          chain: wallet.chain,
-          gas: 700_000n,
-        });
-        const receipt = await client.waitForTransactionReceipt({ hash });
-        if (receipt.status !== 'success') {
-          throw new Error(`Swap tx reverted: ${hash}`);
-        }
-        console.log(
-          `[swap] ok multicall fee=${p.fee} minOut=${minOut} amtIn=${preview.amountIn}`,
+      const pools = await listPoolsToWrapped(chainId, token);
+      if (!pools.length) {
+        throw new Error(
+          `No liquid v3 pool for ${preview.symbol}→${CHAINS[chainId].wrappedSymbol}`,
         );
-        return {
-          hash,
-          txLink: txUrl(chainId, hash),
-          amountIn: preview.amountIn,
-          symbol: preview.symbol,
-        };
-      } catch (e) {
-        lastErr = e instanceof Error ? e.message : String(e);
-        // try single swap to wallet
-        const single = await tryExactInputSingle({
-          chainId,
-          tokenIn: token,
-          fee: p.fee,
-          amountIn: preview.amountIn,
-          amountOutMinimum: minOut,
-          toRouter: false,
-        });
-        if (single.ok) {
-          chosenFee = p.fee;
-          chosenMin = minOut;
-          const hash1 = await wallet.writeContract({
-            address: router,
+      }
+
+      const minOutLevels = [
+        preview.amountOutMinimum,
+        preview.amountOutMinimum / 2n,
+        0n,
+      ].filter((v, i, a) => a.indexOf(v) === i);
+
+      let lastErr = '';
+      console.log(
+        `[swap] round ${round} pools=${pools.length} amt=${preview.amountIn} minOuts=${minOutLevels.join(',')}`,
+      );
+
+      for (const p of pools) {
+        for (const minOut of minOutLevels) {
+          const swapData = encodeFunctionData({
             abi: swapRouter02Abi,
             functionName: 'exactInputSingle',
             args: [
@@ -421,55 +359,122 @@ export async function swapTokenToNative(
                 tokenIn: token,
                 tokenOut: wrapped,
                 fee: p.fee,
-                recipient: owner,
+                recipient: router,
                 amountIn: preview.amountIn,
                 amountOutMinimum: minOut,
                 sqrtPriceLimitX96: 0n,
               },
             ],
-            account: wallet.account!,
-            chain: wallet.chain,
-            gas: 500_000n,
           });
-          await client.waitForTransactionReceipt({ hash: hash1 });
-
-          const wbal = await client.readContract({
-            address: wrapped,
-            abi: erc20Abi,
-            functionName: 'balanceOf',
-            args: [owner],
+          const unwrapData = encodeFunctionData({
+            abi: swapRouter02Abi,
+            functionName: 'unwrapWETH9',
+            args: [minOut, owner],
           });
-          if (wbal > 0n) {
-            const hash2 = await wallet.writeContract({
-              address: wrapped,
-              abi: weth9Abi,
-              functionName: 'withdraw',
-              args: [wbal],
+          try {
+            await client.simulateContract({
+              address: router,
+              abi: swapRouter02Abi,
+              functionName: 'multicall',
+              args: [[swapData, unwrapData]],
+              account: owner,
+            });
+            const hash = await wallet.writeContract({
+              address: router,
+              abi: swapRouter02Abi,
+              functionName: 'multicall',
+              args: [[swapData, unwrapData]],
               account: wallet.account!,
               chain: wallet.chain,
+              gas: 700_000n,
             });
-            await client.waitForTransactionReceipt({ hash: hash2 });
-          }
-          console.log(
-            `[swap] ok single fee=${chosenFee} minOut=${chosenMin} amtIn=${preview.amountIn}`,
-          );
-          return {
-            hash: hash1,
-            txLink: txUrl(chainId, hash1),
-            amountIn: preview.amountIn,
-            symbol: preview.symbol,
-          };
-        }
-        lastErr = single.error;
-      }
-    }
-  }
+            const receipt = await client.waitForTransactionReceipt({ hash });
+            if (receipt.status !== 'success') {
+              throw new Error(`Swap tx reverted: ${hash}`);
+            }
+            console.log(
+              `[swap] ok multicall fee=${p.fee} minOut=${minOut} round=${round}`,
+            );
+            return {
+              hash,
+              txLink: txUrl(chainId, hash),
+              amountIn: preview.amountIn,
+              symbol: preview.symbol,
+            };
+          } catch (e) {
+            lastErr = e instanceof Error ? e.message : String(e);
+            const single = await tryExactInputSingle({
+              chainId,
+              tokenIn: token,
+              fee: p.fee,
+              amountIn: preview.amountIn,
+              amountOutMinimum: minOut,
+              toRouter: false,
+            });
+            if (!single.ok) {
+              lastErr = single.error;
+              continue;
+            }
+            try {
+              const hash1 = await wallet.writeContract({
+                address: router,
+                abi: swapRouter02Abi,
+                functionName: 'exactInputSingle',
+                args: [
+                  {
+                    tokenIn: token,
+                    tokenOut: wrapped,
+                    fee: p.fee,
+                    recipient: owner,
+                    amountIn: preview.amountIn,
+                    amountOutMinimum: minOut,
+                    sqrtPriceLimitX96: 0n,
+                  },
+                ],
+                account: wallet.account!,
+                chain: wallet.chain,
+                gas: 500_000n,
+              });
+              const r1 = await client.waitForTransactionReceipt({ hash: hash1 });
+              if (r1.status !== 'success') throw new Error(`single swap reverted ${hash1}`);
 
-  const short = lastErr.slice(0, 280);
-  throw new Error(
-    `Swap failed after trying ${pools.length} fee tier(s). ` +
-      `Often: no liquidity, transfer-tax token, or pool only on v4. ` +
-      `Last error: ${short}`,
+              const wbal = await client.readContract({
+                address: wrapped,
+                abi: erc20Abi,
+                functionName: 'balanceOf',
+                args: [owner],
+              });
+              if (wbal > 0n) {
+                const hash2 = await wallet.writeContract({
+                  address: wrapped,
+                  abi: weth9Abi,
+                  functionName: 'withdraw',
+                  args: [wbal],
+                  account: wallet.account!,
+                  chain: wallet.chain,
+                });
+                await client.waitForTransactionReceipt({ hash: hash2 });
+              }
+              console.log(`[swap] ok single fee=${p.fee} minOut=${minOut} round=${round}`);
+              return {
+                hash: hash1,
+                txLink: txUrl(chainId, hash1),
+                amountIn: preview.amountIn,
+                symbol: preview.symbol,
+              };
+            } catch (e2) {
+              lastErr = e2 instanceof Error ? e2.message : String(e2);
+            }
+          }
+        }
+      }
+
+      throw new Error(
+        `Swap failed round ${round}/${3} after ${pools.length} fee tier(s). ` +
+          `Last: ${lastErr.slice(0, 220)}`,
+      );
+    },
+    { times: 3, backoffMs: 1000, label: 'swapTokenToNative' },
   );
 }
 
@@ -571,54 +576,77 @@ export async function swapExactIn(
 
   await ensureAllowance(chainId, tokenIn, router, amountIn);
 
-  let lastErr = '';
-  for (const minOut of minLevels) {
-    try {
-      await client.simulateContract({
-        address: router,
-        abi: swapRouter02Abi,
-        functionName: 'exactInputSingle',
-        args: [
-          {
-            tokenIn,
-            tokenOut,
-            fee: pool.fee,
-            recipient: owner,
-            amountIn,
-            amountOutMinimum: minOut,
-            sqrtPriceLimitX96: 0n,
-          },
-        ],
-        account: owner,
-      });
-      const hash = await wallet.writeContract({
-        address: router,
-        abi: swapRouter02Abi,
-        functionName: 'exactInputSingle',
-        args: [
-          {
-            tokenIn,
-            tokenOut,
-            fee: pool.fee,
-            recipient: owner,
-            amountIn,
-            amountOutMinimum: minOut,
-            sqrtPriceLimitX96: 0n,
-          },
-        ],
-        account: wallet.account!,
-        chain: wallet.chain,
-        gas: 450_000n,
-      });
-      const receipt = await client.waitForTransactionReceipt({ hash });
-      if (receipt.status !== 'success') throw new Error(`swap reverted ${hash}`);
-      console.log(`[swapExactIn] ${metaIn.symbol}→${metaOut.symbol} fee=${pool.fee} min=${minOut}`);
-      return { hash, txLink: txUrl(chainId, hash), amountIn };
-    } catch (e) {
-      lastErr = e instanceof Error ? e.message : String(e);
-    }
-  }
-  throw new Error(`swapExactIn failed: ${lastErr.slice(0, 240)}`);
+  const { withRetries } = await import('./retry.js');
+  return withRetries(
+    async (round) => {
+      // Re-estimate each round (price moves)
+      const est2 = await estimateAmountOut(
+        chainId,
+        pool.pool,
+        tokenIn,
+        amountIn,
+        metaIn.decimals,
+        metaOut.decimals,
+      );
+      const levels = [
+        est2 > 0n ? (est2 * BigInt(10_000 - slippageBps)) / 10_000n : 0n,
+        est2 > 0n ? (est2 * BigInt(10_000 - Math.min(slippageBps * 2, 9000))) / 10_000n : 0n,
+        0n,
+      ].filter((v, i, a) => a.indexOf(v) === i);
+
+      let lastErr = '';
+      for (const minOut of levels) {
+        try {
+          await client.simulateContract({
+            address: router,
+            abi: swapRouter02Abi,
+            functionName: 'exactInputSingle',
+            args: [
+              {
+                tokenIn,
+                tokenOut,
+                fee: pool.fee,
+                recipient: owner,
+                amountIn,
+                amountOutMinimum: minOut,
+                sqrtPriceLimitX96: 0n,
+              },
+            ],
+            account: owner,
+          });
+          const hash = await wallet.writeContract({
+            address: router,
+            abi: swapRouter02Abi,
+            functionName: 'exactInputSingle',
+            args: [
+              {
+                tokenIn,
+                tokenOut,
+                fee: pool.fee,
+                recipient: owner,
+                amountIn,
+                amountOutMinimum: minOut,
+                sqrtPriceLimitX96: 0n,
+              },
+            ],
+            account: wallet.account!,
+            chain: wallet.chain,
+            gas: 450_000n,
+          });
+          const receipt = await client.waitForTransactionReceipt({ hash });
+          if (receipt.status !== 'success') throw new Error(`swap reverted ${hash}`);
+          console.log(
+            `[swapExactIn] ${metaIn.symbol}→${metaOut.symbol} fee=${pool.fee} min=${minOut} round=${round}`,
+          );
+          return { hash, txLink: txUrl(chainId, hash), amountIn };
+        } catch (e) {
+          lastErr = e instanceof Error ? e.message : String(e);
+        }
+      }
+      throw new Error(`swapExactIn round ${round} failed: ${lastErr.slice(0, 200)}`);
+    },
+    { times: 3, backoffMs: 900, label: 'swapExactIn' },
+  );
 }
 
 const CORE_SYMBOLS = new Set([

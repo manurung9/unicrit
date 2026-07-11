@@ -39,6 +39,7 @@ import {
   getTokenPriceUsd,
   formatUsd,
 } from '../price/dexscreener.js';
+import { fetchTopV4Pools } from '../price/uniswapExplore.js';
 import { getTokenMeta, formatUnits, humanToFloat, parsePercentOfBalance } from './tokens.js';
 import {
   ensureWrappedBalance,
@@ -107,12 +108,17 @@ export type ListedV4Pool = {
 const ZERO = '0x0000000000000000000000000000000000000000' as Address;
 const HOOKS_ZERO = ZERO;
 
-/** Common fee → tickSpacing for vanilla (no-hook) pools */
+/** Standard fee → spacing (vanilla). Custom fees need POSM.poolKeys or spacing brute-force. */
 const FEE_SPACING: [number, number][] = [
   [100, 1],
   [500, 10],
   [3000, 60],
   [10000, 200],
+];
+
+/** Tick spacings to try when fee is known but POSM cache empty (Robinhood custom pools use odd values e.g. 644) */
+const SPACING_CANDIDATES = [
+  1, 10, 50, 60, 100, 200, 250, 300, 400, 500, 600, 644, 800, 1000, 2000,
 ];
 
 /** Truncate full poolId (bytes32) to bytes25 for PositionManager.poolKeys */
@@ -142,18 +148,21 @@ function sortCurrencies(a: Address, b: Address): [Address, Address] {
 }
 
 /**
- * Resolve PoolKey for a DexScreener v4 pair (pairAddress = poolId).
+ * Resolve full PoolKey for a known poolId.
+ * Prefer PositionManager.poolKeys (works for any fee/spacing once a position was minted).
+ * Fallback: match poolId by trying fee+spacing candidates with token currencies.
  */
 export async function resolveV4PoolKey(
   chainId: SupportedChainId,
   poolId: Hex,
   tokenA: Address,
   tokenB: Address,
+  knownFee?: number,
 ): Promise<V4PoolKey | null> {
   const client = getPublicClient(chainId);
   const posm = CHAINS[chainId].v4PositionManager;
 
-  // 1) PositionManager cache (populated after first mint via POSM)
+  // 1) PositionManager cache (populated after first mint via POSM) — handles custom fees/spacings
   try {
     const key = await client.readContract({
       address: posm,
@@ -175,127 +184,263 @@ export async function resolveV4PoolKey(
     /* empty mapping or revert */
   }
 
-  // 2) Brute-force common fee/spacing with zero hooks; match poolId
-  const [c0, c1] = sortCurrencies(tokenA, tokenB);
-  for (const [fee, spacing] of FEE_SPACING) {
-    const candidate: V4PoolKey = {
-      currency0: c0,
-      currency1: c1,
-      fee,
-      tickSpacing: spacing,
-      hooks: HOOKS_ZERO,
-    };
-    const id = computePoolId(candidate);
-    if (id.toLowerCase() === poolId.toLowerCase()) {
-      // verify initialized
-      try {
-        const slot0 = await client.readContract({
-          address: CHAINS[chainId].v4StateView,
-          abi: stateViewAbi,
-          functionName: 'getSlot0',
-          args: [id],
-        });
-        if ((slot0[0] as bigint) > 0n) return candidate;
-      } catch {
-        continue;
-      }
-      return candidate;
+  // Currency pair variants: ERC20 as given, and native (0x0) if one side is wrapped
+  const wrapped = CHAINS[chainId].wrapped.toLowerCase();
+  const pairVariants: [Address, Address][] = [sortCurrencies(tokenA, tokenB)];
+  for (const [a, b] of [[tokenA, tokenB], [tokenB, tokenA]] as [Address, Address][]) {
+    if (a.toLowerCase() === wrapped) {
+      pairVariants.push(sortCurrencies(ZERO, b));
     }
   }
 
-  // 3) Try native ETH as currency0 (address zero) when one side is WETH
-  const wrapped = CHAINS[chainId].wrapped.toLowerCase();
-  for (const token of [tokenA, tokenB]) {
-    if (token.toLowerCase() !== wrapped) continue;
-    const other = token.toLowerCase() === tokenA.toLowerCase() ? tokenB : tokenA;
-    const [n0, n1] = sortCurrencies(ZERO, other);
-    for (const [fee, spacing] of FEE_SPACING) {
-      const candidate: V4PoolKey = {
-        currency0: n0,
-        currency1: n1,
-        fee,
-        tickSpacing: spacing,
-        hooks: HOOKS_ZERO,
-      };
-      const id = computePoolId(candidate);
-      if (id.toLowerCase() === poolId.toLowerCase()) return candidate;
+  const feesToTry =
+    knownFee != null && knownFee > 0
+      ? [knownFee, ...FEE_SPACING.map(([f]) => f)]
+      : FEE_SPACING.map(([f]) => f);
+  const uniqueFees = [...new Set(feesToTry)];
+
+  for (const [c0, c1] of pairVariants) {
+    for (const fee of uniqueFees) {
+      const spacings =
+        knownFee != null && fee === knownFee
+          ? SPACING_CANDIDATES
+          : FEE_SPACING.filter(([f]) => f === fee).map(([, s]) => s).concat(SPACING_CANDIDATES);
+      const uniqueSp = [...new Set(spacings)];
+      for (const spacing of uniqueSp) {
+        const candidate: V4PoolKey = {
+          currency0: c0,
+          currency1: c1,
+          fee,
+          tickSpacing: spacing,
+          hooks: HOOKS_ZERO,
+        };
+        const id = computePoolId(candidate);
+        if (id.toLowerCase() === poolId.toLowerCase()) {
+          return candidate;
+        }
+      }
     }
   }
 
   return null;
 }
 
+function syntheticDexPair(params: {
+  poolId: string;
+  chainSlug: string;
+  symbol0: string;
+  symbol1: string;
+  addr0: string;
+  addr1: string;
+  tvlUsd: number;
+}): DexPair {
+  return {
+    chainId: params.chainSlug,
+    dexId: 'uniswap',
+    pairAddress: params.poolId,
+    labels: ['v4'],
+    baseToken: {
+      address: params.addr0,
+      symbol: params.symbol0,
+      name: params.symbol0,
+    },
+    quoteToken: {
+      address: params.addr1,
+      symbol: params.symbol1,
+      name: params.symbol1,
+    },
+    liquidity: { usd: params.tvlUsd },
+  };
+}
+
 export async function listV4PoolsForToken(
   chainId: SupportedChainId,
   tokenCa: Address,
 ): Promise<ListedV4Pool[]> {
-  const pairs = await fetchUniswapV4PoolsForToken(chainId, tokenCa);
   const out: ListedV4Pool[] = [];
+  const ca = tokenCa.toLowerCase();
+  const wrapped = CHAINS[chainId].wrapped;
+  const slug = CHAINS[chainId].dexscreenerSlug;
 
-  for (const pair of pairs) {
-    const poolId = (pair.pairAddress.startsWith('0x')
-      ? pair.pairAddress
-      : `0x${pair.pairAddress}`) as Hex;
-    if (poolId.length !== 66) continue;
+  // 1) Primary: Uniswap explore GraphQL (same source as app.uniswap.org)
+  try {
+    const explore = await fetchTopV4Pools(chainId, tokenCa);
+    console.log(`[v4] explore found ${explore.length} pools for ${tokenCa.slice(0, 10)}…`);
+    for (const ep of explore) {
+      try {
+        const tokenA = (ep.currency0 ?? ZERO) as Address;
+        const tokenB = (ep.currency1 ?? ZERO) as Address;
+        // For resolve: pass actual ERC20 when native is null
+        const resolveA =
+          ep.currency0 ??
+          (ep.symbol0 === 'ETH' || ep.symbol0 === 'BNB' ? wrapped : ZERO);
+        const resolveB =
+          ep.currency1 ??
+          (ep.symbol1 === 'ETH' || ep.symbol1 === 'BNB' ? wrapped : ZERO);
 
-    const base = pair.baseToken.address as Address;
-    const quote = pair.quoteToken.address as Address;
-    const ca = tokenCa.toLowerCase();
-    if (base.toLowerCase() !== ca && quote.toLowerCase() !== ca) continue;
+        const poolKey = await resolveV4PoolKey(
+          chainId,
+          ep.poolId,
+          resolveA,
+          resolveB,
+          ep.fee,
+        );
+        if (!poolKey) {
+          console.warn('[v4] could not resolve PoolKey', ep.poolId.slice(0, 18), 'fee', ep.fee);
+          continue;
+        }
 
-    try {
-      const poolKey = await resolveV4PoolKey(chainId, poolId, base, quote);
-      if (!poolKey) continue;
+        const client = getPublicClient(chainId);
+        const slot0 = await client.readContract({
+          address: CHAINS[chainId].v4StateView,
+          abi: stateViewAbi,
+          functionName: 'getSlot0',
+          args: [ep.poolId],
+        });
+        if ((slot0[0] as bigint) === 0n) continue;
 
-      // Confirm state exists
-      const client = getPublicClient(chainId);
-      const slot0 = await client.readContract({
-        address: CHAINS[chainId].v4StateView,
-        abi: stateViewAbi,
-        functionName: 'getSlot0',
-        args: [poolId],
-      });
-      if ((slot0[0] as bigint) === 0n) continue;
+        // "other" side relative to pasted CA
+        const c0 = poolKey.currency0.toLowerCase();
+        const c1 = poolKey.currency1.toLowerCase();
+        const caIs0 =
+          c0 === ca ||
+          (c0 === ZERO && (wrapped.toLowerCase() === ca || resolveA.toLowerCase() === ca));
+        // better: check if token is CA
+        let otherAddress: Address;
+        let otherSymbol: string;
+        if (c0 === ca || (ep.currency0 && ep.currency0.toLowerCase() === ca)) {
+          otherAddress = poolKey.currency1.toLowerCase() === ZERO ? wrapped : poolKey.currency1;
+          otherSymbol =
+            poolKey.currency1.toLowerCase() === ZERO
+              ? CHAINS[chainId].wrappedSymbol
+              : ep.symbol1;
+        } else if (c1 === ca || (ep.currency1 && ep.currency1.toLowerCase() === ca)) {
+          otherAddress = poolKey.currency0.toLowerCase() === ZERO ? wrapped : poolKey.currency0;
+          otherSymbol =
+            poolKey.currency0.toLowerCase() === ZERO
+              ? CHAINS[chainId].wrappedSymbol
+              : ep.symbol0;
+        } else if (c0 === ZERO || c1 === ZERO) {
+          // native pool: other is WETH side if CA is the meme
+          otherAddress = wrapped;
+          otherSymbol = CHAINS[chainId].wrappedSymbol;
+        } else {
+          otherAddress = poolKey.currency0.toLowerCase() === ca ? poolKey.currency1 : poolKey.currency0;
+          otherSymbol = otherAddress.toLowerCase() === c0 ? ep.symbol0 : ep.symbol1;
+        }
 
-      const otherIs0 = poolKey.currency0.toLowerCase() !== ca;
-      // currency may be native zero — map for "other"
-      let otherAddress = (otherIs0 ? poolKey.currency0 : poolKey.currency1) as Address;
-      if (otherAddress.toLowerCase() === ZERO) otherAddress = CHAINS[chainId].wrapped;
-
-      let otherSymbol =
-        base.toLowerCase() === otherAddress.toLowerCase()
-          ? pair.baseToken.symbol
-          : quote.toLowerCase() === otherAddress.toLowerCase()
-            ? pair.quoteToken.symbol
-            : otherIs0
-              ? pair.baseToken.symbol
-              : pair.quoteToken.symbol;
-
-      if (poolKey.currency0.toLowerCase() === ZERO || poolKey.currency1.toLowerCase() === ZERO) {
-        if (otherAddress.toLowerCase() === CHAINS[chainId].wrapped.toLowerCase()) {
+        // Prefer human symbols for native
+        if (otherAddress.toLowerCase() === wrapped.toLowerCase()) {
           otherSymbol = CHAINS[chainId].wrappedSymbol;
         }
-      }
+        if (c0 === ZERO && otherAddress.toLowerCase() === wrapped.toLowerCase()) {
+          otherSymbol = CHAINS[chainId].nativeSymbol === 'ETH' ? 'WETH' : CHAINS[chainId].wrappedSymbol;
+        }
 
-      const tvlUsd = pair.liquidity?.usd ?? 0;
-      const feeLabel = `${(poolKey.fee / 10000).toFixed(2)}%`;
-      out.push({
-        protocol: 'v4',
-        pair,
-        poolAddress: poolId,
-        poolId,
-        poolKey,
-        fee: poolKey.fee,
-        tvlUsd,
-        token0: poolKey.currency0,
-        token1: poolKey.currency1,
-        otherSymbol,
-        otherAddress,
-        label: `v4 · ${otherSymbol} · fee ${feeLabel} · TVL $${tvlUsd.toFixed(0)}`,
-      });
-    } catch (e) {
-      console.warn('[v4 pool skip]', poolId.slice(0, 18), e instanceof Error ? e.message : e);
+        const feeLabel = `${(poolKey.fee / 10000).toFixed(2)}%`;
+        const tvlUsd = ep.tvlUsd;
+        const pair = syntheticDexPair({
+          poolId: ep.poolId,
+          chainSlug: slug,
+          symbol0: ep.symbol0,
+          symbol1: ep.symbol1,
+          addr0: (ep.currency0 ?? ZERO) as string,
+          addr1: (ep.currency1 ?? ZERO) as string,
+          tvlUsd,
+        });
+
+        void tokenA;
+        void tokenB;
+        void caIs0;
+
+        out.push({
+          protocol: 'v4',
+          pair,
+          poolAddress: ep.poolId,
+          poolId: ep.poolId,
+          poolKey,
+          fee: poolKey.fee,
+          tvlUsd,
+          token0: poolKey.currency0,
+          token1: poolKey.currency1,
+          otherSymbol,
+          otherAddress,
+          label: `v4 · ${otherSymbol} · fee ${feeLabel} · TVL $${tvlUsd.toFixed(0)}`,
+        });
+      } catch (e) {
+        console.warn(
+          '[v4 explore skip]',
+          ep.poolId.slice(0, 18),
+          e instanceof Error ? e.message : e,
+        );
+      }
     }
+  } catch (e) {
+    console.warn('[v4] explore failed', e instanceof Error ? e.message : e);
+  }
+
+  // 2) Secondary: DexScreener (often empty for v4 on Robinhood)
+  try {
+    const pairs = await fetchUniswapV4PoolsForToken(chainId, tokenCa);
+    for (const pair of pairs) {
+      const poolId = (pair.pairAddress.startsWith('0x')
+        ? pair.pairAddress
+        : `0x${pair.pairAddress}`) as Hex;
+      if (poolId.length !== 66) continue;
+      if (out.some((p) => p.poolId.toLowerCase() === poolId.toLowerCase())) continue;
+
+      const base = pair.baseToken.address as Address;
+      const quote = pair.quoteToken.address as Address;
+      if (base.toLowerCase() !== ca && quote.toLowerCase() !== ca) continue;
+
+      try {
+        const poolKey = await resolveV4PoolKey(chainId, poolId, base, quote);
+        if (!poolKey) continue;
+
+        const client = getPublicClient(chainId);
+        const slot0 = await client.readContract({
+          address: CHAINS[chainId].v4StateView,
+          abi: stateViewAbi,
+          functionName: 'getSlot0',
+          args: [poolId],
+        });
+        if ((slot0[0] as bigint) === 0n) continue;
+
+        let otherAddress =
+          poolKey.currency0.toLowerCase() === ca
+            ? poolKey.currency1
+            : poolKey.currency0;
+        if (otherAddress.toLowerCase() === ZERO) otherAddress = wrapped;
+
+        let otherSymbol = pair.baseToken.symbol;
+        if (pair.quoteToken.address.toLowerCase() === otherAddress.toLowerCase()) {
+          otherSymbol = pair.quoteToken.symbol;
+        } else if (pair.baseToken.address.toLowerCase() === otherAddress.toLowerCase()) {
+          otherSymbol = pair.baseToken.symbol;
+        }
+
+        const tvlUsd = pair.liquidity?.usd ?? 0;
+        const feeLabel = `${(poolKey.fee / 10000).toFixed(2)}%`;
+        out.push({
+          protocol: 'v4',
+          pair,
+          poolAddress: poolId,
+          poolId,
+          poolKey,
+          fee: poolKey.fee,
+          tvlUsd,
+          token0: poolKey.currency0,
+          token1: poolKey.currency1,
+          otherSymbol,
+          otherAddress,
+          label: `v4 · ${otherSymbol} · fee ${feeLabel} · TVL $${tvlUsd.toFixed(0)}`,
+        });
+      } catch (e) {
+        console.warn('[v4 ds skip]', poolId.slice(0, 18), e instanceof Error ? e.message : e);
+      }
+    }
+  } catch (e) {
+    console.warn('[v4] dexscreener failed', e instanceof Error ? e.message : e);
   }
 
   const seen = new Set<string>();
@@ -461,6 +606,7 @@ async function ensurePermit2Allowance(
 // ── Actions encoding ─────────────────────────────────────────────────
 
 const Actions = {
+  DECREASE_LIQUIDITY: 0x01,
   MINT_POSITION: 0x02,
   BURN_POSITION: 0x03,
   SETTLE_PAIR: 0x0d,
@@ -571,6 +717,67 @@ function encodeBurnUnlockData(params: {
     [{ type: 'bytes' }, { type: 'bytes[]' }],
     [actions, [burnParam, takeParam]],
   );
+}
+
+/** DECREASE full liquidity + TAKE_PAIR (keeps NFT; more reliable than BURN on some pools) */
+function encodeDecreaseTakeUnlockData(params: {
+  tokenId: bigint;
+  liquidity: bigint;
+  amount0Min: bigint;
+  amount1Min: bigint;
+  currency0: Address;
+  currency1: Address;
+  recipient: Address;
+  hookData?: Hex;
+}): Hex {
+  const actions = encodePacked(
+    ['uint8', 'uint8'],
+    [Actions.DECREASE_LIQUIDITY, Actions.TAKE_PAIR],
+  );
+  const decParam = encodeAbiParameters(
+    [
+      { type: 'uint256' },
+      { type: 'uint256' },
+      { type: 'uint128' },
+      { type: 'uint128' },
+      { type: 'bytes' },
+    ],
+    [
+      params.tokenId,
+      params.liquidity,
+      params.amount0Min,
+      params.amount1Min,
+      params.hookData ?? '0x',
+    ],
+  );
+  const takeParam = encodeAbiParameters(
+    [{ type: 'address' }, { type: 'address' }, { type: 'address' }],
+    [params.currency0, params.currency1, params.recipient],
+  );
+  return encodeAbiParameters(
+    [{ type: 'bytes' }, { type: 'bytes[]' }],
+    [actions, [decParam, takeParam]],
+  );
+}
+
+/** Collect fees only: decrease 0 + take pair */
+function encodeCollectFeesUnlockData(params: {
+  tokenId: bigint;
+  currency0: Address;
+  currency1: Address;
+  recipient: Address;
+  hookData?: Hex;
+}): Hex {
+  return encodeDecreaseTakeUnlockData({
+    tokenId: params.tokenId,
+    liquidity: 0n,
+    amount0Min: 0n,
+    amount1Min: 0n,
+    currency0: params.currency0,
+    currency1: params.currency1,
+    recipient: params.recipient,
+    hookData: params.hookData,
+  });
 }
 
 // ── Mint ─────────────────────────────────────────────────────────────
@@ -1257,43 +1464,220 @@ export async function closeV4Position(
   const wallet = getWalletClient(chainId);
   const posm = CHAINS[chainId].v4PositionManager;
   const recipient = getHotWalletAddress();
-  const deadline = BigInt(Math.floor(Date.now() / 1000) + 1200);
+  const c0 = pos.poolKey.currency0;
+  const c1 = pos.poolKey.currency1;
 
-  const unlockData = encodeBurnUnlockData({
-    tokenId,
-    amount0Min: 0n,
-    amount1Min: 0n,
-    currency0: pos.poolKey.currency0,
-    currency1: pos.poolKey.currency1,
-    recipient,
-  });
-
+  // Live liquidity (stale liq is a common fail — not slippage; mins are already 0)
+  let liveLiq = pos.liquidity;
   try {
-    await client.simulateContract({
+    liveLiq = (await client.readContract({
       address: posm,
       abi: v4PositionManagerAbi,
-      functionName: 'modifyLiquidities',
-      args: [unlockData, deadline],
-      account: recipient,
-    });
-  } catch (e) {
-    const msg = e instanceof Error ? e.message : String(e);
-    throw new Error(`v4 close would revert: ${msg.slice(0, 240)}`);
+      functionName: 'getPositionLiquidity',
+      args: [tokenId],
+    })) as bigint;
+  } catch {
+    /* use cached */
   }
 
-  const hash = await wallet.writeContract({
-    address: posm,
-    abi: v4PositionManagerAbi,
-    functionName: 'modifyLiquidities',
-    args: [unlockData, deadline],
-    account: wallet.account!,
-    chain: wallet.chain,
-    gas: 800_000n,
+  console.log(
+    `[close v4] #${tokenId} liveLiq=${liveLiq} fee=${pos.poolKey.fee} ` +
+      `c0=${c0.slice(0, 10)} c1=${c1.slice(0, 10)}`,
+  );
+
+  const deadline = () => BigInt(Math.floor(Date.now() / 1000) + 1800);
+
+  type Attempt = { name: string; data: Hex; gas: bigint };
+  const attempts: Attempt[] = [];
+
+  // 1) Full exit: BURN + TAKE (amount mins = 0 → no slippage check)
+  attempts.push({
+    name: 'BURN+TAKE',
+    data: encodeBurnUnlockData({
+      tokenId,
+      amount0Min: 0n,
+      amount1Min: 0n,
+      currency0: c0,
+      currency1: c1,
+      recipient,
+    }),
+    gas: 1_200_000n,
   });
 
-  const receipt = await client.waitForTransactionReceipt({ hash });
-  if (receipt.status !== 'success') {
-    throw new Error(`v4 close tx failed: ${hash}`);
+  // 2) DECREASE all + TAKE (keep NFT; often more reliable)
+  if (liveLiq > 0n) {
+    attempts.push({
+      name: 'DECREASE+TAKE',
+      data: encodeDecreaseTakeUnlockData({
+        tokenId,
+        liquidity: liveLiq,
+        amount0Min: 0n,
+        amount1Min: 0n,
+        currency0: c0,
+        currency1: c1,
+        recipient,
+      }),
+      gas: 1_000_000n,
+    });
+  }
+
+  // 3) Fees only (liq already 0)
+  attempts.push({
+    name: 'COLLECT_FEES',
+    data: encodeCollectFeesUnlockData({
+      tokenId,
+      currency0: c0,
+      currency1: c1,
+      recipient,
+    }),
+    gas: 600_000n,
+  });
+
+  const { withRetries, sleep } = await import('./retry.js');
+  let used = '';
+  const hash = await withRetries(
+    async (round) => {
+      // Refresh liq each outer round and rebuild DECREASE path
+      let liq = liveLiq;
+      try {
+        liq = (await client.readContract({
+          address: posm,
+          abi: v4PositionManagerAbi,
+          functionName: 'getPositionLiquidity',
+          args: [tokenId],
+        })) as bigint;
+      } catch {
+        /* keep */
+      }
+      const roundAttempts: { name: string; data: Hex; gas: bigint }[] = [
+        {
+          name: 'BURN+TAKE',
+          data: encodeBurnUnlockData({
+            tokenId,
+            amount0Min: 0n,
+            amount1Min: 0n,
+            currency0: c0,
+            currency1: c1,
+            recipient,
+          }),
+          gas: 1_200_000n,
+        },
+      ];
+      if (liq > 0n) {
+        roundAttempts.push({
+          name: 'DECREASE+TAKE',
+          data: encodeDecreaseTakeUnlockData({
+            tokenId,
+            liquidity: liq,
+            amount0Min: 0n,
+            amount1Min: 0n,
+            currency0: c0,
+            currency1: c1,
+            recipient,
+          }),
+          gas: 1_000_000n,
+        });
+      }
+      roundAttempts.push({
+        name: 'COLLECT_FEES',
+        data: encodeCollectFeesUnlockData({
+          tokenId,
+          currency0: c0,
+          currency1: c1,
+          recipient,
+        }),
+        gas: 600_000n,
+      });
+
+      let lastErr = '';
+      console.log(`[close v4] round ${round} liq=${liq} strategies=${roundAttempts.length}`);
+      for (const att of roundAttempts) {
+        try {
+          const dl = deadline();
+          await client.simulateContract({
+            address: posm,
+            abi: v4PositionManagerAbi,
+            functionName: 'modifyLiquidities',
+            args: [att.data, dl],
+            account: recipient,
+          });
+          const h = await wallet.writeContract({
+            address: posm,
+            abi: v4PositionManagerAbi,
+            functionName: 'modifyLiquidities',
+            args: [att.data, dl],
+            account: wallet.account!,
+            chain: wallet.chain,
+            gas: att.gas,
+          });
+          const receipt = await client.waitForTransactionReceipt({ hash: h });
+          if (receipt.status !== 'success') {
+            throw new Error(`tx reverted ${h}`);
+          }
+          used = att.name;
+          console.log(`[close v4] ok via ${used} round=${round} tx=${h}`);
+          return h;
+        } catch (e) {
+          lastErr = e instanceof Error ? e.message : String(e);
+          console.warn(`[close v4] ${att.name} r${round}:`, lastErr.slice(0, 160));
+          await sleep(400);
+        }
+      }
+      throw new Error(
+        `v4 close round ${round} failed (amountMin=0). Last: ${lastErr.slice(0, 200)}`,
+      );
+    },
+    {
+      times: 3,
+      backoffMs: 1200,
+      label: 'close-v4',
+      shouldRetry: (err) => {
+        const m = err instanceof Error ? err.message : String(err);
+        return !/not found|already empty|not authorized|NotApproved/i.test(m);
+      },
+    },
+  );
+
+  // Best-effort burn shell if we only decreased
+  if (used === 'DECREASE+TAKE' || used === 'COLLECT_FEES') {
+    try {
+      const liqLeft = (await client.readContract({
+        address: posm,
+        abi: v4PositionManagerAbi,
+        functionName: 'getPositionLiquidity',
+        args: [tokenId],
+      })) as bigint;
+      if (liqLeft === 0n) {
+        const burnData = encodeBurnUnlockData({
+          tokenId,
+          amount0Min: 0n,
+          amount1Min: 0n,
+          currency0: c0,
+          currency1: c1,
+          recipient,
+        });
+        // Only burn if it sim succeeds
+        await client.simulateContract({
+          address: posm,
+          abi: v4PositionManagerAbi,
+          functionName: 'modifyLiquidities',
+          args: [burnData, deadline()],
+          account: recipient,
+        });
+        const bh = await wallet.writeContract({
+          address: posm,
+          abi: v4PositionManagerAbi,
+          functionName: 'modifyLiquidities',
+          args: [burnData, deadline()],
+          account: wallet.account!,
+          chain: wallet.chain,
+          gas: 400_000n,
+        });
+        await client.waitForTransactionReceipt({ hash: bh });
+      }
+    } catch {
+      /* NFT may remain empty — OK */
+    }
   }
 
   const amount0 = pos.amount0;

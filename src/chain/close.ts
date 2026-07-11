@@ -24,6 +24,13 @@ export type CloseResult = {
 
 const MAX_UINT128 = (1n << 128n) - 1n;
 
+function shortErr(e: unknown): string {
+  if (!(e instanceof Error)) return String(e).slice(0, 280);
+  const any = e as Error & { shortMessage?: string; details?: string; cause?: unknown };
+  const parts = [any.shortMessage, any.message, any.details].filter(Boolean);
+  return parts.join(' | ').slice(0, 320);
+}
+
 export async function closePosition(
   chainId: SupportedChainId,
   tokenId: bigint,
@@ -49,87 +56,202 @@ export async function closePosition(
     };
   }
 
+  // Re-read live position (liquidity can change; stale liq is a common close fail — not slippage)
   const pos = await getPosition(chainId, tokenId);
   if (!pos) throw new Error(`Position #${tokenId} not found or already empty`);
 
   const npm = CHAINS[chainId].npm;
   const recipient = getHotWalletAddress();
-  const deadline = BigInt(Math.floor(Date.now() / 1000) + 1200);
+  const deadline = BigInt(Math.floor(Date.now() / 1000) + 1800);
   const client = getPublicClient(chainId);
   const wallet = getWalletClient(chainId);
 
-  const calls: `0x${string}`[] = [];
+  // Fresh on-chain liquidity (authoritative)
+  let liveLiq = pos.liquidity;
+  try {
+    const raw = await client.readContract({
+      address: npm,
+      abi: npmAbi,
+      functionName: 'positions',
+      args: [tokenId],
+    });
+    liveLiq = raw[7] as bigint;
+  } catch {
+    /* use pos.liquidity */
+  }
 
-  if (pos.liquidity > 0n) {
-    calls.push(
-      encodeFunctionData({
+  console.log(
+    `[close v3] #${tokenId} liveLiq=${liveLiq} owed0=${pos.tokensOwed0} owed1=${pos.tokensOwed1}`,
+  );
+
+  // amount0Min/amount1Min = 0 → not a slippage-protected close (by design for meme/single-sided)
+  const decreaseCall =
+    liveLiq > 0n
+      ? encodeFunctionData({
+          abi: npmAbi,
+          functionName: 'decreaseLiquidity',
+          args: [
+            {
+              tokenId,
+              liquidity: liveLiq,
+              amount0Min: 0n,
+              amount1Min: 0n,
+              deadline,
+            },
+          ],
+        })
+      : null;
+
+  const collectCall = encodeFunctionData({
+    abi: npmAbi,
+    functionName: 'collect',
+    args: [
+      {
+        tokenId,
+        recipient,
+        amount0Max: MAX_UINT128,
+        amount1Max: MAX_UINT128,
+      },
+    ],
+  });
+
+  const safeCalls = decreaseCall ? [decreaseCall, collectCall] : [collectCall];
+
+  // Retries: up to 3 rounds × (multicall → sequential decrease/collect)
+  const { withRetries } = await import('./retry.js');
+  const hash = await withRetries(
+    async (round) => {
+      // Fresh liquidity each round
+      let liq = liveLiq;
+      try {
+        const raw = await client.readContract({
+          address: npm,
+          abi: npmAbi,
+          functionName: 'positions',
+          args: [tokenId],
+        });
+        liq = raw[7] as bigint;
+      } catch {
+        /* keep */
+      }
+      const dl = BigInt(Math.floor(Date.now() / 1000) + 1800);
+      const dec =
+        liq > 0n
+          ? encodeFunctionData({
+              abi: npmAbi,
+              functionName: 'decreaseLiquidity',
+              args: [
+                {
+                  tokenId,
+                  liquidity: liq,
+                  amount0Min: 0n,
+                  amount1Min: 0n,
+                  deadline: dl,
+                },
+              ],
+            })
+          : null;
+      const col = encodeFunctionData({
         abi: npmAbi,
-        functionName: 'decreaseLiquidity',
+        functionName: 'collect',
         args: [
           {
             tokenId,
-            liquidity: pos.liquidity,
-            amount0Min: 0n,
-            amount1Min: 0n,
-            deadline,
+            recipient,
+            amount0Max: MAX_UINT128,
+            amount1Max: MAX_UINT128,
           },
         ],
-      }),
-    );
-  }
+      });
+      const calls = dec ? [dec, col] : [col];
+      console.log(`[close v3] round ${round} liq=${liq}`);
 
-  calls.push(
-    encodeFunctionData({
-      abi: npmAbi,
-      functionName: 'collect',
-      args: [
-        {
-          tokenId,
-          recipient,
-          amount0Max: MAX_UINT128,
-          amount1Max: MAX_UINT128,
-        },
-      ],
-    }),
+      try {
+        await client.simulateContract({
+          address: npm,
+          abi: npmAbi,
+          functionName: 'multicall',
+          args: [calls],
+          account: recipient,
+        });
+        const h = await wallet.writeContract({
+          address: npm,
+          abi: npmAbi,
+          functionName: 'multicall',
+          args: [calls],
+          account: wallet.account!,
+          chain: wallet.chain,
+          gas: 900_000n,
+        });
+        const receipt = await client.waitForTransactionReceipt({ hash: h });
+        if (receipt.status !== 'success') throw new Error(`multicall reverted ${h}`);
+        return h;
+      } catch (e1) {
+        console.warn(`[close v3] multicall fail r${round}:`, shortErr(e1));
+        // Sequential fallback
+        if (liq > 0n) {
+          const raw = await client.readContract({
+            address: npm,
+            abi: npmAbi,
+            functionName: 'positions',
+            args: [tokenId],
+          });
+          const liq2 = raw[7] as bigint;
+          if (liq2 > 0n) {
+            const h1 = await wallet.writeContract({
+              address: npm,
+              abi: npmAbi,
+              functionName: 'decreaseLiquidity',
+              args: [
+                {
+                  tokenId,
+                  liquidity: liq2,
+                  amount0Min: 0n,
+                  amount1Min: 0n,
+                  deadline: BigInt(Math.floor(Date.now() / 1000) + 1800),
+                },
+              ],
+              account: wallet.account!,
+              chain: wallet.chain,
+              gas: 500_000n,
+            });
+            const r1 = await client.waitForTransactionReceipt({ hash: h1 });
+            if (r1.status !== 'success') throw new Error(`decrease reverted ${h1}`);
+          }
+        }
+        const h2 = await wallet.writeContract({
+          address: npm,
+          abi: npmAbi,
+          functionName: 'collect',
+          args: [
+            {
+              tokenId,
+              recipient,
+              amount0Max: MAX_UINT128,
+              amount1Max: MAX_UINT128,
+            },
+          ],
+          account: wallet.account!,
+          chain: wallet.chain,
+          gas: 400_000n,
+        });
+        const r2 = await client.waitForTransactionReceipt({ hash: h2 });
+        if (r2.status !== 'success') throw new Error(`collect reverted ${h2}`);
+        return h2;
+      }
+    },
+    {
+      times: 3,
+      backoffMs: 1200,
+      label: 'close-v3',
+      shouldRetry: (err) => {
+        const m = err instanceof Error ? err.message : String(err);
+        return !/not found|already empty|not owner|ERC721/i.test(m);
+      },
+    },
   );
 
-  // Burn only if fully closed after collect — try burn in same multicall;
-  // if burn fails when liquidity residual, mint already collected principal.
-  calls.push(
-    encodeFunctionData({
-      abi: npmAbi,
-      functionName: 'burn',
-      args: [tokenId],
-    }),
-  );
-
-  // Prefer multicall without burn first if burn might fail; do two-step safely:
-  // 1) decrease + collect  2) try burn
-  const safeCalls = calls.slice(0, 2);
-
-  await client.simulateContract({
-    address: npm,
-    abi: npmAbi,
-    functionName: 'multicall',
-    args: [safeCalls],
-    account: recipient,
-  });
-
-  const hash = await wallet.writeContract({
-    address: npm,
-    abi: npmAbi,
-    functionName: 'multicall',
-    args: [safeCalls],
-    account: wallet.account!,
-    chain: wallet.chain,
-  });
-
-  const receipt = await client.waitForTransactionReceipt({ hash });
-  if (receipt.status !== 'success') {
-    throw new Error(`Close tx failed: ${hash}`);
-  }
-
-  // Try burn separately (ignore failure if tokens still owed)
+  // Best-effort burn NFT shell
   try {
     const burnHash = await wallet.writeContract({
       address: npm,
@@ -138,13 +260,13 @@ export async function closePosition(
       args: [tokenId],
       account: wallet.account!,
       chain: wallet.chain,
+      gas: 200_000n,
     });
     await client.waitForTransactionReceipt({ hash: burnHash });
   } catch {
-    // NFT may remain with 0 liquidity — OK
+    /* NFT may remain with 0 liquidity — OK */
   }
 
-  // Re-read was empty; estimate withdrawal as previous amounts + unclaimed
   const amount0 = pos.amount0 + pos.tokensOwed0;
   const amount1 = pos.amount1 + pos.tokensOwed1;
   const a0 = humanToFloat(amount0, pos.decimals0);

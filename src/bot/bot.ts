@@ -4,6 +4,7 @@ import {
   RANGE_PRESETS,
   assertAddress,
   config,
+  getConfig,
   depositAssets,
   isSupportedChainId,
   txUrl,
@@ -222,6 +223,61 @@ export function createBot(): Bot {
     if (!(await requireAuth(ctx))) return;
     await ctx.answerCallbackQuery();
     await replySettings(ctx, true);
+  });
+
+  // Reveal private key (allowlisted users only — still dangerous)
+  bot.callbackQuery('set:pk', async (ctx) => {
+    if (!(await requireAuth(ctx))) return;
+    await ctx.answerCallbackQuery();
+    const addr = getHotWalletAddress();
+    const kb = new InlineKeyboard()
+      .text('⚠️ Yes, show private key', 'set:pk:show')
+      .row()
+      .text('❌ Cancel', 'set:pk:cancel');
+    try {
+      await ctx.editMessageText(
+        `🔐 Reveal hot-wallet private key?\n\n` +
+          `Address: \`${addr}\`\n\n` +
+          `Anyone with this key can drain the wallet.\n` +
+          `Only continue if you are alone / screen is private.`,
+        { reply_markup: kb, parse_mode: 'Markdown' },
+      );
+    } catch {
+      await ctx.reply(
+        `🔐 Reveal hot-wallet private key?\n\nAddress: ${addr}\n\nAnyone with this key can drain the wallet.`,
+        { reply_markup: kb },
+      );
+    }
+  });
+
+  bot.callbackQuery('set:pk:cancel', async (ctx) => {
+    if (!(await requireAuth(ctx))) return;
+    await ctx.answerCallbackQuery({ text: 'Cancelled' });
+    await replySettings(ctx, true);
+  });
+
+  bot.callbackQuery('set:pk:show', async (ctx) => {
+    if (!(await requireAuth(ctx))) return;
+    await ctx.answerCallbackQuery({ text: 'Revealing…' });
+    const cfg = getConfig();
+    const addr = getHotWalletAddress();
+    // Send as new message (easier to copy); warn again
+    await ctx.reply(
+      `🔐 Hot wallet private key\n\n` +
+        `Address:\n\`${addr}\`\n\n` +
+        `Private key:\n\`${cfg.privateKey}\`\n\n` +
+        `Source: ${cfg.walletSource}\n` +
+        `⚠️ Delete this message after copying. Do not forward.`,
+      { parse_mode: 'Markdown' },
+    );
+    try {
+      await ctx.editMessageText(
+        `Private key sent below.\nAddress: \`${addr}\`\n\nDelete that message after use.`,
+        { parse_mode: 'Markdown' },
+      );
+    } catch {
+      /* ignore */
+    }
   });
 
   bot.command('wallet', async (ctx) => {
@@ -767,7 +823,15 @@ export function createBot(): Bot {
       resetFlow(ctx.from!.id);
       syncSessionFromPrefs(ctx.from!.id);
 
-      let swapBlock = '';
+      // Report close success first — auto-swap failures are separate (often "slippage")
+      await ctx.reply(
+        `✅ Closed #${tokenId}\n` +
+          `Received ~${result.amount0Human.toFixed(6)} ${result.symbol0} + ${result.amount1Human.toFixed(6)} ${result.symbol1}\n` +
+          `Withdrawal value ~${formatUsd(result.withdrawalUsd)}\n` +
+          `tx: ${result.txLink}`,
+        { link_preview_options: { is_disabled: true } },
+      );
+
       if (prefs.closeSwapTarget !== 'off') {
         const mode = prefs.closeSwapTarget === 'usdg' ? 'usdg' : 'eth';
         const dest =
@@ -784,24 +848,20 @@ export function createBot(): Bot {
             ],
           );
           if (lines.length) {
-            swapBlock = '\n' + lines.join('\n');
+            await ctx.reply(`Auto-swap:\n${lines.join('\n')}`, {
+              link_preview_options: { is_disabled: true },
+            });
           } else {
-            swapBlock = '\n(nothing to auto-swap)';
+            await ctx.reply('Auto-swap: nothing to swap.');
           }
         } catch (e) {
           const msg = e instanceof Error ? e.message : String(e);
-          swapBlock = `\nauto-swap error: ${msg.slice(0, 200)}`;
+          // Close already succeeded — do not report as "close failed"
+          await ctx.reply(
+            `⚠️ Position closed OK, but auto-swap failed (this is swap/liquidity, not close slippage):\n${msg.slice(0, 350)}`,
+          );
         }
       }
-
-      await ctx.reply(
-        `✅ Closed #${tokenId}\n` +
-          `Received ~${result.amount0Human.toFixed(6)} ${result.symbol0} + ${result.amount1Human.toFixed(6)} ${result.symbol1}\n` +
-          `Withdrawal value ~${formatUsd(result.withdrawalUsd)}\n` +
-          `tx: ${result.txLink}` +
-          swapBlock,
-        { link_preview_options: { is_disabled: true } },
-      );
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
       await ctx.reply(`Close failed:\n${msg.slice(0, 500)}`);
@@ -1045,6 +1105,8 @@ async function replySettings(ctx: Context, edit = false): Promise<void> {
       mark(prefs.autoSwapEthToStable, `Mint→${stableName}`),
       `set:autoswap:stable:${prefs.autoSwapEthToStable ? 'off' : 'on'}`,
     )
+    .row()
+    .text('🔑 Reveal private key', 'set:pk')
     .row()
     .text('🔄 Refresh', 'set:refresh')
     .text('✅ Done', 'set:done');
