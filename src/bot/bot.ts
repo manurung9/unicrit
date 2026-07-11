@@ -12,7 +12,7 @@ import {
   type SupportedChainId,
 } from '../config.js';
 import { requireAuth } from './auth.js';
-import { getSession, resetFlow, syncSessionFromPrefs } from './session.js';
+import { getSession, resetFlow, syncSessionFromPrefs, type UserSession } from './session.js';
 import { getHotWalletAddress } from '../chain/clients.js';
 import { listPoolsForToken, MIN_POOL_TVL_USD } from '../chain/pools.js';
 import { describeMintPreview, mintSingleSided } from '../chain/mint.js';
@@ -40,6 +40,54 @@ import {
 } from '../db/index.js';
 import { computePositionPnl, portfolioSummary } from '../pnl/compute.js';
 import type { Address } from 'viem';
+
+/** Confirm-mint keyboard: refresh recomputes range + spot from live pool tick. */
+function mintConfirmKeyboard(opts?: { extras?: boolean }): InlineKeyboard {
+  const extras = opts?.extras !== false;
+  const kb = new InlineKeyboard()
+    .text('✅ Confirm mint', 'mint:confirm')
+    .text('🔄 Refresh', 'mint:refresh')
+    .row()
+    .text('❌ Cancel', 'mint:cancel');
+  if (extras) {
+    kb.text('⚙️ Width…', 'pool:pickwidth').text('💱 Asset…', 'pool:pickasset');
+  }
+  return kb;
+}
+
+/** Live mint preview text (range + current price) for confirm / refresh. */
+async function buildMintConfirmMessage(s: UserSession): Promise<string> {
+  if (!s.chainId || !s.selectedPool || !s.depositToken) {
+    throw new Error('Session incomplete — pick pool and deposit asset again');
+  }
+  const pool = s.selectedPool;
+  const preview = await describeMintPreview({
+    chainId: s.chainId,
+    poolAddress: pool.poolAddress,
+    depositToken: s.depositToken,
+    balancePercent: s.balancePercent,
+    sizeMode: s.sizeMode,
+    fixedAmountHuman: s.fixedAmountHuman,
+    widthPercent: s.widthPercent,
+    protocol: pool.protocol,
+    poolKey: pool.poolKey,
+    poolId: pool.poolId,
+  });
+  const ver = pool.protocol === 'v4' ? 'v4' : 'v3';
+  const tvl =
+    pool.tvlUsd >= 1000
+      ? `$${(pool.tvlUsd / 1000).toFixed(1)}k`
+      : `$${pool.tvlUsd.toFixed(0)}`;
+  const dep = s.depositSymbol ?? 'token';
+  const now = new Date().toISOString().slice(11, 19); // HH:MM:SS UTC
+  return (
+    `Confirm mint · ${CHAINS[s.chainId].name} · ${ver}\n` +
+      `${pool.otherSymbol} · fee ${((pool.fee ?? 0) / 10000).toFixed(2)}% · TVL ${tvl}\n` +
+      `width ${s.widthPercent}% · size ${formatSizePref(s)} · ${dep}\n\n` +
+      `${preview}\n\n` +
+      `⏱ Live @ ${now} UTC — tap Refresh if price moved`
+  );
+}
 
 async function withTimeout<T>(p: Promise<T>, ms: number, label: string): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -443,37 +491,9 @@ export function createBot(): Bot {
 
       s.depositToken = dep.address;
       s.depositSymbol = dep.symbol;
-      const preview = await describeMintPreview({
-        chainId: s.chainId,
-        poolAddress: s.selectedPool.poolAddress,
-        depositToken: dep.address,
-        balancePercent: s.balancePercent,
-        sizeMode: s.sizeMode,
-        fixedAmountHuman: s.fixedAmountHuman,
-        widthPercent: s.widthPercent,
-        protocol: s.selectedPool.protocol,
-        poolKey: s.selectedPool.poolKey,
-        poolId: s.selectedPool.poolId,
-      });
       s.step = 'confirm_mint';
-      const ver = s.selectedPool.protocol === 'v4' ? 'v4' : 'v3';
-      const tvl =
-        s.selectedPool.tvlUsd >= 1000
-          ? `$${(s.selectedPool.tvlUsd / 1000).toFixed(1)}k`
-          : `$${s.selectedPool.tvlUsd.toFixed(0)}`;
-      const kb = new InlineKeyboard()
-        .text('✅ Confirm mint', 'mint:confirm')
-        .text('❌ Cancel', 'mint:cancel')
-        .row()
-        .text('⚙️ Width…', 'pool:pickwidth')
-        .text('💱 Asset…', 'pool:pickasset');
-      await ctx.editMessageText(
-        `Confirm mint · ${CHAINS[s.chainId].name} · ${ver}\n` +
-          `${s.selectedPool.otherSymbol} · fee ${((s.selectedPool.fee ?? 0) / 10000).toFixed(2)}% · TVL ${tvl}\n` +
-          `width ${s.widthPercent}% · size ${formatSizePref(s)} · ${dep.symbol}\n\n` +
-          `${preview}`,
-        { reply_markup: kb },
-      );
+      const text = await buildMintConfirmMessage(s);
+      await ctx.editMessageText(text, { reply_markup: mintConfirmKeyboard() });
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
       await ctx.editMessageText(`Preview failed:\n${msg.slice(0, 400)}`);
@@ -531,32 +551,12 @@ export function createBot(): Bot {
     setUserPrefs(ctx.from!.id, { widthPercent: w });
     await ctx.answerCallbackQuery({ text: `Width ${w}% ✓` });
 
-    // If deposit already chosen → re-preview; else pick asset
+    // If deposit already chosen → re-preview with live range/price; else pick asset
     if (s.depositToken) {
       try {
-        const preview = await describeMintPreview({
-          chainId: s.chainId,
-          poolAddress: s.selectedPool.poolAddress,
-          depositToken: s.depositToken,
-          balancePercent: s.balancePercent,
-          sizeMode: s.sizeMode,
-          fixedAmountHuman: s.fixedAmountHuman,
-          widthPercent: s.widthPercent,
-          protocol: s.selectedPool.protocol,
-          poolKey: s.selectedPool.poolKey,
-          poolId: s.selectedPool.poolId,
-        });
         s.step = 'confirm_mint';
-        const kb = new InlineKeyboard()
-          .text('✅ Confirm mint', 'mint:confirm')
-          .text('❌ Cancel', 'mint:cancel')
-          .row()
-          .text('⚙️ Width…', 'pool:pickwidth')
-          .text('💱 Asset…', 'pool:pickasset');
-        await ctx.editMessageText(
-          `Confirm mint · width ${w}% · size ${formatSizePref(s)}\n\n${preview}`,
-          { reply_markup: kb },
-        );
+        const text = await buildMintConfirmMessage(s);
+        await ctx.editMessageText(text, { reply_markup: mintConfirmKeyboard() });
       } catch (e) {
         const msg = e instanceof Error ? e.message : String(e);
         await ctx.editMessageText(`Preview failed: ${msg.slice(0, 300)}`);
@@ -782,6 +782,38 @@ export function createBot(): Bot {
       console.error('[mint failed]', msg);
       if (e instanceof Error && e.stack) console.error(e.stack);
       await ctx.reply(`Mint failed:\n${msg.slice(0, 500)}`);
+    }
+  });
+
+  bot.callbackQuery('mint:refresh', async (ctx) => {
+    if (!(await requireAuth(ctx))) return;
+    const s = getSession(ctx.from!.id);
+    if (!s.selectedPool || !s.depositToken || !s.chainId) {
+      await ctx.answerCallbackQuery({ text: 'Session expired — paste CA again' });
+      return;
+    }
+    // Answer first — RPC preview can take a second on volatile pools
+    await ctx.answerCallbackQuery({ text: 'Refreshing price & range…' });
+    try {
+      s.step = 'confirm_mint';
+      const text = await buildMintConfirmMessage(s);
+      try {
+        await ctx.editMessageText(text, { reply_markup: mintConfirmKeyboard() });
+      } catch (editErr) {
+        const em = editErr instanceof Error ? editErr.message : String(editErr);
+        // Same content (price unchanged within the second) — ignore
+        if (!/message is not modified/i.test(em)) throw editErr;
+      }
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      try {
+        await ctx.editMessageText(
+          `Refresh failed:\n${msg.slice(0, 400)}\n\nTap Refresh again or Cancel.`,
+          { reply_markup: mintConfirmKeyboard() },
+        );
+      } catch {
+        await ctx.reply(`Refresh failed:\n${msg.slice(0, 400)}`);
+      }
     }
   });
 
@@ -1123,22 +1155,8 @@ export function createBot(): Bot {
       setUserPrefs(ctx.from!.id, { sizeMode: 'percent', balancePercent: pct });
       s.step = 'confirm_mint';
       try {
-        const preview = await describeMintPreview({
-          chainId: s.chainId,
-          poolAddress: s.selectedPool.poolAddress,
-          depositToken: s.depositToken,
-          balancePercent: pct,
-          sizeMode: 'percent',
-          fixedAmountHuman: s.fixedAmountHuman,
-          widthPercent: s.widthPercent,
-          protocol: s.selectedPool.protocol,
-          poolKey: s.selectedPool.poolKey,
-          poolId: s.selectedPool.poolId,
-        });
-        const kb = new InlineKeyboard()
-          .text('✅ Confirm mint', 'mint:confirm')
-          .text('❌ Cancel', 'mint:cancel');
-        await ctx.reply(`Confirm mint\n\n${preview}`, { reply_markup: kb });
+        const text = await buildMintConfirmMessage(s);
+        await ctx.reply(text, { reply_markup: mintConfirmKeyboard() });
       } catch (e) {
         const msg = e instanceof Error ? e.message : String(e);
         await ctx.reply(`Preview failed: ${msg}`);
