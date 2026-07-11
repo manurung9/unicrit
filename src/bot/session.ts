@@ -10,6 +10,8 @@ export type FlowStep =
   | 'pick_width'
   | 'pick_asset'
   | 'await_percent'
+  | 'await_settings_percent'
+  | 'await_settings_fixed'
   | 'confirm_mint'
   | 'pick_close';
 

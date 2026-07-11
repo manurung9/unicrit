@@ -58,7 +58,8 @@ async function withTimeout<T>(p: Promise<T>, ms: number, label: string): Promise
 const HELP = `Uniswap v3/v4 LP Bot
 
 Mint flow
-1. /settings — chain · width · amount · deposit · auto-swaps
+1. /settings — chain · width · amount (% or fixed) · deposit · auto-swaps
+   (presets + Custom% / Custom fix — type any value)
 2. Paste CA → pick pool → Confirm
    (optional: ETH→USDG if pool needs stable)
 
@@ -180,6 +181,36 @@ export function createBot(): Bot {
     syncSessionFromPrefs(ctx.from!.id);
     await ctx.answerCallbackQuery({ text: `Fixed ${amt} ✓` });
     await replySettings(ctx, true);
+  });
+
+  // Custom % of balance — type a number
+  bot.callbackQuery('set:amt:custom', async (ctx) => {
+    if (!(await requireAuth(ctx))) return;
+    const s = getSession(ctx.from!.id);
+    s.step = 'await_settings_percent';
+    await ctx.answerCallbackQuery({ text: 'Type custom %' });
+    await ctx.reply(
+      `Send a custom deposit **percent** of balance (1–100).\n` +
+        `Examples: \`33\` · \`12.5\` · \`75\`\n` +
+        `Current: ${formatSizePref(getUserPrefs(ctx.from!.id))}\n` +
+        `/cancel to abort.`,
+      { parse_mode: 'Markdown' },
+    );
+  });
+
+  // Custom fixed deposit-token amount — type a number
+  bot.callbackQuery('set:fix:custom', async (ctx) => {
+    if (!(await requireAuth(ctx))) return;
+    const s = getSession(ctx.from!.id);
+    s.step = 'await_settings_fixed';
+    await ctx.answerCallbackQuery({ text: 'Type custom fixed' });
+    await ctx.reply(
+      `Send a custom **fixed** deposit amount (deposit-token units).\n` +
+        `Examples: \`0.15\` · \`1\` · \`0.08\` (e.g. WETH/ETH/USDG)\n` +
+        `Current: ${formatSizePref(getUserPrefs(ctx.from!.id))}\n` +
+        `/cancel to abort.`,
+      { parse_mode: 'Markdown' },
+    );
   });
 
   bot.callbackQuery(/^set:dep:(auto|wrapped|stable)$/, async (ctx) => {
@@ -975,7 +1006,57 @@ export function createBot(): Bot {
     const text = ctx.message.text.trim();
     if (text.startsWith('/')) return;
 
-    const s = syncSessionFromPrefs(ctx.from!.id);
+    // Settings custom size: keep step (syncSessionFromPrefs does not reset step)
+    const s = getSession(ctx.from!.id);
+    // Refresh prefs fields without clobbering await_settings_* step
+    {
+      const prefs = getUserPrefs(ctx.from!.id);
+      s.chainId = prefs.chainId;
+      s.widthPercent = prefs.widthPercent;
+      s.balancePercent = prefs.balancePercent;
+      s.sizeMode = prefs.sizeMode;
+      s.fixedAmountHuman = prefs.fixedAmountHuman;
+      s.depositMode = prefs.depositMode;
+    }
+
+    // Custom % from /settings
+    if (s.step === 'await_settings_percent') {
+      const pct = Number(text.replace(/%/g, '').replace(',', '.').trim());
+      if (!Number.isFinite(pct) || pct <= 0 || pct > 100) {
+        await ctx.reply('Enter a percent from 1 to 100 (e.g. 33 or 12.5). /cancel to abort.');
+        return;
+      }
+      // store one decimal max for cleanliness
+      const cleaned = Math.round(pct * 100) / 100;
+      setUserPrefs(ctx.from!.id, { sizeMode: 'percent', balancePercent: cleaned });
+      syncSessionFromPrefs(ctx.from!.id);
+      s.step = 'idle';
+      await ctx.reply(`Size set to **${cleaned}% of balance**.`, { parse_mode: 'Markdown' });
+      await replySettings(ctx);
+      return;
+    }
+
+    // Custom fixed amount from /settings
+    if (s.step === 'await_settings_fixed') {
+      const raw = text.replace(/,/g, '.').replace(/[^\d.eE+-]/g, '');
+      const amt = Number(raw);
+      if (!Number.isFinite(amt) || amt <= 0 || amt > 1_000_000) {
+        await ctx.reply(
+          'Enter a positive fixed amount (e.g. 0.15 or 1). Max 1,000,000. /cancel to abort.',
+        );
+        return;
+      }
+      // keep up to 8 significant fraction digits
+      const cleaned = Number(amt.toPrecision(12));
+      setUserPrefs(ctx.from!.id, { sizeMode: 'fixed', fixedAmountHuman: cleaned });
+      syncSessionFromPrefs(ctx.from!.id);
+      s.step = 'idle';
+      await ctx.reply(`Size set to **fixed ${cleaned}** (deposit-token units).`, {
+        parse_mode: 'Markdown',
+      });
+      await replySettings(ctx);
+      return;
+    }
 
     // CA paste → always pick pool first (v3/v4 list)
     if (s.step === 'await_ca' || /^0x[a-fA-F0-9]{40}$/i.test(text)) {
@@ -1105,10 +1186,20 @@ async function replySettings(ctx: Context, edit = false): Promise<void> {
     `Range width: ${prefs.widthPercent}%\n` +
     `Size: ${sizeLine}\n` +
     `  (% of balance OR fixed deposit-token amount, e.g. 0.1 WETH)\n` +
+    `  Custom: tap Custom% / Custom fix, then type a number\n` +
     `Deposit: ${depLabel}\n` +
     `Close auto-swap: ${closeLabel}\n` +
     `Mint ${native}→${stableName}: ${prefs.autoSwapEthToStable ? 'ON' : 'OFF'}\n\n` +
     `Tap to change · then paste a CA to mint.`;
+
+  const pctPresets = [10, 25, 50, 100] as const;
+  const isCustomPct =
+    prefs.sizeMode === 'percent' && !pctPresets.includes(prefs.balancePercent as (typeof pctPresets)[number]);
+  const isCustomFix =
+    prefs.sizeMode === 'fixed' &&
+    !(FIXED_AMOUNT_PRESETS as readonly number[]).includes(prefs.fixedAmountHuman);
+  const customPctLabel = isCustomPct ? `Custom ${prefs.balancePercent}%` : 'Custom %';
+  const customFixLabel = isCustomFix ? `Custom ${prefs.fixedAmountHuman}` : 'Custom fix';
 
   const kb = new InlineKeyboard()
     // Chain
@@ -1138,6 +1229,8 @@ async function replySettings(ctx: Context, edit = false): Promise<void> {
       'set:amt:100',
     )
     .row()
+    .text(mark(isCustomPct, customPctLabel), 'set:amt:custom')
+    .row()
     // Fixed amounts (deposit token units)
     .text(
       mark(prefs.sizeMode === 'fixed' && prefs.fixedAmountHuman === 0.05, 'Fix 0.05'),
@@ -1155,6 +1248,8 @@ async function replySettings(ctx: Context, edit = false): Promise<void> {
       mark(prefs.sizeMode === 'fixed' && prefs.fixedAmountHuman === 0.5, 'Fix 0.5'),
       'set:fix:0.5',
     )
+    .row()
+    .text(mark(isCustomFix, customFixLabel), 'set:fix:custom')
     .row()
     // Deposit mode
     .text(mark(prefs.depositMode === 'auto', 'Dep Auto'), 'set:dep:auto')
