@@ -33,6 +33,15 @@ export type UserPrefs = {
   closeSwapTarget: CloseSwapTarget;
   /** Before mint: if deposit is USDG/USDC and short, swap ETH/WETH → stable */
   autoSwapEthToStable: boolean;
+  /**
+   * Experimental: global TP/SL watcher (30s poll).
+   * Per-position still needs /tp #id to enroll.
+   */
+  tpSlEnabled: boolean;
+  /** Default take-profit PnL % (e.g. 10 = close when PnL ≥ +10%) */
+  tpPercent: number;
+  /** Default stop-loss PnL % as positive magnitude (e.g. 15 = close when PnL ≤ -15%) */
+  slPercent: number;
 };
 
 type PositionRow = {
@@ -51,6 +60,11 @@ type PositionRow = {
   label?: string | null;
   /** uniswap version */
   protocol?: 'v3' | 'v4';
+  /** Experimental TP/SL enrollment for this NFT */
+  tp_sl_enabled?: boolean;
+  /** Override defaults; null = use prefs */
+  tp_percent?: number | null;
+  sl_percent?: number | null;
 };
 
 type LedgerRow = {
@@ -100,7 +114,16 @@ export const DEFAULT_PREFS: UserPrefs = {
   depositMode: 'auto',
   closeSwapTarget: 'eth',
   autoSwapEthToStable: true,
+  tpSlEnabled: false,
+  tpPercent: 10,
+  slPercent: 15,
 };
+
+function parseTpSlPercent(v: unknown, fallback: number): number {
+  const n = Number(v);
+  if (!Number.isFinite(n) || n <= 0 || n > 500) return fallback;
+  return Math.round(n * 100) / 100;
+}
 
 function parseDepositMode(v: unknown): DepositMode {
   if (v === 'wrapped' || v === 'stable' || v === 'auto') return v;
@@ -155,6 +178,9 @@ export function getUserPrefs(telegramUserId: number): UserPrefs {
     depositMode: parseDepositMode(p.depositMode),
     closeSwapTarget: parseCloseSwapTarget(p),
     autoSwapEthToStable: parseBool(p.autoSwapEthToStable, true),
+    tpSlEnabled: parseBool(p.tpSlEnabled, false),
+    tpPercent: parseTpSlPercent(p.tpPercent, DEFAULT_PREFS.tpPercent),
+    slPercent: parseTpSlPercent(p.slPercent, DEFAULT_PREFS.slPercent),
   };
 }
 
@@ -290,8 +316,115 @@ export function markClosed(chainId: SupportedChainId, tokenId: string): void {
   if (row) {
     row.status = 'closed';
     row.closed_at = Date.now();
+    row.tp_sl_enabled = false;
     persist();
   }
+}
+
+export type PositionTpSl = {
+  tokenId: string;
+  chainId: number;
+  protocol: 'v3' | 'v4';
+  label: string | null;
+  status: 'open' | 'closed';
+  tpSlEnabled: boolean;
+  tpPercent: number | null;
+  slPercent: number | null;
+};
+
+function findPositionRow(
+  chainId: SupportedChainId | null,
+  tokenId: string,
+): PositionRow | undefined {
+  const s = load();
+  const id = tokenId.replace(/^#/, '').trim();
+  if (chainId != null) {
+    const on = s.positions.find((p) => p.chain_id === chainId && p.token_id === id);
+    if (on) return on;
+  }
+  return s.positions.find((p) => p.token_id === id);
+}
+
+/** Enable/disable experimental TP/SL on a tracked position. */
+export function setPositionTpSl(
+  chainId: SupportedChainId | null,
+  tokenId: string,
+  opts: { enabled: boolean; tpPercent?: number | null; slPercent?: number | null },
+): PositionTpSl | null {
+  const row = findPositionRow(chainId, tokenId);
+  if (!row) return null;
+  row.tp_sl_enabled = opts.enabled;
+  if (opts.tpPercent !== undefined) {
+    row.tp_percent =
+      opts.tpPercent == null ? null : parseTpSlPercent(opts.tpPercent, DEFAULT_PREFS.tpPercent);
+  }
+  if (opts.slPercent !== undefined) {
+    row.sl_percent =
+      opts.slPercent == null ? null : parseTpSlPercent(opts.slPercent, DEFAULT_PREFS.slPercent);
+  }
+  if (!opts.enabled) {
+    row.tp_percent = row.tp_percent ?? null;
+    row.sl_percent = row.sl_percent ?? null;
+  }
+  persist();
+  return {
+    tokenId: row.token_id,
+    chainId: row.chain_id,
+    protocol: row.protocol === 'v4' ? 'v4' : 'v3',
+    label: row.label ?? null,
+    status: row.status,
+    tpSlEnabled: !!row.tp_sl_enabled,
+    tpPercent: row.tp_percent ?? null,
+    slPercent: row.sl_percent ?? null,
+  };
+}
+
+export function getPositionTpSl(
+  chainId: SupportedChainId | null,
+  tokenId: string,
+): PositionTpSl | null {
+  const row = findPositionRow(chainId, tokenId);
+  if (!row) return null;
+  return {
+    tokenId: row.token_id,
+    chainId: row.chain_id,
+    protocol: row.protocol === 'v4' ? 'v4' : 'v3',
+    label: row.label ?? null,
+    status: row.status,
+    tpSlEnabled: !!row.tp_sl_enabled,
+    tpPercent: row.tp_percent ?? null,
+    slPercent: row.sl_percent ?? null,
+  };
+}
+
+/** Open positions with TP/SL enrolled (any chain). */
+export function listTpSlEnrolledPositions(): PositionTpSl[] {
+  const s = load();
+  return s.positions
+    .filter((p) => p.status === 'open' && p.tp_sl_enabled)
+    .map((p) => ({
+      tokenId: p.token_id,
+      chainId: p.chain_id,
+      protocol: (p.protocol === 'v4' ? 'v4' : 'v3') as 'v3' | 'v4',
+      label: p.label ?? null,
+      status: p.status,
+      tpSlEnabled: true,
+      tpPercent: p.tp_percent ?? null,
+      slPercent: p.sl_percent ?? null,
+    }));
+}
+
+/** Any user prefs with experimental watcher on (for defaults + notify). */
+export function listPrefsWithTpSlEnabled(): { userId: number; prefs: UserPrefs }[] {
+  const s = load();
+  const out: { userId: number; prefs: UserPrefs }[] = [];
+  for (const [uid, raw] of Object.entries(s.prefs ?? {})) {
+    const id = Number(uid);
+    if (!Number.isFinite(id)) continue;
+    const prefs = getUserPrefs(id);
+    if (prefs.tpSlEnabled) out.push({ userId: id, prefs });
+  }
+  return out;
 }
 
 export function sumLedger(

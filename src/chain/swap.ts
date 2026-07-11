@@ -707,37 +707,65 @@ async function isDust(
   return { dust: false, symbol };
 }
 
+export type RecoveredToken = {
+  address: Address;
+  symbol: string;
+  /** Raw amount recovered from THIS close (cap — never sweep whole wallet) */
+  amount: bigint;
+};
+
 /**
- * After close auto-swap:
- * - eth: memes → native; then any USDG/USDC balance → native
- * - usdg: memes → primary stable (USDG/USDC); leave WETH and stable as-is
+ * After close auto-swap — only swaps amounts from this position, not full balances.
+ *
+ * - eth: position memes → ETH; position stable/WETH already ETH-like left or stable→ETH capped
+ * - usdg: position memes → USDG; position WETH → USDG (capped); leave pre-existing wallet ETH alone
  */
 export async function swapAfterClose(
   chainId: SupportedChainId,
   mode: CloseSwapMode,
-  positionTokens: { address: Address; symbol: string }[],
+  recovered: RecoveredToken[],
 ): Promise<{ lines: string[] }> {
   const lines: string[] = [];
-  const seen = new Set<string>();
   const c = CHAINS[chainId];
   const stable = primaryStable(chainId);
+  const wrapped = c.wrapped;
   const nativeSym = c.nativeSymbol;
   const stableSym = chainId === 4663 ? 'USDG' : 'USDC';
 
-  // 1) Swap memes (non-core) to target
-  for (const t of positionTokens) {
+  // Merge duplicate tokens (token0/token1 same address edge case)
+  const merged = new Map<string, RecoveredToken>();
+  for (const t of recovered) {
+    if (t.amount <= 0n) continue;
     const key = t.address.toLowerCase();
-    if (seen.has(key)) continue;
-    seen.add(key);
-    if (isCoreToken(chainId, t.address, t.symbol)) continue;
+    const prev = merged.get(key);
+    if (prev) {
+      prev.amount += t.amount;
+    } else {
+      merged.set(key, { ...t });
+    }
+  }
+
+  for (const t of merged.values()) {
+    const addr = t.address;
+    const key = addr.toLowerCase();
+    const isWrapped = key === wrapped.toLowerCase();
+    const isStable =
+      (c.usdg && key === c.usdg.toLowerCase()) || (c.usdc && key === c.usdc.toLowerCase());
+    const isMeme = !isWrapped && !isStable && !isCoreToken(chainId, addr, t.symbol);
 
     let bal: bigint;
     try {
-      bal = await tokenBalance(chainId, t.address);
+      bal = await tokenBalance(chainId, addr);
     } catch {
       continue;
     }
-    const d = await isDust(chainId, t.address, bal);
+    // Cap to recovered amount — never touch reserved funds from other deposits
+    let use = t.amount < bal ? t.amount : bal;
+    // Tiny slack if dust received more than estimate (fees), still not full wallet
+    // (use recovered only; if bal slightly higher from fee timing, still cap to recovered)
+    if (use <= 0n) continue;
+
+    const d = await isDust(chainId, addr, use);
     if (d.dust) {
       if (d.note) lines.push(d.note);
       continue;
@@ -745,57 +773,60 @@ export async function swapAfterClose(
 
     try {
       if (mode === 'eth') {
-        const r = await swapTokenToNative(chainId, t.address, bal);
-        lines.push(`swapped ${d.symbol} → ${nativeSym}: ${r.txLink}`);
-      } else {
-        if (!stable) {
-          lines.push(`no stable on chain — skip ${d.symbol}→USDG`);
+        // Memes + stables from this position → native. Leave WETH as-is (already ETH-side).
+        if (isWrapped) {
+          lines.push(`keep ${formatUnits(use, 18)} ${d.symbol} (already ETH-side)`);
           continue;
         }
-        const r = await swapExactIn(chainId, t.address, stable, bal, DEFAULT_SWAP_SLIPPAGE_BPS);
-        lines.push(`swapped ${d.symbol} → ${stableSym}: ${r.txLink}`);
+        if (isMeme || isStable) {
+          const r = await swapTokenToNative(chainId, addr, use);
+          lines.push(
+            `swapped ${formatUnits(use, (await getTokenMeta(chainId, addr)).decimals)} ${d.symbol} → ${nativeSym}: ${r.txLink}`,
+          );
+        }
+      } else {
+        // usdg mode: memes + WETH from this position → stable. Leave stable as-is.
+        if (!stable) {
+          lines.push(`no stable on chain — skip ${d.symbol}`);
+          continue;
+        }
+        if (isStable) {
+          lines.push(`keep ${d.symbol} (already stable)`);
+          continue;
+        }
+        if (isMeme || isWrapped) {
+          const meta = await getTokenMeta(chainId, addr);
+          const r = await swapExactIn(chainId, addr, stable, use, DEFAULT_SWAP_SLIPPAGE_BPS);
+          lines.push(
+            `swapped ${formatUnits(use, meta.decimals)} ${d.symbol} → ${stableSym}: ${r.txLink}`,
+          );
+        }
       }
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
       lines.push(`swap ${d.symbol} failed: ${msg.slice(0, 120)}`);
-      console.error('[autoSwap close meme]', d.symbol, msg);
-    }
-  }
-
-  // 2) Mode eth: also dump any USDG/USDC sitting in wallet → ETH
-  if (mode === 'eth') {
-    const stables: Address[] = [];
-    if (c.usdg) stables.push(c.usdg);
-    if (c.usdc) stables.push(c.usdc);
-    for (const st of stables) {
-      try {
-        const bal = await tokenBalance(chainId, st);
-        const d = await isDust(chainId, st, bal);
-        if (d.dust) {
-          if (d.note && bal > 0n) lines.push(d.note);
-          continue;
-        }
-        // Prefer direct stable→WETH pool then unwrap via swapTokenToNative path
-        // swapTokenToNative expects meme→wrapped; works if stable/WETH pool exists
-        const r = await swapTokenToNative(chainId, st, bal);
-        lines.push(`swapped ${d.symbol} → ${nativeSym}: ${r.txLink}`);
-      } catch (e) {
-        const msg = e instanceof Error ? e.message : String(e);
-        lines.push(`swap stable→${nativeSym} failed: ${msg.slice(0, 120)}`);
-        console.error('[autoSwap close stable→eth]', msg);
-      }
+      console.error('[autoSwap close]', d.symbol, mode, msg);
     }
   }
 
   return { lines };
 }
 
-/** @deprecated use swapAfterClose */
+/** @deprecated use swapAfterClose with recovered amounts */
 export async function swapMemeTokensToNative(
   chainId: SupportedChainId,
-  tokens: { address: Address; symbol: string }[],
+  tokens: { address: Address; symbol: string; amount?: bigint }[],
 ): Promise<{ lines: string[] }> {
-  return swapAfterClose(chainId, 'eth', tokens);
+  return swapAfterClose(
+    chainId,
+    'eth',
+    tokens.map((t) => ({
+      address: t.address,
+      symbol: t.symbol,
+      // Legacy callers without amount: refuse full-wallet sweep — amount 0
+      amount: t.amount ?? 0n,
+    })),
+  );
 }
 
 /** Convert ETH wei → stable raw assuming stable ≈ $1 (USDG/USDC). */

@@ -38,6 +38,8 @@ import {
   formatSizePref,
   FIXED_AMOUNT_PRESETS,
   getTrackedPosition,
+  setPositionTpSl,
+  listTpSlEnrolledPositions,
 } from '../db/index.js';
 import { computePositionPnl, portfolioSummary, buildPositionHistory } from '../pnl/compute.js';
 import { renderPnlCard } from '../pnl/card.js';
@@ -118,7 +120,13 @@ Close flow
 2. Auto-swap (settings): OFF · →ETH (meme+USDG) · →USDG (meme)
 
 Commands
-/settings · /wallet · /list · /close · /tokens · /pnl · /history · /generate #id · /add · /cancel · /help
+/settings · /wallet · /list · /close · /tokens · /pnl · /history · /generate #id · /tp #id · /add · /cancel · /help
+
+Experimental TP/SL
+1. /settings → TP/SL ON · set default TP% / SL%
+2. /tp #id — enroll position (optional: /tp #id 10 15)
+3. Watcher polls every 30s · on hit waits 5s · if PnL still past level → auto-close
+4. /tp #id off — unenroll · /tp list — enrolled
 
 Defaults persist across sessions.`;
 
@@ -294,6 +302,45 @@ export function createBot(): Bot {
     await replySettings(ctx, true);
   });
 
+  bot.callbackQuery(/^set:tpsl:(on|off)$/, async (ctx) => {
+    if (!(await requireAuth(ctx))) return;
+    const on = ctx.match![1] === 'on';
+    setUserPrefs(ctx.from!.id, { tpSlEnabled: on });
+    syncSessionFromPrefs(ctx.from!.id);
+    await ctx.answerCallbackQuery({
+      text: on
+        ? 'TP/SL watcher ON (experimental) — enroll with /tp #id'
+        : 'TP/SL watcher OFF',
+    });
+    await replySettings(ctx, true);
+  });
+
+  bot.callbackQuery('set:tpsl:tp', async (ctx) => {
+    if (!(await requireAuth(ctx))) return;
+    const s = getSession(ctx.from!.id);
+    s.step = 'await_settings_tp';
+    const p = getUserPrefs(ctx.from!.id);
+    await ctx.answerCallbackQuery();
+    await ctx.reply(
+      `Send default **take-profit %** (e.g. \`10\` = close at +10% PnL).\n` +
+        `Current: +${p.tpPercent}%\n/cancel to abort.`,
+      { parse_mode: 'Markdown' },
+    );
+  });
+
+  bot.callbackQuery('set:tpsl:sl', async (ctx) => {
+    if (!(await requireAuth(ctx))) return;
+    const s = getSession(ctx.from!.id);
+    s.step = 'await_settings_sl';
+    const p = getUserPrefs(ctx.from!.id);
+    await ctx.answerCallbackQuery();
+    await ctx.reply(
+      `Send default **stop-loss %** as positive number (e.g. \`15\` = close at -15% PnL).\n` +
+        `Current: -${p.slPercent}%\n/cancel to abort.`,
+      { parse_mode: 'Markdown' },
+    );
+  });
+
   bot.callbackQuery('set:done', async (ctx) => {
     if (!(await requireAuth(ctx))) return;
     const p = getUserPrefs(ctx.from!.id);
@@ -308,7 +355,8 @@ export function createBot(): Bot {
       await ctx.editMessageText(
         `Settings saved.\n` +
           `${CHAINS[p.chainId].name} · width ${p.widthPercent}% · size ${formatSizePref(p)} · deposit ${p.depositMode}\n` +
-          `Close auto-swap: ${closeL} · Mint ETH→stable: ${p.autoSwapEthToStable ? 'ON' : 'OFF'}\n\n` +
+          `Close auto-swap: ${closeL} · Mint ETH→stable: ${p.autoSwapEthToStable ? 'ON' : 'OFF'}\n` +
+          `TP/SL: ${p.tpSlEnabled ? 'ON' : 'OFF'} (TP +${p.tpPercent}% / SL -${p.slPercent}%)\n\n` +
           `Paste a token CA to mint.`,
       );
     } catch {
@@ -474,6 +522,11 @@ export function createBot(): Bot {
   bot.command('generate', async (ctx) => {
     if (!(await requireAuth(ctx))) return;
     await handleGenerate(ctx);
+  });
+
+  bot.command('tp', async (ctx) => {
+    if (!(await requireAuth(ctx))) return;
+    await handleTp(ctx);
   });
 
   bot.command('close', async (ctx) => {
@@ -931,7 +984,60 @@ export function createBot(): Bot {
       await ctx.reply(`⏳ Closing #${tokenId} (${protocol})…`);
     }
     try {
+      // Snapshot wallet balances of position tokens BEFORE close so auto-swap
+      // only spends the delta from THIS exit — never reserved ETH/USDG left in wallet.
+      const { getTokenBalance } = await import('../chain/tokens.js');
+      const balBefore = new Map<string, bigint>();
+      const snapAddr = async (a: Address) => {
+        try {
+          balBefore.set(a.toLowerCase(), await getTokenBalance(s.chainId, a));
+        } catch {
+          balBefore.set(a.toLowerCase(), 0n);
+        }
+      };
+      // Always track wrapped + stables; position pair filled after we know tokens
+      await snapAddr(CHAINS[s.chainId].wrapped);
+      if (CHAINS[s.chainId].usdg) await snapAddr(CHAINS[s.chainId].usdg!);
+      if (CHAINS[s.chainId].usdc) await snapAddr(CHAINS[s.chainId].usdc!);
+
+      // Best-effort: also snap position tokens if still readable pre-close
+      try {
+        const opens = await listPositions(s.chainId);
+        const live = opens.find(
+          (p) => p.tokenId === tokenId && (p.protocol ?? 'v3') === protocol,
+        );
+        if (live) {
+          await snapAddr(live.token0);
+          await snapAddr(live.token1);
+        }
+      } catch {
+        /* ok */
+      }
+
       const result = await closePosition(s.chainId, tokenId, protocol);
+
+      /** Recovered amount for auto-swap = min(position estimate, on-chain balance increase) */
+      const recoveredAmt = async (addr: Address, estimate: bigint): Promise<bigint> => {
+        const key = addr.toLowerCase();
+        let after = 0n;
+        try {
+          after = await getTokenBalance(s.chainId, addr);
+        } catch {
+          return estimate;
+        }
+        const before = balBefore.get(key) ?? 0n;
+        const delta = after > before ? after - before : 0n;
+        if (delta > 0n && estimate > 0n) return delta < estimate ? delta : estimate;
+        if (delta > 0n) return delta;
+        return estimate;
+      };
+
+      const rec0 = await recoveredAmt(result.token0, result.amount0);
+      const rec1 = await recoveredAmt(result.token1, result.amount1);
+      console.log(
+        `[close auto-swap] #${tokenId} rec0=${rec0} rec1=${rec1} est0=${result.amount0} est1=${result.amount1}`,
+      );
+
       recordLedger({
         chainId: s.chainId,
         tokenId: tokenId.toString(),
@@ -967,22 +1073,28 @@ export function createBot(): Bot {
         const dest =
           mode === 'eth' ? CHAINS[s.chainId].nativeSymbol : s.chainId === 4663 ? 'USDG' : 'USDC';
         try {
-          await ctx.reply(`🔄 Auto-swapping after close → ${dest}…`);
-          const { swapAfterClose } = await import('../chain/swap.js');
-          const { lines } = await swapAfterClose(
-            s.chainId,
-            mode,
-            [
-              { address: result.token0, symbol: result.symbol0 },
-              { address: result.token1, symbol: result.symbol1 },
-            ],
+          await ctx.reply(
+            `🔄 Auto-swapping position proceeds → ${dest}…\n_(only this close, not full wallet)_`,
           );
+          const { swapAfterClose } = await import('../chain/swap.js');
+          const { lines } = await swapAfterClose(s.chainId, mode, [
+            {
+              address: result.token0,
+              symbol: result.symbol0,
+              amount: rec0,
+            },
+            {
+              address: result.token1,
+              symbol: result.symbol1,
+              amount: rec1,
+            },
+          ]);
           if (lines.length) {
             await ctx.reply(`Auto-swap:\n${lines.join('\n')}`, {
               link_preview_options: { is_disabled: true },
             });
           } else {
-            await ctx.reply('Auto-swap: nothing to swap.');
+            await ctx.reply('Auto-swap: nothing to swap from this position.');
           }
         } catch (e) {
           const msg = e instanceof Error ? e.message : String(e);
@@ -1082,6 +1194,36 @@ export function createBot(): Bot {
       s.sizeMode = prefs.sizeMode;
       s.fixedAmountHuman = prefs.fixedAmountHuman;
       s.depositMode = prefs.depositMode;
+    }
+
+    // Custom default TP% from /settings
+    if (s.step === 'await_settings_tp') {
+      const n = Number(text.replace(/%/g, '').replace(',', '.').trim());
+      if (!Number.isFinite(n) || n <= 0 || n > 500) {
+        await ctx.reply('Enter a TP % between 0 and 500 (e.g. 10).');
+        return;
+      }
+      const cleaned = Math.round(n * 100) / 100;
+      setUserPrefs(ctx.from!.id, { tpPercent: cleaned });
+      s.step = 'idle';
+      await ctx.reply(`Default take-profit set to **+${cleaned}%**.`, { parse_mode: 'Markdown' });
+      await replySettings(ctx);
+      return;
+    }
+
+    // Custom default SL% from /settings
+    if (s.step === 'await_settings_sl') {
+      const n = Number(text.replace(/%/g, '').replace(',', '.').replace(/^-/, '').trim());
+      if (!Number.isFinite(n) || n <= 0 || n > 500) {
+        await ctx.reply('Enter an SL % between 0 and 500 (e.g. 15 for -15%).');
+        return;
+      }
+      const cleaned = Math.round(n * 100) / 100;
+      setUserPrefs(ctx.from!.id, { slPercent: cleaned });
+      s.step = 'idle';
+      await ctx.reply(`Default stop-loss set to **-${cleaned}%**.`, { parse_mode: 'Markdown' });
+      await replySettings(ctx);
+      return;
     }
 
     // Custom % from /settings
@@ -1273,7 +1415,10 @@ async function replySettings(ctx: Context, edit = false): Promise<void> {
     `  Custom: tap Custom% / Custom fix, then type a number\n` +
     `Deposit: ${depLabel}\n` +
     `Close auto-swap: ${closeLabel}\n` +
-    `Mint ${native}→${stableName}: ${prefs.autoSwapEthToStable ? 'ON' : 'OFF'}\n\n` +
+    `Mint ${native}→${stableName}: ${prefs.autoSwapEthToStable ? 'ON' : 'OFF'}\n` +
+    `TP/SL watcher: ${prefs.tpSlEnabled ? 'ON' : 'OFF'} (experimental)\n` +
+    `  defaults: TP +${prefs.tpPercent}% · SL -${prefs.slPercent}%\n` +
+    `  enroll: /tp #id  ·  /tp #id 10 15  ·  /tp list\n\n` +
     `Tap to change · then paste a CA to mint.`;
 
   const pctPresets = [10, 25, 50, 100] as const;
@@ -1353,6 +1498,14 @@ async function replySettings(ctx: Context, edit = false): Promise<void> {
       mark(prefs.autoSwapEthToStable, `Mint→${stableName}`),
       `set:autoswap:stable:${prefs.autoSwapEthToStable ? 'off' : 'on'}`,
     )
+    .row()
+    // Experimental TP/SL
+    .text(
+      mark(prefs.tpSlEnabled, 'TP/SL ON'),
+      `set:tpsl:${prefs.tpSlEnabled ? 'off' : 'on'}`,
+    )
+    .text(`TP +${prefs.tpPercent}%`, 'set:tpsl:tp')
+    .text(`SL -${prefs.slPercent}%`, 'set:tpsl:sl')
     .row()
     .text('🔑 Reveal private key', 'set:pk')
     .row()
@@ -1515,6 +1668,142 @@ async function handlePnl(ctx: Context): Promise<void> {
     const msg = e instanceof Error ? e.message : String(e);
     await ctx.reply(`PnL failed: ${msg}`);
   }
+}
+
+/**
+ * /tp list
+ * /tp #id
+ * /tp #id 10 15
+ * /tp #id off
+ */
+async function handleTp(ctx: Context): Promise<void> {
+  const s = syncSessionFromPrefs(ctx.from!.id);
+  const prefs = getUserPrefs(ctx.from!.id);
+  const raw =
+    (typeof ctx.match === 'string' ? ctx.match : '') ||
+    (ctx.message && 'text' in ctx.message ? ctx.message.text : '') ||
+    '';
+  const args = raw
+    .replace(/^\/tp(?:@\w+)?\s*/i, '')
+    .trim()
+    .split(/\s+/)
+    .filter(Boolean);
+
+  if (!args.length || args[0] === 'help') {
+    await ctx.reply(
+      `Experimental TP/SL\n\n` +
+        `1. /settings → turn **TP/SL ON** · set default TP% / SL%\n` +
+        `2. \`/tp #id\` — enroll position (uses defaults TP +${prefs.tpPercent}% / SL -${prefs.slPercent}%)\n` +
+        `3. \`/tp #id 10 15\` — enroll with custom TP +10% / SL -15%\n` +
+        `4. \`/tp #id off\` — unenroll\n` +
+        `5. \`/tp list\` — enrolled positions\n\n` +
+        `Watcher: every 30s · on trigger waits 5s · if PnL still past level → auto-close.\n` +
+        `Global watcher: ${prefs.tpSlEnabled ? 'ON' : 'OFF'}`,
+      { parse_mode: 'Markdown' },
+    );
+    return;
+  }
+
+  if (args[0]!.toLowerCase() === 'list') {
+    const enrolled = listTpSlEnrolledPositions();
+    if (!enrolled.length) {
+      await ctx.reply('No positions enrolled. Use `/tp #id` after mint.', {
+        parse_mode: 'Markdown',
+      });
+      return;
+    }
+    const lines = enrolled.map((p) => {
+      const tp = p.tpPercent ?? prefs.tpPercent;
+      const sl = p.slPercent ?? prefs.slPercent;
+      return (
+        `#${p.tokenId} [${p.protocol}] ${p.label ?? ''} · chain ${p.chainId}\n` +
+        `  TP +${tp}% · SL -${sl}%`
+      );
+    });
+    await ctx.reply(
+      `Enrolled TP/SL (${enrolled.length})\nWatcher global: ${prefs.tpSlEnabled ? 'ON' : 'OFF'}\n\n` +
+        lines.join('\n\n'),
+    );
+    return;
+  }
+
+  const idMatch = args[0]!.match(/^#?(\d+)$/);
+  if (!idMatch) {
+    await ctx.reply('Usage: `/tp #id` · `/tp #id 10 15` · `/tp #id off` · `/tp list`', {
+      parse_mode: 'Markdown',
+    });
+    return;
+  }
+  const tokenId = idMatch[1]!;
+
+  if (args[1]?.toLowerCase() === 'off') {
+    const row = setPositionTpSl(s.chainId, tokenId, { enabled: false });
+    if (!row) {
+      await ctx.reply(
+        `Position #${tokenId} not in ledger on ${CHAINS[s.chainId].name}. Mint via bot first or check chain.`,
+      );
+      return;
+    }
+    await ctx.reply(`TP/SL **off** for #${tokenId}.`, { parse_mode: 'Markdown' });
+    return;
+  }
+
+  let tpPct: number | null | undefined = undefined;
+  let slPct: number | null | undefined = undefined;
+  if (args[1] != null && args[2] != null) {
+    const tp = Number(args[1].replace(/%/g, ''));
+    const sl = Number(args[2].replace(/%/g, '').replace(/^-/, ''));
+    if (!Number.isFinite(tp) || tp <= 0 || tp > 500 || !Number.isFinite(sl) || sl <= 0 || sl > 500) {
+      await ctx.reply('TP and SL must be numbers 0–500 (e.g. `/tp #123 10 15`).', {
+        parse_mode: 'Markdown',
+      });
+      return;
+    }
+    tpPct = Math.round(tp * 100) / 100;
+    slPct = Math.round(sl * 100) / 100;
+  } else if (args[1] != null && args[2] == null) {
+    await ctx.reply('Provide both TP and SL, e.g. `/tp #123 10 15`, or just `/tp #123`.', {
+      parse_mode: 'Markdown',
+    });
+    return;
+  }
+
+  // Prefer tracked position on current chain; else any
+  const tracked =
+    getTrackedPosition(tokenId, s.chainId) ?? getTrackedPosition(tokenId);
+  if (!tracked) {
+    await ctx.reply(
+      `No tracked position #${tokenId}.\nMint through the bot so it is in the ledger, then /tp again.`,
+    );
+    return;
+  }
+  if (tracked.status !== 'open') {
+    await ctx.reply(`#${tokenId} is marked closed in the ledger — reopen/mint first.`);
+    return;
+  }
+
+  const row = setPositionTpSl(tracked.chainId as SupportedChainId, tokenId, {
+    enabled: true,
+    tpPercent: tpPct === undefined ? null : tpPct,
+    slPercent: slPct === undefined ? null : slPct,
+  });
+  if (!row) {
+    await ctx.reply(`Failed to enroll #${tokenId}.`);
+    return;
+  }
+
+  const tp = row.tpPercent ?? prefs.tpPercent;
+  const sl = row.slPercent ?? prefs.slPercent;
+  const warn = prefs.tpSlEnabled
+    ? ''
+    : `\n\n⚠️ Global watcher is **OFF** — turn on **TP/SL** in /settings or nothing will fire.`;
+
+  await ctx.reply(
+    `🎯 TP/SL enrolled for **${row.label ?? 'LP'} #${tokenId}** [${row.protocol}]\n` +
+      `TP +${tp}% · SL -${sl}%\n` +
+      `Poll 30s · confirm 5s before close.${warn}`,
+    { parse_mode: 'Markdown' },
+  );
 }
 
 /** /generate #75386 — shareable PnL card image from ledger (+ live mark if open). */

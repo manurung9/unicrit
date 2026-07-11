@@ -12,6 +12,8 @@ export type FlowStep =
   | 'await_percent'
   | 'await_settings_percent'
   | 'await_settings_fixed'
+  | 'await_settings_tp'
+  | 'await_settings_sl'
   | 'confirm_mint'
   | 'pick_close';
 

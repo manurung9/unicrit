@@ -2,6 +2,7 @@ import { config } from './config.js';
 import { getDb } from './db/index.js';
 import { getHotWalletAddress } from './chain/clients.js';
 import { createBot } from './bot/bot.js';
+import { startTpslWatcher, stopTpslWatcher } from './bot/tpslWatcher.js';
 
 async function main() {
   getDb();
@@ -27,7 +28,7 @@ async function main() {
     await bot.api.setMyCommands([
       { command: 'start', description: 'Help + settings' },
       { command: 'help', description: 'Show help' },
-      { command: 'settings', description: 'Chain, width, amount, auto-swaps' },
+      { command: 'settings', description: 'Chain, width, amount, auto-swaps, TP/SL' },
       { command: 'wallet', description: 'Hot wallet balances' },
       { command: 'list', description: 'Open LP positions + close' },
       { command: 'close', description: 'Close a position' },
@@ -35,6 +36,7 @@ async function main() {
       { command: 'pnl', description: 'Portfolio PnL summary' },
       { command: 'history', description: 'Per-position PnL from ledger' },
       { command: 'generate', description: 'PnL card image · /generate #id' },
+      { command: 'tp', description: 'TP/SL enroll · /tp #id [tp sl|off|list]' },
       { command: 'add', description: 'Mint LP (paste CA → pick pool)' },
       { command: 'cancel', description: 'Cancel current flow' },
     ]);
@@ -42,6 +44,9 @@ async function main() {
   } catch (e) {
     console.warn('setMyCommands failed:', e);
   }
+
+  // Experimental TP/SL background poller (30s / 5s confirm)
+  startTpslWatcher(bot);
 
   bot.start({
     allowed_updates: ['message', 'callback_query'],
@@ -52,8 +57,14 @@ async function main() {
   });
 
   // Keep process alive; surface unhandled poll errors
-  process.once('SIGINT', () => bot.stop());
-  process.once('SIGTERM', () => bot.stop());
+  process.once('SIGINT', () => {
+    stopTpslWatcher();
+    bot.stop();
+  });
+  process.once('SIGTERM', () => {
+    stopTpslWatcher();
+    bot.stop();
+  });
 }
 
 main().catch((err) => {
