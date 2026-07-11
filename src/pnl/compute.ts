@@ -1,5 +1,5 @@
 import type { Address } from 'viem';
-import type { SupportedChainId } from '../config.js';
+import { CHAINS, type SupportedChainId } from '../config.js';
 import {
   getLedgerEntries,
   listTrackedPositions,
@@ -115,50 +115,84 @@ export async function portfolioSummary(
   );
 }
 
-export type HistoryRow = {
-  pos: TrackedPosition;
-  pnl: PositionPnl;
-  /** true when open mark includes live pool value */
-  hasLiveMark: boolean;
-};
-
-function fmtAge(ts: number): string {
-  const d = new Date(ts);
-  const mm = String(d.getUTCMonth() + 1).padStart(2, '0');
-  const dd = String(d.getUTCDate()).padStart(2, '0');
-  const hh = String(d.getUTCHours()).padStart(2, '0');
-  const mi = String(d.getUTCMinutes()).padStart(2, '0');
-  return `${mm}/${dd} ${hh}:${mi}`;
+/**
+ * Compact duration: 4m · 1h6m · 2h33m · 1d3h.
+ * Returns null when start is missing/invalid (caller skips the segment).
+ */
+export function formatDuration(ms: number): string | null {
+  if (!Number.isFinite(ms) || ms < 0) return null;
+  const totalSec = Math.floor(ms / 1000);
+  // < 1s: treat as no meaningful duration
+  if (totalSec < 1) return null;
+  if (totalSec < 60) return `${totalSec}s`;
+  const totalMin = Math.floor(totalSec / 60);
+  if (totalMin < 60) return `${totalMin}m`;
+  const h = Math.floor(totalMin / 60);
+  const m = totalMin % 60;
+  if (h < 48) return m > 0 ? `${h}h${m}m` : `${h}h`;
+  const d = Math.floor(h / 24);
+  const rh = h % 24;
+  return rh > 0 ? `${d}d${rh}h` : `${d}d`;
 }
 
-function fmtPnlShort(p: PositionPnl): string {
-  const sign = p.pnlUsd >= 0 ? '+' : '';
-  const pct =
-    p.pnlPct != null ? ` (${p.pnlPct >= 0 ? '+' : ''}${p.pnlPct.toFixed(1)}%)` : '';
-  return `${sign}${formatUsd(p.pnlUsd)}${pct}`;
+/** Compact money for history lines (matches ◎2.656 / +◎0.1238 style). */
+function fmtHistAmt(n: number): string {
+  if (!Number.isFinite(n)) return '0';
+  const a = Math.abs(n);
+  if (a >= 1000) return n.toFixed(1);
+  if (a >= 100) return n.toFixed(2);
+  if (a >= 1) return n.toFixed(3);
+  if (a >= 0.01) return n.toFixed(4);
+  return n.toFixed(4);
+}
+
+function quoteSymbolForPos(chainId: SupportedChainId, pos: TrackedPosition): string {
+  const c = CHAINS[chainId];
+  const wrapped = c.wrapped.toLowerCase();
+  const t0 = pos.token0.toLowerCase();
+  const t1 = pos.token1.toLowerCase();
+  if (t0 === wrapped || t1 === wrapped) return c.nativeSymbol; // ETH / BNB
+  if (c.usdg && (t0 === c.usdg.toLowerCase() || t1 === c.usdg.toLowerCase())) return 'USDG';
+  if (c.usdc && (t0 === c.usdc.toLowerCase() || t1 === c.usdc.toLowerCase())) return 'USDC';
+  return c.nativeSymbol;
+}
+
+function historyPairName(chainId: SupportedChainId, pos: TrackedPosition): string {
+  const quote = quoteSymbolForPos(chainId, pos);
+  const label = pos.label?.trim();
+  if (label) {
+    // Avoid double-append if label already looks like TOKEN/QUOTE
+    if (label.includes('/')) return label;
+    return `${label}/${quote}`;
+  }
+  return `pos/${quote}`;
 }
 
 /**
- * Per-position history from local DB ledger.
+ * Per-position history from local DB ledger — compact one-liners, newest first.
+ *
+ * 🟢 #1918 blackfebu/ETH | 4m | $2.656 → +$0.0002 (+0.0%)
+ * 🔴 #1917 febu/ETH | 2m | $2.700 → $-0.0000 (-0.0%)
+ *
+ * Duration omitted when open/close timestamps are missing.
  * Closed = realized (wd + fees − dep). Open can merge live mark when provided.
  */
 export async function buildPositionHistory(params: {
   chainId: SupportedChainId;
   /** live on-chain positions for open mark-to-market */
   liveByTokenId?: Map<string, Pick<OnChainPosition, 'valueUsd' | 'unclaimedFeesUsd'>>;
-  /** max rows in the body (newest first) */
+  /** max rows (default 10) */
   limit?: number;
 }): Promise<string> {
-  const { chainId, liveByTokenId, limit = 30 } = params;
-  const tracked = listTrackedPositions(chainId, 'all');
+  const { chainId, liveByTokenId, limit = 10 } = params;
+  const tracked = listTrackedPositions(chainId, 'all').slice(0, limit);
   if (!tracked.length) {
-    return (
-      `History · no tracked positions in DB yet.\n` +
-      `Mint and close through the bot to build ledger history.`
-    );
+    return 'No tracked positions yet. Mint & close via the bot to build history.';
   }
 
-  const rows: HistoryRow[] = [];
+  const now = Date.now();
+  const lines: string[] = [];
+
   for (const pos of tracked) {
     const live = liveByTokenId?.get(pos.tokenId) ?? null;
     const hasLiveMark = pos.status === 'open' && live != null;
@@ -171,83 +205,34 @@ export async function buildPositionHistory(params: {
           ? { valueUsd: 0, unclaimedFeesUsd: 0 }
           : null,
     );
-    rows.push({ pos, pnl, hasLiveMark });
-  }
 
-  const closed = rows.filter((r) => r.pos.status === 'closed');
-  const open = rows.filter((r) => r.pos.status === 'open');
+    const emoji = pnl.pnlUsd >= 0 ? '🟢' : '🔴';
+    const name = historyPairName(chainId, pos);
 
-  let realizedPnl = 0;
-  let realizedDep = 0;
-  for (const r of closed) {
-    realizedPnl += r.pnl.pnlUsd;
-    realizedDep += r.pnl.depositsUsd;
-  }
-
-  let openPnl = 0;
-  let openDep = 0;
-  for (const r of open) {
-    openPnl += r.pnl.pnlUsd;
-    openDep += r.pnl.depositsUsd;
-  }
-
-  const rSign = realizedPnl >= 0 ? '+' : '';
-  const rPct =
-    realizedDep > 1e-6
-      ? ` (${((realizedPnl / realizedDep) * 100) >= 0 ? '+' : ''}${((realizedPnl / realizedDep) * 100).toFixed(1)}%)`
-      : '';
-
-  const lines: string[] = [];
-  lines.push(`History · ledger PnL per position`);
-  lines.push(
-    `Realized (closed ${closed.length}): ${rSign}${formatUsd(realizedPnl)}${rPct}`,
-  );
-  if (open.length) {
-    const oSign = openPnl >= 0 ? '+' : '';
-    lines.push(
-      `Open (${open.length}): ${oSign}${formatUsd(openPnl)}` +
-        (liveByTokenId?.size ? ' · live mark' : ' · ledger only'),
-    );
-  }
-  lines.push('');
-
-  const show = rows.slice(0, limit);
-  for (const r of show) {
-    const { pos, pnl, hasLiveMark } = r;
-    const name = pos.label?.trim() || `#${pos.tokenId}`;
-    const ver = pos.protocol;
-    const fee = `${(pos.fee / 10000).toFixed(2)}%`;
-    const st = pos.status === 'closed' ? 'closed' : hasLiveMark ? 'open' : 'open*';
-    const when =
-      pos.status === 'closed' && pos.closedAt
-        ? `${fmtAge(pos.openedAt)} → ${fmtAge(pos.closedAt)} UTC`
-        : `opened ${fmtAge(pos.openedAt)} UTC`;
-
-    lines.push(`${name} · ${ver} · ${fee} · ${st}`);
-    lines.push(
-      `  PnL ${fmtPnlShort(pnl)} · dep ${formatUsd(pnl.depositsUsd)} · out ${formatUsd(pnl.withdrawalsUsd)}` +
-        (pnl.feesClaimedUsd > 1e-6 ? ` · fees ${formatUsd(pnl.feesClaimedUsd)}` : ''),
-    );
-    if (pos.status === 'open' && hasLiveMark) {
-      lines.push(
-        `  now ${formatUsd(pnl.currentValueUsd)}` +
-          (pnl.unclaimedFeesUsd > 1e-6
-            ? ` + uncl ${formatUsd(pnl.unclaimedFeesUsd)}`
-            : ''),
-      );
+    let durMs: number | null = null;
+    if (pos.openedAt > 0) {
+      if (pos.status === 'closed' && pos.closedAt && pos.closedAt > pos.openedAt) {
+        durMs = pos.closedAt - pos.openedAt;
+      } else if (pos.status === 'open') {
+        durMs = now - pos.openedAt;
+      }
     }
-    lines.push(`  ${when}`);
-    lines.push('');
+    const dur = durMs != null ? formatDuration(durMs) : null;
+
+    const depStr = `$${fmtHistAmt(pnl.depositsUsd)}`;
+    const pnlBody = `$${fmtHistAmt(pnl.pnlUsd)}`;
+    const pnlStr = pnl.pnlUsd >= 0 ? `+${pnlBody}` : pnlBody; // negatives already have -
+    const pct =
+      pnl.pnlPct != null
+        ? ` (${pnl.pnlPct >= 0 ? '+' : ''}${pnl.pnlPct.toFixed(1)}%)`
+        : '';
+
+    // 🟢 #id name | 4m | $dep → +$pnl (+x%)   — skip duration segment if none
+    const mid = dur ? ` | ${dur} | ` : ` | `;
+    lines.push(
+      `${emoji} #${pos.tokenId} ${name}${mid}${depStr} → ${pnlStr}${pct}`,
+    );
   }
 
-  if (rows.length > limit) {
-    lines.push(`… +${rows.length - limit} older (showing newest ${limit})`);
-  }
-  if (open.some((r) => !r.hasLiveMark)) {
-    lines.push(`* open without live mark — PnL is ledger-only until /list prices it`);
-  }
-
-  let msg = lines.join('\n').trimEnd();
-  if (msg.length > 3900) msg = msg.slice(0, 3890) + '\n…';
-  return msg;
+  return lines.join('\n');
 }

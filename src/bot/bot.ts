@@ -1452,10 +1452,9 @@ async function handlePnl(ctx: Context): Promise<void> {
   }
 }
 
-/** Closed + open per-position PnL from local ledger DB (realized on close). */
+/** Closed + open per-position PnL from local ledger DB (compact, max 10). */
 async function handleHistory(ctx: Context): Promise<void> {
   const s = syncSessionFromPrefs(ctx.from!.id);
-  await ctx.reply(`Loading history on ${CHAINS[s.chainId].name}…`);
   try {
     // Best-effort live marks for open rows
     const liveByTokenId = new Map<
@@ -1478,9 +1477,9 @@ async function handleHistory(ctx: Context): Promise<void> {
     const msg = await buildPositionHistory({
       chainId: s.chainId,
       liveByTokenId,
-      limit: 30,
+      limit: 10,
     });
-    await ctx.reply(`${CHAINS[s.chainId].name}\n${msg}`);
+    await ctx.reply(msg);
   } catch (e) {
     const msg = e instanceof Error ? e.message : String(e);
     await ctx.reply(`History failed: ${msg}`);
