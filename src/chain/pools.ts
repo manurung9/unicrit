@@ -1,0 +1,158 @@
+import type { Address } from 'viem';
+import { CHAINS, type SupportedChainId } from '../config.js';
+import { factoryAbi, poolAbi } from './abis.js';
+import { getPublicClient } from './clients.js';
+import { fetchUniswapV3PoolsForToken, type DexPair } from '../price/dexscreener.js';
+import { getTokenMeta, type TokenMeta } from './tokens.js';
+
+export type PoolInfo = {
+  address: Address;
+  token0: TokenMeta;
+  token1: TokenMeta;
+  fee: number;
+  tickSpacing: number;
+  sqrtPriceX96: bigint;
+  tick: number;
+  liquidity: bigint;
+  tvlUsd?: number;
+  dexUrl?: string;
+  /** Other token relative to user CA */
+  quoteSymbol: string;
+  baseSymbol: string;
+};
+
+export type ListedPool = {
+  pair: DexPair;
+  poolAddress: Address;
+  fee: number | null;
+  tvlUsd: number;
+  token0: Address;
+  token1: Address;
+  otherSymbol: string;
+  otherAddress: Address;
+  label: string;
+};
+
+const ZERO = '0x0000000000000000000000000000000000000000';
+
+export async function listPoolsForToken(
+  chainId: SupportedChainId,
+  tokenCa: Address,
+): Promise<ListedPool[]> {
+  const pairs = await fetchUniswapV3PoolsForToken(chainId, tokenCa);
+  const client = getPublicClient(chainId);
+  const out: ListedPool[] = [];
+
+  for (const pair of pairs) {
+    const poolAddress = pair.pairAddress as Address;
+    try {
+      const [token0, token1, fee] = await Promise.all([
+        client.readContract({ address: poolAddress, abi: poolAbi, functionName: 'token0' }),
+        client.readContract({ address: poolAddress, abi: poolAbi, functionName: 'token1' }),
+        client.readContract({ address: poolAddress, abi: poolAbi, functionName: 'fee' }),
+      ]);
+
+      const t0 = token0.toLowerCase();
+      const t1 = token1.toLowerCase();
+      const ca = tokenCa.toLowerCase();
+      if (t0 !== ca && t1 !== ca) continue;
+
+      const otherIs0 = t0 !== ca;
+      const otherAddress = (otherIs0 ? token0 : token1) as Address;
+      const otherSymbol = otherIs0
+        ? pair.baseToken.address.toLowerCase() === otherAddress.toLowerCase()
+          ? pair.baseToken.symbol
+          : pair.quoteToken.symbol
+        : pair.quoteToken.address.toLowerCase() === otherAddress.toLowerCase()
+          ? pair.quoteToken.symbol
+          : pair.baseToken.symbol;
+
+      // Prefer symbol from pair tokens
+      let sym = otherSymbol;
+      if (pair.baseToken.address.toLowerCase() === otherAddress.toLowerCase()) {
+        sym = pair.baseToken.symbol;
+      } else if (pair.quoteToken.address.toLowerCase() === otherAddress.toLowerCase()) {
+        sym = pair.quoteToken.symbol;
+      }
+
+      const feeNum = Number(fee);
+      const tvlUsd = pair.liquidity?.usd ?? 0;
+      const feeLabel = feeNum ? `${(feeNum / 10000).toFixed(2)}%` : '?';
+      out.push({
+        pair,
+        poolAddress,
+        fee: feeNum,
+        tvlUsd,
+        token0: token0 as Address,
+        token1: token1 as Address,
+        otherSymbol: sym,
+        otherAddress,
+        label: `${sym} · fee ${feeLabel} · TVL $${tvlUsd.toFixed(0)}`,
+      });
+    } catch {
+      // skip non-v3 or broken
+    }
+  }
+
+  // Dedupe by pool address
+  const seen = new Set<string>();
+  const unique = out.filter((p) => {
+    const k = p.poolAddress.toLowerCase();
+    if (seen.has(k)) return false;
+    seen.add(k);
+    return true;
+  });
+
+  unique.sort((a, b) => b.tvlUsd - a.tvlUsd);
+  return unique;
+}
+
+export async function loadPool(
+  chainId: SupportedChainId,
+  poolAddress: Address,
+): Promise<PoolInfo> {
+  const client = getPublicClient(chainId);
+  const [token0Addr, token1Addr, fee, tickSpacing, slot0, liquidity] = await Promise.all([
+    client.readContract({ address: poolAddress, abi: poolAbi, functionName: 'token0' }),
+    client.readContract({ address: poolAddress, abi: poolAbi, functionName: 'token1' }),
+    client.readContract({ address: poolAddress, abi: poolAbi, functionName: 'fee' }),
+    client.readContract({ address: poolAddress, abi: poolAbi, functionName: 'tickSpacing' }),
+    client.readContract({ address: poolAddress, abi: poolAbi, functionName: 'slot0' }),
+    client.readContract({ address: poolAddress, abi: poolAbi, functionName: 'liquidity' }),
+  ]);
+
+  const [token0, token1] = await Promise.all([
+    getTokenMeta(chainId, token0Addr as Address),
+    getTokenMeta(chainId, token1Addr as Address),
+  ]);
+
+  return {
+    address: poolAddress,
+    token0,
+    token1,
+    fee: Number(fee),
+    tickSpacing: Number(tickSpacing),
+    sqrtPriceX96: slot0[0] as bigint,
+    tick: Number(slot0[1]),
+    liquidity: liquidity as bigint,
+    baseSymbol: token0.symbol,
+    quoteSymbol: token1.symbol,
+  };
+}
+
+export async function resolvePoolFromFactory(
+  chainId: SupportedChainId,
+  tokenA: Address,
+  tokenB: Address,
+  fee: number,
+): Promise<Address | null> {
+  const client = getPublicClient(chainId);
+  const pool = await client.readContract({
+    address: CHAINS[chainId].factory,
+    abi: factoryAbi,
+    functionName: 'getPool',
+    args: [tokenA, tokenB, fee],
+  });
+  if (!pool || pool.toLowerCase() === ZERO) return null;
+  return pool as Address;
+}

@@ -1,0 +1,28 @@
+{
+  "name": "lp-uniswap",
+  "version": "1.0.0",
+  "description": "Telegram bot for Uniswap v3 single-sided LP on Robinhood Chain and BSC",
+  "type": "module",
+  "main": "dist/index.js",
+  "scripts": {
+    "build": "tsc",
+    "start": "node dist/index.js",
+    "dev": "tsx src/index.ts",
+    "typecheck": "tsc --noEmit"
+  },
+  "keywords": ["uniswap", "v3", "telegram", "lp", "robinhood", "bsc"],
+  "license": "MIT",
+  "dependencies": {
+    "@uniswap/sdk-core": "^7.7.2",
+    "@uniswap/v3-sdk": "^3.25.2",
+    "dotenv": "^16.5.0",
+    "grammy": "^1.36.1",
+    "jsbi": "^3.2.5",
+    "viem": "^2.30.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "tsx": "^4.19.4",
+    "typescript": "^5.8.3"
+  }
+}

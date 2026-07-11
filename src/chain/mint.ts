@@ -1,0 +1,380 @@
+import {
+  maxUint256,
+  type Address,
+  type Hash,
+  decodeEventLog,
+} from 'viem';
+import { CHAINS, type RangePreset, type SupportedChainId, txUrl } from '../config.js';
+import { erc20Abi, npmAbi } from './abis.js';
+import { getHotWalletAddress, getPublicClient, getWalletClient } from './clients.js';
+import { loadPool } from './pools.js';
+import { assertOutOfRange, computeSingleSidedRange } from './ticks.js';
+import {
+  formatUnits,
+  getTokenMeta,
+  parsePercentOfBalance,
+  humanToFloat,
+} from './tokens.js';
+import {
+  ensureWrappedBalance,
+  getEffectiveDepositBalance,
+  type WrapResult,
+} from './wrap.js';
+import {
+  formatCompactRange,
+  formatSubscriptPrice,
+  priceAtTick,
+} from './prices.js';
+import { getTokenPriceUsd, formatUsd } from '../price/dexscreener.js';
+
+export type MintParams = {
+  chainId: SupportedChainId;
+  poolAddress: Address;
+  depositToken: Address;
+  balancePercent: number;
+  widthPercent: RangePreset;
+  /** Near-edge buffer below/above market in % price (default 1) */
+  edgeBufferPercent?: number;
+};
+
+export type MintResult = {
+  hash: Hash;
+  tokenId: bigint;
+  amount0: bigint;
+  amount1: bigint;
+  tickLower: number;
+  tickUpper: number;
+  currentTick: number;
+  depositToken: Address;
+  depositAmount: bigint;
+  txLink: string;
+  poolAddress: Address;
+  fee: number;
+  token0: Address;
+  token1: Address;
+  wrap?: WrapResult;
+};
+
+async function ensureAllowance(
+  chainId: SupportedChainId,
+  token: Address,
+  spender: Address,
+  amount: bigint,
+): Promise<void> {
+  const client = getPublicClient(chainId);
+  const wallet = getWalletClient(chainId);
+  const owner = getHotWalletAddress();
+  const current = await client.readContract({
+    address: token,
+    abi: erc20Abi,
+    functionName: 'allowance',
+    args: [owner, spender],
+  });
+  if (current >= amount) return;
+
+  const hash = await wallet.writeContract({
+    address: token,
+    abi: erc20Abi,
+    functionName: 'approve',
+    args: [spender, maxUint256],
+    account: wallet.account!,
+    chain: wallet.chain,
+  });
+  await client.waitForTransactionReceipt({ hash });
+}
+
+export async function mintSingleSided(params: MintParams): Promise<MintResult> {
+  const {
+    chainId,
+    poolAddress,
+    depositToken,
+    balancePercent,
+    widthPercent,
+    edgeBufferPercent = 1,
+  } = params;
+
+  // Fresh pool state right before building ticks (avoid stale price → in-range mint)
+  let pool = await loadPool(chainId, poolAddress);
+  const depositLower = depositToken.toLowerCase();
+  const isToken0 = pool.token0.address.toLowerCase() === depositLower;
+  const isToken1 = pool.token1.address.toLowerCase() === depositLower;
+  if (!isToken0 && !isToken1) {
+    throw new Error('Deposit token is not in the selected pool');
+  }
+
+  const eff = await getEffectiveDepositBalance(chainId, depositToken);
+  if (eff.effective <= 0n) {
+    throw new Error(
+      eff.isWrapped
+        ? 'Hot wallet has 0 WETH/WBNB and no native left to wrap (after gas reserve)'
+        : 'Hot wallet balance is 0 for deposit token',
+    );
+  }
+
+  const depositAmount = parsePercentOfBalance(eff.effective, balancePercent);
+  if (depositAmount <= 0n) throw new Error('Deposit amount is 0 — increase %');
+
+  let wrap: WrapResult | undefined;
+  const wrapResult = await ensureWrappedBalance(chainId, depositToken, depositAmount);
+  if (wrapResult) wrap = wrapResult;
+
+  // Re-load tick after wrap (time passed)
+  pool = await loadPool(chainId, poolAddress);
+
+  const { tickLower, tickUpper, edgeBufferTicks, side } = computeSingleSidedRange({
+    currentTick: pool.tick,
+    tickSpacing: pool.tickSpacing,
+    widthPercent,
+    depositIsToken0: isToken0,
+    edgeBufferPercent,
+  });
+
+  console.log(
+    `[mint] tick=${pool.tick} spacing=${pool.tickSpacing} edgeBuf=${edgeBufferTicks} ` +
+      `range=[${tickLower},${tickUpper}] side=${side} deposit=${isToken0 ? 'token0' : 'token1'} amt=${depositAmount}`,
+  );
+
+  // Final safety: refuse if range would not be single-sided
+  assertOutOfRange({
+    currentTick: pool.tick,
+    tickLower,
+    tickUpper,
+    depositIsToken0: isToken0,
+  });
+
+  // Single-sided: only one amount; min=0 avoids false slippage reverts
+  const amount0Desired = isToken0 ? depositAmount : 0n;
+  const amount1Desired = isToken1 ? depositAmount : 0n;
+  const amount0Min = 0n;
+  const amount1Min = 0n;
+
+  if (amount0Desired === 0n && amount1Desired === 0n) {
+    throw new Error('Both desired amounts are 0');
+  }
+
+  const npm = CHAINS[chainId].npm;
+  await ensureAllowance(chainId, depositToken, npm, depositAmount);
+
+  // Refresh tick once more right before submit (price may have moved)
+  pool = await loadPool(chainId, poolAddress);
+  assertOutOfRange({
+    currentTick: pool.tick,
+    tickLower,
+    tickUpper,
+    depositIsToken0: isToken0,
+  });
+
+  // If price moved toward range, rebuild once with fresh tick
+  let finalLower = tickLower;
+  let finalUpper = tickUpper;
+  try {
+    assertOutOfRange({
+      currentTick: pool.tick,
+      tickLower: finalLower,
+      tickUpper: finalUpper,
+      depositIsToken0: isToken0,
+    });
+  } catch {
+    const rebuilt = computeSingleSidedRange({
+      currentTick: pool.tick,
+      tickSpacing: pool.tickSpacing,
+      widthPercent,
+      depositIsToken0: isToken0,
+      edgeBufferPercent,
+    });
+    finalLower = rebuilt.tickLower;
+    finalUpper = rebuilt.tickUpper;
+    console.log(`[mint] rebuilt range after price move → [${finalLower},${finalUpper}] tick=${pool.tick}`);
+  }
+
+  const deadline = BigInt(Math.floor(Date.now() / 1000) + 1200);
+  const recipient = getHotWalletAddress();
+  const wallet = getWalletClient(chainId);
+  const client = getPublicClient(chainId);
+
+  const mintArgs = {
+    token0: pool.token0.address,
+    token1: pool.token1.address,
+    fee: pool.fee,
+    tickLower: finalLower,
+    tickUpper: finalUpper,
+    amount0Desired,
+    amount1Desired,
+    amount0Min,
+    amount1Min,
+    recipient,
+    deadline,
+  } as const;
+
+  try {
+    await client.simulateContract({
+      address: npm,
+      abi: npmAbi,
+      functionName: 'mint',
+      args: [mintArgs],
+      account: recipient,
+    });
+  } catch (e) {
+    const msg = e instanceof Error ? e.message : String(e);
+    console.error('[mint simulate failed]', msg);
+    throw new Error(
+      `Mint would revert (range below market, single-sided). ` +
+        `tick=${pool.tick} range=[${finalLower},${finalUpper}] ` +
+        `deposit=${isToken0 ? 'token0' : 'token1'}. ` +
+        `Try a larger % or more balance. Underlying: ${msg.slice(0, 200)}`,
+    );
+  }
+
+  const hash = await wallet.writeContract({
+    address: npm,
+    abi: npmAbi,
+    functionName: 'mint',
+    args: [mintArgs],
+    account: wallet.account!,
+    chain: wallet.chain,
+    gas: 900_000n,
+  });
+
+  const receipt = await client.waitForTransactionReceipt({ hash });
+  if (receipt.status !== 'success') {
+    throw new Error(`Mint tx reverted on-chain: ${hash}`);
+  }
+
+  let tokenId = 0n;
+  let amount0 = amount0Desired;
+  let amount1 = amount1Desired;
+
+  for (const log of receipt.logs) {
+    if (log.address.toLowerCase() !== npm.toLowerCase()) continue;
+    try {
+      const decoded = decodeEventLog({
+        abi: npmAbi,
+        data: log.data,
+        topics: log.topics,
+      });
+      if (decoded.eventName === 'IncreaseLiquidity') {
+        const args = decoded.args as {
+          tokenId: bigint;
+          amount0: bigint;
+          amount1: bigint;
+        };
+        tokenId = args.tokenId;
+        amount0 = args.amount0;
+        amount1 = args.amount1;
+      }
+    } catch {
+      // skip
+    }
+  }
+
+  if (tokenId === 0n) {
+    const bal = await client.readContract({
+      address: npm,
+      abi: npmAbi,
+      functionName: 'balanceOf',
+      args: [recipient],
+    });
+    if (bal > 0n) {
+      tokenId = await client.readContract({
+        address: npm,
+        abi: npmAbi,
+        functionName: 'tokenOfOwnerByIndex',
+        args: [recipient, bal - 1n],
+      });
+    }
+  }
+
+  return {
+    hash,
+    tokenId,
+    amount0,
+    amount1,
+    tickLower: finalLower,
+    tickUpper: finalUpper,
+    currentTick: pool.tick,
+    depositToken,
+    depositAmount,
+    txLink: txUrl(chainId, hash),
+    poolAddress,
+    fee: pool.fee,
+    token0: pool.token0.address,
+    token1: pool.token1.address,
+    wrap,
+  };
+}
+
+/**
+ * Confirmation detail for mint: value deposited, range, current price.
+ */
+export async function describeMintPreview(params: {
+  chainId: SupportedChainId;
+  poolAddress: Address;
+  depositToken: Address;
+  balancePercent: number;
+  widthPercent: RangePreset;
+  edgeBufferPercent?: number;
+}): Promise<string> {
+  const pool = await loadPool(params.chainId, params.poolAddress);
+  const depMeta = await getTokenMeta(params.chainId, params.depositToken);
+  const eff = await getEffectiveDepositBalance(params.chainId, params.depositToken);
+  const amount = parsePercentOfBalance(eff.effective, params.balancePercent);
+  const amountHuman = humanToFloat(amount, depMeta.decimals);
+  const px = (await getTokenPriceUsd(params.chainId, params.depositToken)) ?? 0;
+  const valueUsd = amountHuman * px;
+
+  const isToken0 = pool.token0.address.toLowerCase() === params.depositToken.toLowerCase();
+  const { tickLower, tickUpper, side } = computeSingleSidedRange({
+    currentTick: pool.tick,
+    tickSpacing: pool.tickSpacing,
+    widthPercent: params.widthPercent,
+    depositIsToken0: isToken0,
+    edgeBufferPercent: params.edgeBufferPercent ?? 1,
+  });
+
+  const range = formatCompactRange({
+    chainId: params.chainId,
+    token0: pool.token0.address,
+    token1: pool.token1.address,
+    decimals0: pool.token0.decimals,
+    decimals1: pool.token1.decimals,
+    symbol0: pool.token0.symbol,
+    symbol1: pool.token1.symbol,
+    tickLower,
+    tickUpper,
+    currentTick: pool.tick,
+  });
+
+  // Standalone current price (prefer WETH-per-token style when applicable)
+  const cur = priceAtTick({
+    chainId: params.chainId,
+    token0: pool.token0.address,
+    token1: pool.token1.address,
+    decimals0: pool.token0.decimals,
+    decimals1: pool.token1.decimals,
+    symbol0: pool.token0.symbol,
+    symbol1: pool.token1.symbol,
+    tick: pool.tick,
+  });
+  const wrapped = new Set(['WETH', 'WBNB', 'ETH', 'BNB']);
+  const useInverse =
+    wrapped.has(pool.token0.symbol.toUpperCase()) ||
+    wrapped.has(pool.token1.symbol.toUpperCase());
+  const currentPriceStr = useInverse
+    ? `${formatSubscriptPrice(cur.inverse)} ${pool.token0.symbol}/${pool.token1.symbol}`
+    : `${formatSubscriptPrice(cur.price)} ${pool.token1.symbol}/${pool.token0.symbol}`;
+
+  const sideNote = side === 'above' ? 'range ABOVE market' : 'range BELOW market';
+  const wrapNote =
+    eff.isWrapped && amount > eff.erc20
+      ? `\nAuto-wrap: ${formatUnits(amount - eff.erc20, 18)} native → ${depMeta.symbol}`
+      : '';
+
+  return (
+    `Value deposited: ${formatUnits(amount, depMeta.decimals)} ${depMeta.symbol}` +
+    ` (${params.balancePercent}% · ${formatUsd(valueUsd)})\n` +
+    `Range: ${range}\n` +
+    `Current price: ${currentPriceStr}\n` +
+    `Pool: ${pool.token0.symbol}/${pool.token1.symbol} ${(pool.fee / 10000).toFixed(2)}% · ${sideNote}` +
+    wrapNote
+  );
+}

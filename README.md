@@ -1,0 +1,110 @@
+# Uniswap v3 LP Telegram Bot
+
+Telegram bot for **single-sided Uniswap v3 LP** on **Robinhood Chain (4663)** and **BSC (56)**.
+
+Paste a token CA → confirm → mint. Manage positions, close LP, and swap leftover tokens to native.
+
+## Features
+
+| Feature | Description |
+|---------|-------------|
+| **Quick mint** | Paste CA → auto top-TVL pool → confirm (uses saved settings) |
+| **Settings** | Full inline menu: chain, range width, amount %, deposit mode |
+| **Single-sided LP** | Correct Uniswap orientation (token0 above market / token1 below) |
+| **Auto-wrap** | Native → WETH/WBNB when depositing wrapped |
+| **List / close** | Compact positions + close buttons |
+| **PnL** | Deposit / withdrawal ledger + live mark (DexScreener) |
+| **Tokens** | List non-core ERC-20s (Alchemy) · swap → ETH via SwapRouter02 |
+
+## Stack
+
+- TypeScript · Node.js · [grammY](https://grammy.dev) · [viem](https://viem.sh)
+- `@uniswap/v3-sdk` · `@uniswap/sdk-core`
+- DexScreener API · JSON local ledger (`data/`)
+
+## Quick start
+
+```bash
+git clone <your-repo-url>
+cd lp-uniswap
+cp .env.example .env
+# edit .env — see below
+npm install
+npm run dev
+```
+
+### Required env
+
+| Variable | Description |
+|----------|-------------|
+| `TELEGRAM_BOT_TOKEN` | From [@BotFather](https://t.me/BotFather) |
+| `TELEGRAM_USER_IDS` | Your Telegram numeric user id(s), comma-separated |
+
+### Recommended env
+
+| Variable | Description |
+|----------|-------------|
+| `RPC_4663` | Robinhood RPC (Alchemy/QuickNode recommended) |
+| `RPC_56` | BSC RPC |
+| `PRIVATE_KEY` | Optional; else auto-generated into `data/hot-wallet.json` |
+
+## Security (read this)
+
+**Do not commit:**
+
+- `.env`
+- `data/hot-wallet.json` (private key)
+- `data/bot.json` (ledger, Telegram ids, prefs)
+
+These are gitignored. Before publishing:
+
+```bash
+# confirm secrets are not tracked
+git status
+# should NOT list .env or data/*.json
+```
+
+If you ever committed a key/token:
+
+1. **Revoke** Telegram bot token in BotFather  
+2. **Rotate** Alchemy/RPC keys  
+3. **Move funds** off the exposed wallet and generate a new key  
+
+This bot is **custodial** (one hot wallet). Only add trusted Telegram user ids.
+
+## Commands
+
+| Command | Action |
+|---------|--------|
+| `/start` | Help + settings menu |
+| `/settings` | Chain, width %, amount %, deposit mode (inline, persistent) |
+| `/wallet` | Hot wallet balances |
+| `/list` | Positions + **Close** buttons |
+| `/close` | Close menu |
+| `/tokens` | Non-core tokens · swap → native |
+| `/pnl` | Portfolio summary |
+| `/add` | Full mint wizard (pick pool) |
+| `/cancel` | Reset flow |
+
+**Quick mint:** set `/settings` once → paste token CA → Confirm.
+
+## Config notes
+
+Official Uniswap v3 addresses (factory, NPM, SwapRouter02, WETH) live in `src/config.ts` — these are **public** deployment addresses, not secrets.
+
+USDG on Robinhood: `0x5fc5360D0400a0Fd4f2af552ADD042D716F1d168` (chain public token list).
+
+## Scripts
+
+```bash
+npm run dev        # development
+npm run build      # compile to dist/
+npm start          # node dist/index.js
+npm run typecheck
+```
+
+Debug helpers under `scripts/` are for local dev only (hardcoded example pools).
+
+## License
+
+MIT — use at your own risk. Smart contract and trading activity can lose funds.

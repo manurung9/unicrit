@@ -1,0 +1,80 @@
+import type { Address } from 'viem';
+import type { RangePreset, SupportedChainId } from '../config.js';
+import type { ListedPool } from '../chain/pools.js';
+import { getUserPrefs, type DepositMode } from '../db/index.js';
+
+export type FlowStep =
+  | 'idle'
+  | 'await_ca'
+  | 'pick_pool'
+  | 'pick_width'
+  | 'pick_asset'
+  | 'await_percent'
+  | 'confirm_mint'
+  | 'pick_close';
+
+export type UserSession = {
+  chainId: SupportedChainId;
+  widthPercent: RangePreset;
+  balancePercent: number;
+  depositMode: DepositMode;
+  step: FlowStep;
+  tokenCa?: Address;
+  pools?: ListedPool[];
+  selectedPool?: ListedPool;
+  depositToken?: Address;
+  depositSymbol?: string;
+  closeTokenIds?: string[];
+  /** /tokens list for swap buttons */
+  walletTokens?: { address: Address; symbol: string }[];
+};
+
+const sessions = new Map<number, UserSession>();
+
+export function getSession(userId: number): UserSession {
+  let s = sessions.get(userId);
+  if (!s) {
+    const prefs = getUserPrefs(userId);
+    s = {
+      chainId: prefs.chainId,
+      widthPercent: prefs.widthPercent,
+      balancePercent: prefs.balancePercent,
+      depositMode: prefs.depositMode,
+      step: 'idle',
+    };
+    sessions.set(userId, s);
+  }
+  return s;
+}
+
+/** Apply prefs into live session (after /settings change). */
+export function syncSessionFromPrefs(userId: number): UserSession {
+  const prefs = getUserPrefs(userId);
+  const s = getSession(userId);
+  s.chainId = prefs.chainId;
+  s.widthPercent = prefs.widthPercent;
+  s.balancePercent = prefs.balancePercent;
+  s.depositMode = prefs.depositMode;
+  return s;
+}
+
+/** Reset mint/close flow; keep persistent prefs. */
+export function resetFlow(userId: number): void {
+  const s = getSession(userId);
+  const { chainId, widthPercent, balancePercent, depositMode } = s;
+  s.step = 'idle';
+  s.tokenCa = undefined;
+  s.pools = undefined;
+  s.selectedPool = undefined;
+  s.depositToken = undefined;
+  s.depositSymbol = undefined;
+  s.closeTokenIds = undefined;
+  s.chainId = chainId;
+  s.widthPercent = widthPercent;
+  s.balancePercent = balancePercent;
+  s.depositMode = depositMode;
+}
+
+export function clearSession(userId: number): void {
+  sessions.delete(userId);
+}

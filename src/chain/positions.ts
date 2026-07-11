@@ -1,0 +1,271 @@
+import type { Address } from 'viem';
+import { Token, Pool, Position } from './uniswap.js';
+import { CHAINS, type SupportedChainId } from '../config.js';
+import { npmAbi, poolAbi } from './abis.js';
+import { getHotWalletAddress, getPublicClient } from './clients.js';
+import { getTokenMeta, formatUnits, humanToFloat } from './tokens.js';
+import { resolvePoolFromFactory } from './pools.js';
+import { getTokenPriceUsd } from '../price/dexscreener.js';
+import {
+  formatCompactRange,
+  formatEthVal,
+  formatAge,
+  uniswapPositionUrl,
+} from './prices.js';
+import { computePositionPnl } from '../pnl/compute.js';
+import { getPositionOpenedAt } from '../db/index.js';
+
+export type OnChainPosition = {
+  tokenId: bigint;
+  chainId: SupportedChainId;
+  token0: Address;
+  token1: Address;
+  fee: number;
+  tickLower: number;
+  tickUpper: number;
+  liquidity: bigint;
+  tokensOwed0: bigint;
+  tokensOwed1: bigint;
+  symbol0: string;
+  symbol1: string;
+  decimals0: number;
+  decimals1: number;
+  amount0: bigint;
+  amount1: bigint;
+  inRange: boolean;
+  currentTick: number;
+  poolAddress: Address | null;
+  valueUsd: number;
+  unclaimedFeesUsd: number;
+  amount0Human: number;
+  amount1Human: number;
+};
+
+export async function listNpmTokenIds(chainId: SupportedChainId): Promise<bigint[]> {
+  const client = getPublicClient(chainId);
+  const npm = CHAINS[chainId].npm;
+  const owner = getHotWalletAddress();
+  const bal = await client.readContract({
+    address: npm,
+    abi: npmAbi,
+    functionName: 'balanceOf',
+    args: [owner],
+  });
+  const ids: bigint[] = [];
+  for (let i = 0n; i < bal; i++) {
+    const id = await client.readContract({
+      address: npm,
+      abi: npmAbi,
+      functionName: 'tokenOfOwnerByIndex',
+      args: [owner, i],
+    });
+    ids.push(id);
+  }
+  return ids;
+}
+
+export async function getPosition(
+  chainId: SupportedChainId,
+  tokenId: bigint,
+): Promise<OnChainPosition | null> {
+  const client = getPublicClient(chainId);
+  const npm = CHAINS[chainId].npm;
+  const pos = await client.readContract({
+    address: npm,
+    abi: npmAbi,
+    functionName: 'positions',
+    args: [tokenId],
+  });
+
+  const token0 = pos[2] as Address;
+  const token1 = pos[3] as Address;
+  const fee = Number(pos[4]);
+  const tickLower = Number(pos[5]);
+  const tickUpper = Number(pos[6]);
+  const liquidity = pos[7] as bigint;
+  const tokensOwed0 = pos[10] as bigint;
+  const tokensOwed1 = pos[11] as bigint;
+
+  if (liquidity === 0n && tokensOwed0 === 0n && tokensOwed1 === 0n) {
+    return null;
+  }
+
+  const [meta0, meta1] = await Promise.all([
+    getTokenMeta(chainId, token0),
+    getTokenMeta(chainId, token1),
+  ]);
+
+  const poolAddress = await resolvePoolFromFactory(chainId, token0, token1, fee);
+  let currentTick = 0;
+  let amount0 = 0n;
+  let amount1 = 0n;
+  let inRange = false;
+
+  if (poolAddress && liquidity > 0n) {
+    const [slot0, poolLiquidity] = await Promise.all([
+      client.readContract({ address: poolAddress, abi: poolAbi, functionName: 'slot0' }),
+      client.readContract({ address: poolAddress, abi: poolAbi, functionName: 'liquidity' }),
+    ]);
+    currentTick = Number(slot0[1]);
+    inRange = currentTick >= tickLower && currentTick < tickUpper;
+
+    try {
+      const t0 = new Token(chainId, token0, meta0.decimals, meta0.symbol, meta0.name);
+      const t1 = new Token(chainId, token1, meta1.decimals, meta1.symbol, meta1.name);
+      const pool = new Pool(
+        t0,
+        t1,
+        fee,
+        (slot0[0] as bigint).toString(),
+        (poolLiquidity as bigint).toString(),
+        currentTick,
+      );
+      const position = new Position({
+        pool,
+        liquidity: liquidity.toString(),
+        tickLower,
+        tickUpper,
+      });
+      amount0 = BigInt(position.amount0.quotient.toString());
+      amount1 = BigInt(position.amount1.quotient.toString());
+    } catch {
+      // amounts stay 0 if SDK fails
+    }
+  }
+
+  const a0 = humanToFloat(amount0, meta0.decimals);
+  const a1 = humanToFloat(amount1, meta1.decimals);
+  const f0 = humanToFloat(tokensOwed0, meta0.decimals);
+  const f1 = humanToFloat(tokensOwed1, meta1.decimals);
+
+  const [p0, p1] = await Promise.all([
+    getTokenPriceUsd(chainId, token0),
+    getTokenPriceUsd(chainId, token1),
+  ]);
+  const valueUsd = a0 * (p0 ?? 0) + a1 * (p1 ?? 0);
+  const unclaimedFeesUsd = f0 * (p0 ?? 0) + f1 * (p1 ?? 0);
+
+  return {
+    tokenId,
+    chainId,
+    token0,
+    token1,
+    fee,
+    tickLower,
+    tickUpper,
+    liquidity,
+    tokensOwed0,
+    tokensOwed1,
+    symbol0: meta0.symbol,
+    symbol1: meta1.symbol,
+    decimals0: meta0.decimals,
+    decimals1: meta1.decimals,
+    amount0,
+    amount1,
+    inRange,
+    currentTick,
+    poolAddress,
+    valueUsd,
+    unclaimedFeesUsd,
+    amount0Human: a0,
+    amount1Human: a1,
+  };
+}
+
+export async function listPositions(chainId: SupportedChainId): Promise<OnChainPosition[]> {
+  const ids = await listNpmTokenIds(chainId);
+  const out: OnChainPosition[] = [];
+  for (const id of ids) {
+    const p = await getPosition(chainId, id);
+    if (p) out.push(p);
+  }
+  return out;
+}
+
+/** Prefer non-wrapped symbol as display name */
+function displayName(p: OnChainPosition): string {
+  const wrapped = new Set(['WETH', 'WBNB', 'ETH', 'BNB', 'USDC', 'USDG', 'USDT']);
+  if (!wrapped.has(p.symbol0.toUpperCase())) return p.symbol0;
+  if (!wrapped.has(p.symbol1.toUpperCase())) return p.symbol1;
+  return `${p.symbol0}/${p.symbol1}`;
+}
+
+/**
+ * Compact one-liner:
+ * CashDog | Age: 2h | Val: E 0.0096 | Unclaimed: E 0.0000 | PnL: -12.50% | 🟢 IN | Range: …
+ */
+export async function formatPositionLine(p: OnChainPosition): Promise<string> {
+  const name = displayName(p);
+  const opened = getPositionOpenedAt(p.chainId, p.tokenId.toString());
+  const age = formatAge(opened);
+  const pnl = await computePositionPnl(p.chainId, p.tokenId, p);
+
+  // Native (ETH/BNB) value: prefer actual WETH/WBNB inventory + convert other side via prices
+  const wrapped = CHAINS[p.chainId].wrapped.toLowerCase();
+  const nativePrice = (await getTokenPriceUsd(p.chainId, CHAINS[p.chainId].wrapped)) ?? 0;
+
+  let valNative = 0;
+  let unclNative = 0;
+  if (p.token0.toLowerCase() === wrapped) {
+    valNative += p.amount0Human;
+    unclNative += humanToFloat(p.tokensOwed0, p.decimals0);
+  } else if (nativePrice > 0) {
+    const px = (await getTokenPriceUsd(p.chainId, p.token0)) ?? 0;
+    if (px > 0) {
+      valNative += (p.amount0Human * px) / nativePrice;
+      unclNative += (humanToFloat(p.tokensOwed0, p.decimals0) * px) / nativePrice;
+    }
+  }
+  if (p.token1.toLowerCase() === wrapped) {
+    valNative += p.amount1Human;
+    unclNative += humanToFloat(p.tokensOwed1, p.decimals1);
+  } else if (nativePrice > 0) {
+    const px = (await getTokenPriceUsd(p.chainId, p.token1)) ?? 0;
+    if (px > 0) {
+      valNative += (p.amount1Human * px) / nativePrice;
+      unclNative += (humanToFloat(p.tokensOwed1, p.decimals1) * px) / nativePrice;
+    }
+  }
+
+  // Recompute USD from native * eth price for consistency (or use p.valueUsd if already good)
+  const valueUsd =
+    nativePrice > 0 && valNative > 0 ? valNative * nativePrice : p.valueUsd;
+
+  const valE = formatEthVal(valNative);
+  const unclE = formatEthVal(unclNative);
+
+  const pnlStr =
+    pnl.pnlPct != null
+      ? `${pnl.pnlPct >= 0 ? '+' : ''}${pnl.pnlPct.toFixed(2)}%`
+      : 'n/a';
+  const status = p.inRange ? '🟢 IN' : '🔴 OUT';
+
+  const range = formatCompactRange({
+    chainId: p.chainId,
+    token0: p.token0,
+    token1: p.token1,
+    decimals0: p.decimals0,
+    decimals1: p.decimals1,
+    symbol0: p.symbol0,
+    symbol1: p.symbol1,
+    tickLower: p.tickLower,
+    tickUpper: p.tickUpper,
+    currentTick: p.currentTick,
+  });
+
+  const link = uniswapPositionUrl(p.chainId, p.tokenId);
+
+  // Attach corrected valueUsd for portfolio totals via side-effect-free return
+  // (caller should use recomputed values — we patch object for list totals)
+  p.valueUsd = valueUsd;
+  p.unclaimedFeesUsd = nativePrice > 0 ? unclNative * nativePrice : p.unclaimedFeesUsd;
+
+  return (
+    `${name} | Age: ${age} | Val: ${valE} | Unclaimed: ${unclE} | PnL: ${pnlStr} | ${status} | Range: ${range}\n` +
+    `${link}`
+  );
+}
+
+// silence unused
+void formatUnits;
+void humanToFloat;

@@ -1,0 +1,279 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { config, type RangePreset, type SupportedChainId } from '../config.js';
+
+export type LedgerKind = 'deposit' | 'withdrawal' | 'fee_claim';
+
+export type DepositMode = 'auto' | 'wrapped' | 'stable';
+
+export type UserPrefs = {
+  chainId: SupportedChainId;
+  widthPercent: RangePreset;
+  balancePercent: number;
+  /** auto = WETH if in pool else stable; wrapped = WETH/WBNB; stable = USDG/USDC */
+  depositMode: DepositMode;
+};
+
+type PositionRow = {
+  token_id: string;
+  chain_id: number;
+  pool_address: string | null;
+  token0: string;
+  token1: string;
+  fee: number;
+  tick_lower: number | null;
+  tick_upper: number | null;
+  status: 'open' | 'closed';
+  opened_at: number;
+  closed_at: number | null;
+  /** optional display name / symbol for list */
+  label?: string | null;
+};
+
+type LedgerRow = {
+  id: number;
+  chain_id: number;
+  token_id: string;
+  kind: LedgerKind;
+  token_address: string | null;
+  amount_raw: string | null;
+  amount_human: number | null;
+  usd: number;
+  tx_hash: string | null;
+  created_at: number;
+};
+
+type Store = {
+  positions: PositionRow[];
+  ledger: LedgerRow[];
+  nextLedgerId: number;
+  /** telegram user id → prefs */
+  prefs: Record<string, UserPrefs>;
+};
+
+let store: Store | null = null;
+let storePath = '';
+
+function load(): Store {
+  if (store) return store;
+  storePath = path.resolve(config.dbPath.replace(/\.db$/i, '.json'));
+  fs.mkdirSync(path.dirname(storePath), { recursive: true });
+  if (fs.existsSync(storePath)) {
+    store = JSON.parse(fs.readFileSync(storePath, 'utf8')) as Store;
+  } else {
+    store = { positions: [], ledger: [], nextLedgerId: 1, prefs: {} };
+    persist();
+  }
+  if (!store.prefs) store.prefs = {};
+  return store;
+}
+
+export const DEFAULT_PREFS: UserPrefs = {
+  chainId: 4663,
+  widthPercent: 20,
+  balancePercent: 50,
+  depositMode: 'auto',
+};
+
+function parseDepositMode(v: unknown): DepositMode {
+  if (v === 'wrapped' || v === 'stable' || v === 'auto') return v;
+  return 'auto';
+}
+
+export function getUserPrefs(telegramUserId: number): UserPrefs {
+  const s = load();
+  const p = s.prefs[String(telegramUserId)] as Partial<UserPrefs> | undefined;
+  if (!p) return { ...DEFAULT_PREFS };
+  return {
+    chainId: (p.chainId === 56 || p.chainId === 4663 ? p.chainId : 4663) as SupportedChainId,
+    widthPercent: ([20, 30, 50] as number[]).includes(Number(p.widthPercent))
+      ? (p.widthPercent as RangePreset)
+      : 20,
+    balancePercent:
+      typeof p.balancePercent === 'number' && p.balancePercent > 0 && p.balancePercent <= 100
+        ? p.balancePercent
+        : 50,
+    depositMode: parseDepositMode(p.depositMode),
+  };
+}
+
+export function setUserPrefs(
+  telegramUserId: number,
+  patch: Partial<UserPrefs>,
+): UserPrefs {
+  const s = load();
+  const cur = getUserPrefs(telegramUserId);
+  const next: UserPrefs = { ...cur, ...patch };
+  s.prefs[String(telegramUserId)] = next;
+  persist();
+  return next;
+}
+
+export function getPositionOpenedAt(chainId: SupportedChainId, tokenId: string): number | null {
+  const s = load();
+  const row = s.positions.find((p) => p.chain_id === chainId && p.token_id === tokenId);
+  return row?.opened_at ?? null;
+}
+
+export function setPositionLabel(
+  chainId: SupportedChainId,
+  tokenId: string,
+  label: string,
+): void {
+  const s = load();
+  const row = s.positions.find((p) => p.chain_id === chainId && p.token_id === tokenId);
+  if (row) {
+    row.label = label;
+    persist();
+  }
+}
+
+function persist(): void {
+  if (!store) return;
+  fs.writeFileSync(storePath, JSON.stringify(store, null, 2));
+}
+
+/** Initialize store (call on boot). */
+export function getDb(): Store {
+  return load();
+}
+
+export function recordOpenPosition(row: {
+  chainId: SupportedChainId;
+  tokenId: string;
+  poolAddress: string;
+  token0: string;
+  token1: string;
+  fee: number;
+  tickLower: number;
+  tickUpper: number;
+}): void {
+  const s = load();
+  const existing = s.positions.find(
+    (p) => p.chain_id === row.chainId && p.token_id === row.tokenId,
+  );
+  if (existing) {
+    existing.status = 'open';
+    existing.closed_at = null;
+    existing.pool_address = row.poolAddress;
+    existing.tick_lower = row.tickLower;
+    existing.tick_upper = row.tickUpper;
+  } else {
+    s.positions.push({
+      token_id: row.tokenId,
+      chain_id: row.chainId,
+      pool_address: row.poolAddress,
+      token0: row.token0,
+      token1: row.token1,
+      fee: row.fee,
+      tick_lower: row.tickLower,
+      tick_upper: row.tickUpper,
+      status: 'open',
+      opened_at: Date.now(),
+      closed_at: null,
+    });
+  }
+  persist();
+}
+
+export function recordLedger(entry: {
+  chainId: SupportedChainId;
+  tokenId: string;
+  kind: LedgerKind;
+  tokenAddress?: string;
+  amountRaw?: string;
+  amountHuman?: number;
+  usd: number;
+  txHash?: string;
+}): void {
+  const s = load();
+  s.ledger.push({
+    id: s.nextLedgerId++,
+    chain_id: entry.chainId,
+    token_id: entry.tokenId,
+    kind: entry.kind,
+    token_address: entry.tokenAddress ?? null,
+    amount_raw: entry.amountRaw ?? null,
+    amount_human: entry.amountHuman ?? null,
+    usd: entry.usd,
+    tx_hash: entry.txHash ?? null,
+    created_at: Date.now(),
+  });
+  persist();
+}
+
+export function markClosed(chainId: SupportedChainId, tokenId: string): void {
+  const s = load();
+  const row = s.positions.find((p) => p.chain_id === chainId && p.token_id === tokenId);
+  if (row) {
+    row.status = 'closed';
+    row.closed_at = Date.now();
+    persist();
+  }
+}
+
+export function sumLedger(
+  chainId: SupportedChainId,
+  tokenId: string,
+  kind: LedgerKind,
+): number {
+  const s = load();
+  return s.ledger
+    .filter((l) => l.chain_id === chainId && l.token_id === tokenId && l.kind === kind)
+    .reduce((a, b) => a + (b.usd || 0), 0);
+}
+
+export type LedgerEntry = {
+  chainId: number;
+  tokenId: string;
+  kind: LedgerKind;
+  tokenAddress: string | null;
+  amountRaw: string | null;
+  amountHuman: number | null;
+  usd: number;
+  txHash: string | null;
+  createdAt: number;
+};
+
+export function getLedgerEntries(
+  chainId: SupportedChainId | null,
+  tokenId?: string,
+  kind?: LedgerKind,
+): LedgerEntry[] {
+  const s = load();
+  return s.ledger
+    .filter((l) => {
+      if (chainId != null && l.chain_id !== chainId) return false;
+      if (tokenId != null && l.token_id !== tokenId) return false;
+      if (kind != null && l.kind !== kind) return false;
+      return true;
+    })
+    .map((l) => ({
+      chainId: l.chain_id,
+      tokenId: l.token_id,
+      kind: l.kind,
+      tokenAddress: l.token_address,
+      amountRaw: l.amount_raw,
+      amountHuman: l.amount_human,
+      usd: l.usd,
+      txHash: l.tx_hash,
+      createdAt: l.created_at,
+    }));
+}
+
+export function sumAllLedger(chainId: SupportedChainId | null, kind: LedgerKind): number {
+  const s = load();
+  return s.ledger
+    .filter((l) => l.kind === kind && (chainId == null || l.chain_id === chainId))
+    .reduce((a, b) => a + (b.usd || 0), 0);
+}
+
+export function listTrackedTokenIds(
+  chainId: SupportedChainId,
+  status: 'open' | 'closed' | 'all' = 'open',
+): string[] {
+  const s = load();
+  return s.positions
+    .filter((p) => p.chain_id === chainId && (status === 'all' || p.status === status))
+    .map((p) => p.token_id);
+}

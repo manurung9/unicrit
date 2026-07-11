@@ -1,0 +1,140 @@
+import 'dotenv/config';
+import { type Address, isAddress } from 'viem';
+import { resolvePrivateKey } from './wallet/keys.js';
+
+function requireEnv(key: string): string {
+  const v = process.env[key];
+  if (!v) throw new Error(`Missing env: ${key}`);
+  return v;
+}
+
+function parseUserIds(raw: string | undefined): Set<number> {
+  if (!raw?.trim()) throw new Error('Missing env: TELEGRAM_USER_IDS');
+  const ids = raw
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean)
+    .map((s) => Number(s));
+  if (ids.some((n) => !Number.isFinite(n))) {
+    throw new Error('TELEGRAM_USER_IDS must be comma-separated numbers');
+  }
+  return new Set(ids);
+}
+
+export const SUPPORTED_CHAIN_IDS = [4663, 56] as const;
+export type SupportedChainId = (typeof SUPPORTED_CHAIN_IDS)[number];
+
+export function isSupportedChainId(id: number): id is SupportedChainId {
+  return (SUPPORTED_CHAIN_IDS as readonly number[]).includes(id);
+}
+
+/** Official Uniswap v3 + known tokens per chain */
+export const CHAINS = {
+  4663: {
+    id: 4663 as const,
+    name: 'Robinhood',
+    nativeSymbol: 'ETH',
+    wrappedSymbol: 'WETH',
+    dexscreenerSlug: 'robinhood',
+    explorer: 'https://robinhoodchain.blockscout.com',
+    rpcEnv: 'RPC_4663',
+    // Public endpoint often blocked; override via RPC_4663 if needed
+    defaultRpc: 'https://rpc.mainnet.chain.robinhood.com',
+    factory: '0x1f7d7550b1b028f7571e69a784071f0205fd2efa' as Address,
+    npm: '0x73991a25c818bf1f1128deaab1492d45638de0d3' as Address,
+    swapRouter02: '0xcaf681a66d020601342297493863e78c959e5cb2' as Address,
+    wrapped: '0x0Bd7D308f8E1639FAb988df18A8011f41EAcAD73' as Address,
+    /** Primary stable on Robinhood */
+    usdg: '0x5fc5360D0400a0Fd4f2af552ADD042D716F1d168' as Address,
+    usdc: (process.env.USDC_4663 as Address | undefined) ?? undefined,
+  },
+  56: {
+    id: 56 as const,
+    name: 'BSC',
+    nativeSymbol: 'BNB',
+    wrappedSymbol: 'WBNB',
+    dexscreenerSlug: 'bsc',
+    explorer: 'https://bscscan.com',
+    rpcEnv: 'RPC_56',
+    // binance.org seeds often blocked; 1rpc is more reachable
+    defaultRpc: 'https://1rpc.io/bnb',
+    factory: '0xdB1d10011AD0Ff90774D0C6Bb92e5C5c8b4461F7' as Address,
+    npm: '0x7b8A01B39D58278b5DE7e48c8449c9f4F5170613' as Address,
+    swapRouter02: '0xB971eF87ede563556b2ED4b1C0b0019111Dd85d2' as Address,
+    wrapped: '0xbb4CdB9CBd36B01bD1cBaEBF2De08d9173bc095c' as Address,
+    usdg: undefined as Address | undefined,
+    usdc: '0x8AC76a51cc950d9822D68b83fE1Ad97B32Cd580d' as Address,
+  },
+} as const;
+
+export const RANGE_PRESETS = [20, 30, 50] as const;
+export type RangePreset = (typeof RANGE_PRESETS)[number];
+
+export const FEE_TIERS = [100, 500, 3000, 10000] as const;
+
+type AppConfig = {
+  telegramToken: string;
+  allowedUserIds: Set<number>;
+  privateKey: `0x${string}`;
+  walletAddress: string;
+  walletSource: 'env' | 'file' | 'generated';
+  walletPath: string;
+  dbPath: string;
+  rpc: Record<SupportedChainId, string>;
+};
+
+let _config: AppConfig | null = null;
+
+/**
+ * Lazy secrets — only throws when first accessed (bot start / wallet ops).
+ * Private key: PRIVATE_KEY env → else data/hot-wallet.json → else auto-generate.
+ */
+export function getConfig(): AppConfig {
+  if (_config) return _config;
+  const wallet = resolvePrivateKey();
+  _config = {
+    telegramToken: requireEnv('TELEGRAM_BOT_TOKEN'),
+    allowedUserIds: parseUserIds(process.env.TELEGRAM_USER_IDS),
+    privateKey: wallet.privateKey,
+    walletAddress: wallet.address,
+    walletSource: wallet.source,
+    walletPath: wallet.walletPath,
+    dbPath: process.env.DB_PATH ?? './data/bot.json',
+    rpc: {
+      4663: process.env.RPC_4663 ?? CHAINS[4663].defaultRpc,
+      56: process.env.RPC_56 ?? CHAINS[56].defaultRpc,
+    },
+  };
+  return _config;
+}
+
+/** @deprecated use getConfig() — kept for fewer call-site edits */
+export const config = new Proxy({} as AppConfig, {
+  get(_t, prop: keyof AppConfig) {
+    return getConfig()[prop];
+  },
+});
+
+export function assertAddress(addr: string): Address {
+  if (!isAddress(addr)) throw new Error(`Invalid address: ${addr}`);
+  return addr as Address;
+}
+
+/** Deposit assets available on a chain (address + label) */
+export function depositAssets(chainId: SupportedChainId): { address: Address; symbol: string }[] {
+  const c = CHAINS[chainId];
+  const out: { address: Address; symbol: string }[] = [
+    { address: c.wrapped, symbol: c.wrappedSymbol },
+  ];
+  if (c.usdg) out.push({ address: c.usdg, symbol: 'USDG' });
+  if (c.usdc) out.push({ address: c.usdc, symbol: 'USDC' });
+  return out;
+}
+
+export function txUrl(chainId: SupportedChainId, hash: string): string {
+  return `${CHAINS[chainId].explorer}/tx/${hash}`;
+}
+
+export function addressUrl(chainId: SupportedChainId, addr: string): string {
+  return `${CHAINS[chainId].explorer}/address/${addr}`;
+}
