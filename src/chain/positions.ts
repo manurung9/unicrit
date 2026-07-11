@@ -5,7 +5,7 @@ import { npmAbi, poolAbi } from './abis.js';
 import { getHotWalletAddress, getPublicClient } from './clients.js';
 import { getTokenMeta, formatUnits, humanToFloat } from './tokens.js';
 import { resolvePoolFromFactory } from './pools.js';
-import { getTokenPriceUsd } from '../price/dexscreener.js';
+import { getTokenPriceUsd, formatUsd } from '../price/dexscreener.js';
 import {
   formatCompactRange,
   formatEthVal,
@@ -230,7 +230,7 @@ function displayName(p: OnChainPosition): string {
 
 /**
  * Compact one-liner:
- * CashDog | Age: 2h | Val: E 0.0096 | Unclaimed: E 0.0000 | PnL: -12.50% | 🟢 IN | Range: …
+ * CashDog | Age: 2h | Val: E 0.0096 ($32) | Unclaimed: E 0.0001 ($0.34) | PnL: -12.50% | 🟢 IN | Range: …
  */
 export async function formatPositionLine(p: OnChainPosition): Promise<string> {
   const name = `${displayName(p)}${p.protocol === 'v4' ? ' [v4]' : ''}`;
@@ -268,9 +268,14 @@ export async function formatPositionLine(p: OnChainPosition): Promise<string> {
   // Recompute USD from native * eth price for consistency (or use p.valueUsd if already good)
   const valueUsd =
     nativePrice > 0 && valNative > 0 ? valNative * nativePrice : p.valueUsd;
+  const unclaimedUsd = nativePrice > 0 ? unclNative * nativePrice : p.unclaimedFeesUsd;
 
   const valE = formatEthVal(valNative);
   const unclE = formatEthVal(unclNative);
+  const valStr =
+    valueUsd > 0 ? `${valE} (${formatUsd(valueUsd)})` : valE;
+  const unclStr =
+    unclaimedUsd > 0 ? `${unclE} (${formatUsd(unclaimedUsd)})` : unclE;
 
   const pnlStr =
     pnl.pnlPct != null
@@ -293,13 +298,12 @@ export async function formatPositionLine(p: OnChainPosition): Promise<string> {
 
   const link = uniswapPositionUrl(p.chainId, p.tokenId, p.protocol);
 
-  // Attach corrected valueUsd for portfolio totals via side-effect-free return
-  // (caller should use recomputed values — we patch object for list totals)
+  // Attach corrected valueUsd for portfolio totals (list header uses these)
   p.valueUsd = valueUsd;
-  p.unclaimedFeesUsd = nativePrice > 0 ? unclNative * nativePrice : p.unclaimedFeesUsd;
+  p.unclaimedFeesUsd = unclaimedUsd;
 
   return (
-    `${name} | Age: ${age} | Val: ${valE} | Unclaimed: ${unclE} | PnL: ${pnlStr} | ${status} | Range: ${range}\n` +
+    `${name} | Age: ${age} | Val: ${valStr} | Unclaimed: ${unclStr} | PnL: ${pnlStr} | ${status} | Range: ${range}\n` +
     `${link}`
   );
 }
