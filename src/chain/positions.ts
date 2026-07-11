@@ -91,10 +91,12 @@ export async function getPosition(
   const tickLower = Number(pos[5]);
   const tickUpper = Number(pos[6]);
   const liquidity = pos[7] as bigint;
-  const tokensOwed0 = pos[10] as bigint;
-  const tokensOwed1 = pos[11] as bigint;
+  const feeGrowthInside0LastX128 = pos[8] as bigint;
+  const feeGrowthInside1LastX128 = pos[9] as bigint;
+  const tokensOwed0Stored = pos[10] as bigint;
+  const tokensOwed1Stored = pos[11] as bigint;
 
-  if (liquidity === 0n && tokensOwed0 === 0n && tokensOwed1 === 0n) {
+  if (liquidity === 0n && tokensOwed0Stored === 0n && tokensOwed1Stored === 0n) {
     return null;
   }
 
@@ -108,6 +110,8 @@ export async function getPosition(
   let amount0 = 0n;
   let amount1 = 0n;
   let inRange = false;
+  let tokensOwed0 = tokensOwed0Stored;
+  let tokensOwed1 = tokensOwed1Stored;
 
   if (poolAddress && liquidity > 0n) {
     const [slot0, poolLiquidity] = await Promise.all([
@@ -139,6 +143,23 @@ export async function getPosition(
     } catch {
       // amounts stay 0 if SDK fails
     }
+
+    // Live unclaimed = tokensOwed (poked) + fee growth since last poke
+    const { computeV3UnclaimedFees } = await import('./fees.js');
+    const live = await computeV3UnclaimedFees({
+      chainId,
+      poolAddress,
+      tickLower,
+      tickUpper,
+      liquidity,
+      feeGrowthInside0LastX128,
+      feeGrowthInside1LastX128,
+      tokensOwed0: tokensOwed0Stored,
+      tokensOwed1: tokensOwed1Stored,
+      currentTick,
+    });
+    tokensOwed0 = live.fees0;
+    tokensOwed1 = live.fees1;
   }
 
   const a0 = humanToFloat(amount0, meta0.decimals);

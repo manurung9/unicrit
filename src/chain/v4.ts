@@ -1386,13 +1386,33 @@ export async function getV4Position(
     console.warn('[v4 position amounts]', tokenId.toString(), e instanceof Error ? e.message : e);
   }
 
+  // Live unclaimed fees via StateView fee growth
+  let tokensOwed0 = 0n;
+  let tokensOwed1 = 0n;
+  if (liquidity > 0n) {
+    const { computeV4UnclaimedFees } = await import('./fees.js');
+    const live = await computeV4UnclaimedFees({
+      chainId,
+      poolId,
+      tokenId,
+      tickLower,
+      tickUpper,
+      liquidity,
+    });
+    tokensOwed0 = live.fees0;
+    tokensOwed1 = live.fees1;
+  }
+
   const a0 = humanToFloat(amount0, meta0.decimals);
   const a1 = humanToFloat(amount1, meta1.decimals);
+  const f0 = humanToFloat(tokensOwed0, meta0.decimals);
+  const f1 = humanToFloat(tokensOwed1, meta1.decimals);
   const [p0, p1] = await Promise.all([
     getTokenPriceUsd(chainId, token0Addr),
     getTokenPriceUsd(chainId, token1Addr),
   ]);
   const valueUsd = a0 * (p0 ?? 0) + a1 * (p1 ?? 0);
+  const unclaimedFeesUsd = f0 * (p0 ?? 0) + f1 * (p1 ?? 0);
 
   return {
     tokenId,
@@ -1404,8 +1424,8 @@ export async function getV4Position(
     tickLower,
     tickUpper,
     liquidity,
-    tokensOwed0: 0n,
-    tokensOwed1: 0n,
+    tokensOwed0,
+    tokensOwed1,
     symbol0: meta0.symbol,
     symbol1: meta1.symbol,
     decimals0: meta0.decimals,
@@ -1416,7 +1436,7 @@ export async function getV4Position(
     currentTick,
     poolAddress: poolId as unknown as Address,
     valueUsd,
-    unclaimedFeesUsd: 0,
+    unclaimedFeesUsd,
     amount0Human: a0,
     amount1Human: a1,
     poolKey: poolKeyRaw,

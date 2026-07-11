@@ -22,6 +22,25 @@ async function main() {
     console.warn('deleteWebhook failed (continuing):', e);
   }
 
+  // Register slash-command menu (shows when user types /)
+  try {
+    await bot.api.setMyCommands([
+      { command: 'start', description: 'Help + settings' },
+      { command: 'help', description: 'Show help' },
+      { command: 'settings', description: 'Chain, width, amount, auto-swaps' },
+      { command: 'wallet', description: 'Hot wallet balances' },
+      { command: 'list', description: 'Open LP positions + close' },
+      { command: 'close', description: 'Close a position' },
+      { command: 'tokens', description: 'Extra tokens · swap to native' },
+      { command: 'pnl', description: 'Portfolio PnL summary' },
+      { command: 'add', description: 'Mint LP (paste CA → pick pool)' },
+      { command: 'cancel', description: 'Cancel current flow' },
+    ]);
+    console.log('Bot commands registered (setMyCommands)');
+  } catch (e) {
+    console.warn('setMyCommands failed:', e);
+  }
+
   bot.start({
     allowed_updates: ['message', 'callback_query'],
     drop_pending_updates: false,
