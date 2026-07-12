@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { config, type RangePreset, type SupportedChainId } from '../config.js';
+import { config, type SupportedChainId } from '../config.js';
 
 export type LedgerKind = 'deposit' | 'withdrawal' | 'fee_claim';
 
@@ -16,7 +16,8 @@ export const FIXED_AMOUNT_PRESETS = [0.05, 0.1, 0.25, 0.5] as const;
 
 export type UserPrefs = {
   chainId: SupportedChainId;
-  widthPercent: RangePreset;
+  /** Range width % (1–99). Presets 20/30/50 or custom. */
+  widthPercent: number;
   balancePercent: number;
   /** percent = use balancePercent; fixed = use fixedAmountHuman of deposit token */
   sizeMode: SizeMode;
@@ -42,6 +43,8 @@ export type UserPrefs = {
   tpPercent: number;
   /** Default stop-loss PnL % as positive magnitude (e.g. 15 = close when PnL ≤ -15%) */
   slPercent: number;
+  /** If false, Close buttons skip confirmation and exit immediately */
+  closeConfirm: boolean;
 };
 
 type PositionRow = {
@@ -117,7 +120,16 @@ export const DEFAULT_PREFS: UserPrefs = {
   tpSlEnabled: false,
   tpPercent: 10,
   slPercent: 15,
+  closeConfirm: true,
 };
+
+/** Range width 1–99 inclusive */
+export function parseWidthPercent(v: unknown, fallback = 20): number {
+  const n = Number(v);
+  if (!Number.isFinite(n) || n <= 0 || n >= 100) return fallback;
+  // keep one decimal max for custom e.g. 12.5
+  return Math.round(n * 10) / 10;
+}
 
 function parseTpSlPercent(v: unknown, fallback: number): number {
   const n = Number(v);
@@ -166,9 +178,7 @@ export function getUserPrefs(telegramUserId: number): UserPrefs {
   if (!p) return { ...DEFAULT_PREFS };
   return {
     chainId: (p.chainId === 56 || p.chainId === 4663 ? p.chainId : 4663) as SupportedChainId,
-    widthPercent: ([20, 30, 50] as number[]).includes(Number(p.widthPercent))
-      ? (p.widthPercent as RangePreset)
-      : 20,
+    widthPercent: parseWidthPercent(p.widthPercent, 20),
     balancePercent:
       typeof p.balancePercent === 'number' && p.balancePercent > 0 && p.balancePercent <= 100
         ? p.balancePercent
@@ -181,6 +191,7 @@ export function getUserPrefs(telegramUserId: number): UserPrefs {
     tpSlEnabled: parseBool(p.tpSlEnabled, false),
     tpPercent: parseTpSlPercent(p.tpPercent, DEFAULT_PREFS.tpPercent),
     slPercent: parseTpSlPercent(p.slPercent, DEFAULT_PREFS.slPercent),
+    closeConfirm: parseBool(p.closeConfirm, true),
   };
 }
 

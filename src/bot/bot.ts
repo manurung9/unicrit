@@ -8,7 +8,6 @@ import {
   depositAssets,
   isSupportedChainId,
   txUrl,
-  type RangePreset,
   type SupportedChainId,
 } from '../config.js';
 import { requireAuth } from './auth.js';
@@ -40,6 +39,7 @@ import {
   getTrackedPosition,
   setPositionTpSl,
   listTpSlEnrolledPositions,
+  parseWidthPercent,
 } from '../db/index.js';
 import { computePositionPnl, portfolioSummary, buildPositionHistory } from '../pnl/compute.js';
 import { renderPnlCard } from '../pnl/card.js';
@@ -201,16 +201,40 @@ export function createBot(): Bot {
     await replySettings(ctx, true);
   });
 
-  bot.callbackQuery(/^set:width:(\d+)$/, async (ctx) => {
+  bot.callbackQuery(/^set:width:(\d+(?:\.\d+)?)$/, async (ctx) => {
     if (!(await requireAuth(ctx))) return;
-    const w = Number(ctx.match![1]) as RangePreset;
-    if (!RANGE_PRESETS.includes(w)) {
-      await ctx.answerCallbackQuery({ text: 'Invalid' });
+    const w = parseWidthPercent(ctx.match![1], NaN);
+    if (!Number.isFinite(w)) {
+      await ctx.answerCallbackQuery({ text: 'Invalid width' });
       return;
     }
     setUserPrefs(ctx.from!.id, { widthPercent: w });
     syncSessionFromPrefs(ctx.from!.id);
     await ctx.answerCallbackQuery({ text: `Width ${w}% ✓` });
+    await replySettings(ctx, true);
+  });
+
+  bot.callbackQuery('set:width:custom', async (ctx) => {
+    if (!(await requireAuth(ctx))) return;
+    const s = getSession(ctx.from!.id);
+    s.step = 'await_settings_width';
+    const p = getUserPrefs(ctx.from!.id);
+    await ctx.answerCallbackQuery();
+    await ctx.reply(
+      `Send a **custom range width %** (1–99, e.g. \`15\` or \`12.5\`).\n` +
+        `Current: ${p.widthPercent}%\n/cancel to abort.`,
+      { parse_mode: 'Markdown' },
+    );
+  });
+
+  bot.callbackQuery(/^set:closeconfirm:(on|off)$/, async (ctx) => {
+    if (!(await requireAuth(ctx))) return;
+    const on = ctx.match![1] === 'on';
+    setUserPrefs(ctx.from!.id, { closeConfirm: on });
+    syncSessionFromPrefs(ctx.from!.id);
+    await ctx.answerCallbackQuery({
+      text: on ? 'Close confirm ON (safer)' : 'Close confirm OFF (instant close)',
+    });
     await replySettings(ctx, true);
   });
 
@@ -623,11 +647,11 @@ export function createBot(): Bot {
     );
   });
 
-  bot.callbackQuery(/^width:(\d+)$/, async (ctx) => {
+  bot.callbackQuery(/^width:(\d+(?:\.\d+)?)$/, async (ctx) => {
     if (!(await requireAuth(ctx))) return;
     const s = getSession(ctx.from!.id);
-    const w = Number(ctx.match![1]) as RangePreset;
-    if (!RANGE_PRESETS.includes(w) || !s.chainId || !s.selectedPool) {
+    const w = parseWidthPercent(ctx.match![1], NaN);
+    if (!Number.isFinite(w) || !s.chainId || !s.selectedPool) {
       await ctx.answerCallbackQuery({ text: 'Invalid' });
       return;
     }
@@ -883,13 +907,26 @@ export function createBot(): Bot {
     await ctx.editMessageText('Mint cancelled.');
   });
 
-  // Close step 1: confirmation (anti fat-finger)
+  // Close step 1: confirmation (anti fat-finger) — skip if closeConfirm OFF
   bot.callbackQuery(/^close:(?:(v3|v4):)?(\d+)$/, async (ctx) => {
     if (!(await requireAuth(ctx))) return;
     const s = syncSessionFromPrefs(ctx.from!.id);
     const protocol = (ctx.match![1] as 'v3' | 'v4' | undefined) ?? 'v3';
     const tokenId = BigInt(ctx.match![2]!);
     const prefs = getUserPrefs(ctx.from!.id);
+
+    // Instant close — no second tap
+    if (!prefs.closeConfirm) {
+      await ctx.answerCallbackQuery({ text: 'Closing…' });
+      try {
+        await ctx.editMessageText(`⏳ Closing #${tokenId} (${protocol})…`);
+      } catch {
+        await ctx.reply(`⏳ Closing #${tokenId} (${protocol})…`);
+      }
+      await executeClosePosition(ctx, s.chainId, protocol, tokenId, prefs);
+      return;
+    }
+
     await ctx.answerCallbackQuery();
 
     let detail = `#${tokenId} [${protocol}]`;
@@ -911,8 +948,8 @@ export function createBot(): Bot {
       prefs.closeSwapTarget === 'off'
         ? `\nAuto-swap after close: OFF`
         : prefs.closeSwapTarget === 'eth'
-          ? `\n⚡ After close: meme → ${CHAINS[s.chainId].nativeSymbol} + USDG → ${CHAINS[s.chainId].nativeSymbol}`
-          : `\n⚡ After close: meme → USDG (stable pairs)`;
+          ? `\n⚡ After close: meme → ${CHAINS[s.chainId].nativeSymbol} + stable → ${CHAINS[s.chainId].nativeSymbol}`
+          : `\n⚡ After close: meme → stable`;
 
     const kb = new InlineKeyboard()
       .text('✅ Confirm close', `closego:${protocol}:${tokenId}`)
@@ -976,7 +1013,7 @@ export function createBot(): Bot {
     }
   });
 
-  // Close step 2: execute
+  // Close step 2: execute (after confirm)
   bot.callbackQuery(/^closego:(v3|v4):(\d+)$/, async (ctx) => {
     if (!(await requireAuth(ctx))) return;
     const s = syncSessionFromPrefs(ctx.from!.id);
@@ -989,138 +1026,7 @@ export function createBot(): Bot {
     } catch {
       await ctx.reply(`⏳ Closing #${tokenId} (${protocol})…`);
     }
-    try {
-      // Snapshot wallet balances of position tokens BEFORE close so auto-swap
-      // only spends the delta from THIS exit — never reserved ETH/USDG left in wallet.
-      const { getTokenBalance } = await import('../chain/tokens.js');
-      const balBefore = new Map<string, bigint>();
-      const snapAddr = async (a: Address) => {
-        try {
-          balBefore.set(a.toLowerCase(), await getTokenBalance(s.chainId, a));
-        } catch {
-          balBefore.set(a.toLowerCase(), 0n);
-        }
-      };
-      // Always track wrapped + stables; position pair filled after we know tokens
-      await snapAddr(CHAINS[s.chainId].wrapped);
-      if (CHAINS[s.chainId].usdg) await snapAddr(CHAINS[s.chainId].usdg!);
-      if (CHAINS[s.chainId].usdt) await snapAddr(CHAINS[s.chainId].usdt!);
-      if (CHAINS[s.chainId].usdc) await snapAddr(CHAINS[s.chainId].usdc!);
-
-      // Best-effort: also snap position tokens if still readable pre-close
-      try {
-        const opens = await listPositions(s.chainId);
-        const live = opens.find(
-          (p) => p.tokenId === tokenId && (p.protocol ?? 'v3') === protocol,
-        );
-        if (live) {
-          await snapAddr(live.token0);
-          await snapAddr(live.token1);
-        }
-      } catch {
-        /* ok */
-      }
-
-      const result = await closePosition(s.chainId, tokenId, protocol);
-
-      /** Recovered amount for auto-swap = min(position estimate, on-chain balance increase) */
-      const recoveredAmt = async (addr: Address, estimate: bigint): Promise<bigint> => {
-        const key = addr.toLowerCase();
-        let after = 0n;
-        try {
-          after = await getTokenBalance(s.chainId, addr);
-        } catch {
-          return estimate;
-        }
-        const before = balBefore.get(key) ?? 0n;
-        const delta = after > before ? after - before : 0n;
-        if (delta > 0n && estimate > 0n) return delta < estimate ? delta : estimate;
-        if (delta > 0n) return delta;
-        return estimate;
-      };
-
-      const rec0 = await recoveredAmt(result.token0, result.amount0);
-      const rec1 = await recoveredAmt(result.token1, result.amount1);
-      console.log(
-        `[close auto-swap] #${tokenId} rec0=${rec0} rec1=${rec1} est0=${result.amount0} est1=${result.amount1}`,
-      );
-
-      recordLedger({
-        chainId: s.chainId,
-        tokenId: tokenId.toString(),
-        kind: 'withdrawal',
-        usd: result.withdrawalUsd - result.feesPortionUsd,
-        amountHuman: result.amount0Human + result.amount1Human,
-        txHash: result.hash,
-      });
-      if (result.feesPortionUsd > 0) {
-        recordLedger({
-          chainId: s.chainId,
-          tokenId: tokenId.toString(),
-          kind: 'fee_claim',
-          usd: result.feesPortionUsd,
-          txHash: result.hash,
-        });
-      }
-      markClosed(s.chainId, tokenId.toString());
-      resetFlow(ctx.from!.id);
-      syncSessionFromPrefs(ctx.from!.id);
-
-      // Report close success first — auto-swap failures are separate (often "slippage")
-      await ctx.reply(
-        `✅ Closed #${tokenId}\n` +
-          `Received ~${result.amount0Human.toFixed(6)} ${result.symbol0} + ${result.amount1Human.toFixed(6)} ${result.symbol1}\n` +
-          `Withdrawal value ~${formatUsd(result.withdrawalUsd)}\n` +
-          `tx: ${result.txLink}`,
-        { link_preview_options: { is_disabled: true } },
-      );
-
-      if (prefs.closeSwapTarget !== 'off') {
-        const mode = prefs.closeSwapTarget === 'usdg' ? 'usdg' : 'eth';
-        const dest =
-          mode === 'eth'
-            ? CHAINS[s.chainId].nativeSymbol
-            : s.chainId === 4663
-              ? 'USDG'
-              : CHAINS[s.chainId].usdt
-                ? 'USDT'
-                : 'USDC';
-        try {
-          await ctx.reply(
-            `🔄 Auto-swapping position proceeds → ${dest}…\n_(only this close, not full wallet)_`,
-          );
-          const { swapAfterClose } = await import('../chain/swap.js');
-          const { lines } = await swapAfterClose(s.chainId, mode, [
-            {
-              address: result.token0,
-              symbol: result.symbol0,
-              amount: rec0,
-            },
-            {
-              address: result.token1,
-              symbol: result.symbol1,
-              amount: rec1,
-            },
-          ]);
-          if (lines.length) {
-            await ctx.reply(`Auto-swap:\n${lines.join('\n')}`, {
-              link_preview_options: { is_disabled: true },
-            });
-          } else {
-            await ctx.reply('Auto-swap: nothing to swap from this position.');
-          }
-        } catch (e) {
-          const msg = e instanceof Error ? e.message : String(e);
-          // Close already succeeded — do not report as "close failed"
-          await ctx.reply(
-            `⚠️ Position closed OK, but auto-swap failed (this is swap/liquidity, not close slippage):\n${msg.slice(0, 350)}`,
-          );
-        }
-      }
-    } catch (e) {
-      const msg = e instanceof Error ? e.message : String(e);
-      await ctx.reply(`Close failed:\n${msg.slice(0, 500)}`);
-    }
+    await executeClosePosition(ctx, s.chainId, protocol, tokenId, prefs);
   });
 
   // /tokens → swap to native
@@ -1207,6 +1113,22 @@ export function createBot(): Bot {
       s.sizeMode = prefs.sizeMode;
       s.fixedAmountHuman = prefs.fixedAmountHuman;
       s.depositMode = prefs.depositMode;
+    }
+
+    // Custom range width from /settings
+    if (s.step === 'await_settings_width') {
+      const n = Number(text.replace(/%/g, '').replace(',', '.').trim());
+      const w = parseWidthPercent(n, NaN);
+      if (!Number.isFinite(w)) {
+        await ctx.reply('Enter a width between 1 and 99 (e.g. 15 or 12.5).');
+        return;
+      }
+      setUserPrefs(ctx.from!.id, { widthPercent: w });
+      s.widthPercent = w;
+      s.step = 'idle';
+      await ctx.reply(`Range width set to **${w}%**.`, { parse_mode: 'Markdown' });
+      await replySettings(ctx);
+      return;
     }
 
     // Custom default TP% from /settings
@@ -1364,6 +1286,137 @@ function mark(on: boolean, label: string): string {
   return on ? `✓ ${label}` : label;
 }
 
+/** Shared close + optional auto-swap (confirm or instant). */
+async function executeClosePosition(
+  ctx: Context,
+  chainId: SupportedChainId,
+  protocol: 'v3' | 'v4',
+  tokenId: bigint,
+  prefs: ReturnType<typeof getUserPrefs>,
+): Promise<void> {
+  try {
+    // Snapshot wallet balances of position tokens BEFORE close so auto-swap
+    // only spends the delta from THIS exit — never reserved ETH/USDG left in wallet.
+    const { getTokenBalance } = await import('../chain/tokens.js');
+    const balBefore = new Map<string, bigint>();
+    const snapAddr = async (a: Address) => {
+      try {
+        balBefore.set(a.toLowerCase(), await getTokenBalance(chainId, a));
+      } catch {
+        balBefore.set(a.toLowerCase(), 0n);
+      }
+    };
+    await snapAddr(CHAINS[chainId].wrapped);
+    if (CHAINS[chainId].usdg) await snapAddr(CHAINS[chainId].usdg!);
+    if (CHAINS[chainId].usdt) await snapAddr(CHAINS[chainId].usdt!);
+    if (CHAINS[chainId].usdc) await snapAddr(CHAINS[chainId].usdc!);
+
+    try {
+      const opens = await listPositions(chainId);
+      const live = opens.find(
+        (p) => p.tokenId === tokenId && (p.protocol ?? 'v3') === protocol,
+      );
+      if (live) {
+        await snapAddr(live.token0);
+        await snapAddr(live.token1);
+      }
+    } catch {
+      /* ok */
+    }
+
+    const result = await closePosition(chainId, tokenId, protocol);
+
+    const recoveredAmt = async (addr: Address, estimate: bigint): Promise<bigint> => {
+      const key = addr.toLowerCase();
+      let after = 0n;
+      try {
+        after = await getTokenBalance(chainId, addr);
+      } catch {
+        return estimate;
+      }
+      const before = balBefore.get(key) ?? 0n;
+      const delta = after > before ? after - before : 0n;
+      if (delta > 0n && estimate > 0n) return delta < estimate ? delta : estimate;
+      if (delta > 0n) return delta;
+      return estimate;
+    };
+
+    const rec0 = await recoveredAmt(result.token0, result.amount0);
+    const rec1 = await recoveredAmt(result.token1, result.amount1);
+    console.log(
+      `[close auto-swap] #${tokenId} rec0=${rec0} rec1=${rec1} est0=${result.amount0} est1=${result.amount1}`,
+    );
+
+    recordLedger({
+      chainId,
+      tokenId: tokenId.toString(),
+      kind: 'withdrawal',
+      usd: result.withdrawalUsd - result.feesPortionUsd,
+      amountHuman: result.amount0Human + result.amount1Human,
+      txHash: result.hash,
+    });
+    if (result.feesPortionUsd > 0) {
+      recordLedger({
+        chainId,
+        tokenId: tokenId.toString(),
+        kind: 'fee_claim',
+        usd: result.feesPortionUsd,
+        txHash: result.hash,
+      });
+    }
+    markClosed(chainId, tokenId.toString());
+    if (ctx.from) {
+      resetFlow(ctx.from.id);
+      syncSessionFromPrefs(ctx.from.id);
+    }
+
+    await ctx.reply(
+      `✅ Closed #${tokenId}\n` +
+        `Received ~${result.amount0Human.toFixed(6)} ${result.symbol0} + ${result.amount1Human.toFixed(6)} ${result.symbol1}\n` +
+        `Withdrawal value ~${formatUsd(result.withdrawalUsd)}\n` +
+        `tx: ${result.txLink}`,
+      { link_preview_options: { is_disabled: true } },
+    );
+
+    if (prefs.closeSwapTarget !== 'off') {
+      const mode = prefs.closeSwapTarget === 'usdg' ? 'usdg' : 'eth';
+      const dest =
+        mode === 'eth'
+          ? CHAINS[chainId].nativeSymbol
+          : chainId === 4663
+            ? 'USDG'
+            : CHAINS[chainId].usdt
+              ? 'USDT'
+              : 'USDC';
+      try {
+        await ctx.reply(
+          `🔄 Auto-swapping position proceeds → ${dest}…\n_(only this close, not full wallet)_`,
+        );
+        const { swapAfterClose } = await import('../chain/swap.js');
+        const { lines } = await swapAfterClose(chainId, mode, [
+          { address: result.token0, symbol: result.symbol0, amount: rec0 },
+          { address: result.token1, symbol: result.symbol1, amount: rec1 },
+        ]);
+        if (lines.length) {
+          await ctx.reply(`Auto-swap:\n${lines.join('\n')}`, {
+            link_preview_options: { is_disabled: true },
+          });
+        } else {
+          await ctx.reply('Auto-swap: nothing to swap from this position.');
+        }
+      } catch (e) {
+        const msg = e instanceof Error ? e.message : String(e);
+        await ctx.reply(
+          `⚠️ Position closed OK, but auto-swap failed (this is swap/liquidity, not close slippage):\n${msg.slice(0, 350)}`,
+        );
+      }
+    }
+  } catch (e) {
+    const msg = e instanceof Error ? e.message : String(e);
+    await ctx.reply(`Close failed:\n${msg.slice(0, 500)}`);
+  }
+}
+
 /** Size line with ~USD (fixed uses deposit mode unit: WETH or USDG/USDC). */
 async function formatSizeLineWithUsd(
   prefs: ReturnType<typeof getUserPrefs>,
@@ -1431,9 +1484,10 @@ async function replySettings(ctx: Context, edit = false): Promise<void> {
     `Size: ${sizeLine}\n` +
     `  (% of balance OR fixed deposit-token amount)\n` +
     `  e.g. 0.1 WETH · ~$X  or  50 USDG/USDT · ~$50\n` +
-    `  Custom: tap Custom% / Custom fix, then type a number\n` +
+    `  Custom: tap Custom width / Custom% / Custom fix, then type a number\n` +
     `Deposit: ${depLabel}\n` +
     `Close auto-swap: ${closeLabel}\n` +
+    `Close confirm: ${prefs.closeConfirm ? 'ON (ask first)' : 'OFF (instant)'}\n` +
     `Mint ${native}→${stableName}: ${prefs.autoSwapEthToStable ? 'ON' : 'OFF'}\n` +
     `TP/SL watcher: ${prefs.tpSlEnabled ? 'ON' : 'OFF'} (experimental)\n` +
     `  defaults: TP +${prefs.tpPercent}% · SL -${prefs.slPercent}%\n` +
@@ -1441,11 +1495,14 @@ async function replySettings(ctx: Context, edit = false): Promise<void> {
     `Tap to change · then paste a CA to mint.`;
 
   const pctPresets = [10, 25, 50, 100] as const;
+  const widthPresets = [20, 30, 50] as const;
+  const isCustomWidth = !widthPresets.includes(prefs.widthPercent as (typeof widthPresets)[number]);
   const isCustomPct =
     prefs.sizeMode === 'percent' && !pctPresets.includes(prefs.balancePercent as (typeof pctPresets)[number]);
   const isCustomFix =
     prefs.sizeMode === 'fixed' &&
     !(FIXED_AMOUNT_PRESETS as readonly number[]).includes(prefs.fixedAmountHuman);
+  const customWidthLabel = isCustomWidth ? `Custom ${prefs.widthPercent}%` : 'Custom width';
   const customPctLabel = isCustomPct ? `Custom ${prefs.balancePercent}%` : 'Custom %';
   const customFixLabel = isCustomFix ? `Custom ${prefs.fixedAmountHuman}` : 'Custom fix';
 
@@ -1458,6 +1515,8 @@ async function replySettings(ctx: Context, edit = false): Promise<void> {
     .text(mark(prefs.widthPercent === 20, 'Width 20%'), 'set:width:20')
     .text(mark(prefs.widthPercent === 30, 'Width 30%'), 'set:width:30')
     .text(mark(prefs.widthPercent === 50, 'Width 50%'), 'set:width:50')
+    .row()
+    .text(mark(isCustomWidth, customWidthLabel), 'set:width:custom')
     .row()
     // Amount %
     .text(
@@ -1511,6 +1570,10 @@ async function replySettings(ctx: Context, edit = false): Promise<void> {
     .text(mark(prefs.closeSwapTarget === 'off', 'Close OFF'), 'set:close:off')
     .text(mark(prefs.closeSwapTarget === 'eth', `Close→${native}`), 'set:close:eth')
     .text(mark(prefs.closeSwapTarget === 'usdg', `Close→${stableName}`), 'set:close:usdg')
+    .row()
+    // Close confirmation (anti fat-finger)
+    .text(mark(prefs.closeConfirm, 'Confirm close'), 'set:closeconfirm:on')
+    .text(mark(!prefs.closeConfirm, 'Instant close'), 'set:closeconfirm:off')
     .row()
     // Mint ETH→stable
     .text(

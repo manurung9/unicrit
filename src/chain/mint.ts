@@ -4,7 +4,7 @@ import {
   type Hash,
   decodeEventLog,
 } from 'viem';
-import { CHAINS, type RangePreset, type SupportedChainId, txUrl } from '../config.js';
+import { CHAINS, type SupportedChainId, txUrl } from '../config.js';
 import { erc20Abi, npmAbi } from './abis.js';
 import { getHotWalletAddress, getPublicClient, getWalletClient } from './clients.js';
 import { loadPool } from './pools.js';
@@ -32,7 +32,7 @@ export type MintParams = {
   /** percent (default) or fixed deposit-token amount */
   sizeMode?: SizeMode;
   fixedAmountHuman?: number;
-  widthPercent: RangePreset;
+  widthPercent: number;
   /** Near-edge buffer below/above market in % price (default 0 = tightest) */
   edgeBufferPercent?: number;
 };
@@ -363,7 +363,7 @@ export async function describeMintPreview(params: {
   balancePercent: number;
   sizeMode?: SizeMode;
   fixedAmountHuman?: number;
-  widthPercent: RangePreset;
+  widthPercent: number;
   edgeBufferPercent?: number;
   protocol?: 'v3' | 'v4';
   poolKey?: import('./v4.js').V4PoolKey;

@@ -14,7 +14,6 @@ import {
 import {
   CHAINS,
   PERMIT2,
-  type RangePreset,
   type SupportedChainId,
   txUrl,
 } from '../config.js';
@@ -792,7 +791,7 @@ export type V4MintParams = {
   balancePercent: number;
   sizeMode?: SizeMode;
   fixedAmountHuman?: number;
-  widthPercent: RangePreset;
+  widthPercent: number;
   edgeBufferPercent?: number;
 };
 
@@ -1132,7 +1131,7 @@ export async function describeV4MintPreview(params: {
   balancePercent: number;
   sizeMode?: SizeMode;
   fixedAmountHuman?: number;
-  widthPercent: RangePreset;
+  widthPercent: number;
   edgeBufferPercent?: number;
 }): Promise<string> {
   const pool = await loadV4Pool(params.chainId, params.poolKey);

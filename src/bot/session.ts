@@ -1,5 +1,5 @@
 import type { Address } from 'viem';
-import type { RangePreset, SupportedChainId } from '../config.js';
+import type { SupportedChainId } from '../config.js';
 import type { ListedPool } from '../chain/pools.js';
 import { getUserPrefs, type DepositMode, type SizeMode } from '../db/index.js';
 
@@ -12,6 +12,7 @@ export type FlowStep =
   | 'await_percent'
   | 'await_settings_percent'
   | 'await_settings_fixed'
+  | 'await_settings_width'
   | 'await_settings_tp'
   | 'await_settings_sl'
   | 'confirm_mint'
@@ -19,7 +20,7 @@ export type FlowStep =
 
 export type UserSession = {
   chainId: SupportedChainId;
-  widthPercent: RangePreset;
+  widthPercent: number;
   balancePercent: number;
   sizeMode: SizeMode;
   fixedAmountHuman: number;
