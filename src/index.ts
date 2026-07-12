@@ -30,6 +30,7 @@ async function main() {
       { command: 'help', description: 'Show help' },
       { command: 'settings', description: 'Chain, width, amount, auto-swaps, TP/SL' },
       { command: 'wallet', description: 'Hot wallet balances' },
+      { command: 'bridge', description: 'Bridge RH ↔ BSC via Relay' },
       { command: 'list', description: 'Open LP positions + close' },
       { command: 'close', description: 'Close a position' },
       { command: 'tokens', description: 'Extra tokens · swap to native' },

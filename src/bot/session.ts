@@ -2,6 +2,7 @@ import type { Address } from 'viem';
 import type { RangePreset, SupportedChainId } from '../config.js';
 import type { ListedPool } from '../chain/pools.js';
 import { getUserPrefs, type DepositMode, type SizeMode } from '../db/index.js';
+import type { BridgePreview } from '../chain/relay.js';
 
 export type FlowStep =
   | 'idle'
@@ -15,7 +16,9 @@ export type FlowStep =
   | 'await_settings_tp'
   | 'await_settings_sl'
   | 'confirm_mint'
-  | 'pick_close';
+  | 'pick_close'
+  | 'await_bridge_amount'
+  | 'bridge_confirm';
 
 export type UserSession = {
   chainId: SupportedChainId;
@@ -33,6 +36,13 @@ export type UserSession = {
   closeTokenIds?: string[];
   /** /tokens list for swap buttons */
   walletTokens?: { address: Address; symbol: string }[];
+  /** /bridge flow */
+  bridgeFromChain?: SupportedChainId;
+  bridgeToChain?: SupportedChainId;
+  bridgeFromSymbol?: string;
+  bridgeToSymbol?: string;
+  bridgeAmount?: bigint;
+  bridgePreview?: BridgePreview;
 };
 
 const sessions = new Map<number, UserSession>();
@@ -68,7 +78,17 @@ export function syncSessionFromPrefs(userId: number): UserSession {
   return s;
 }
 
-/** Reset mint/close flow; keep persistent prefs. */
+/** Clear bridge-only session fields. */
+export function clearBridgeSession(s: UserSession): void {
+  s.bridgeFromChain = undefined;
+  s.bridgeToChain = undefined;
+  s.bridgeFromSymbol = undefined;
+  s.bridgeToSymbol = undefined;
+  s.bridgeAmount = undefined;
+  s.bridgePreview = undefined;
+}
+
+/** Reset mint/close/bridge flow; keep persistent prefs. */
 export function resetFlow(userId: number): void {
   const s = getSession(userId);
   const { chainId, widthPercent, balancePercent, sizeMode, fixedAmountHuman, depositMode } = s;
@@ -79,6 +99,7 @@ export function resetFlow(userId: number): void {
   s.depositToken = undefined;
   s.depositSymbol = undefined;
   s.closeTokenIds = undefined;
+  clearBridgeSession(s);
   s.chainId = chainId;
   s.widthPercent = widthPercent;
   s.balancePercent = balancePercent;
