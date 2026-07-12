@@ -1,8 +1,10 @@
 import {
   encodeFunctionData,
+  encodePacked,
   maxUint256,
   type Address,
   type Hash,
+  type Hex,
 } from 'viem';
 import { CHAINS, FEE_TIERS, type SupportedChainId, txUrl } from '../config.js';
 import { erc20Abi, factoryAbi, poolAbi } from './abis.js';
@@ -11,7 +13,7 @@ import { formatUnits, getTokenMeta, humanToFloat, humanToRaw } from './tokens.js
 import { weth9Abi } from './wrap.js';
 import { getTokenPriceUsd, formatUsd } from '../price/dexscreener.js';
 
-/** SwapRouter02 exactInputSingle (no deadline field) */
+/** SwapRouter02 exactInputSingle / exactInput (no deadline field) */
 const swapRouter02Abi = [
   {
     type: 'function',
@@ -29,6 +31,24 @@ const swapRouter02Abi = [
           { name: 'amountIn', type: 'uint256' },
           { name: 'amountOutMinimum', type: 'uint256' },
           { name: 'sqrtPriceLimitX96', type: 'uint160' },
+        ],
+      },
+    ],
+    outputs: [{ name: 'amountOut', type: 'uint256' }],
+  },
+  {
+    type: 'function',
+    name: 'exactInput',
+    stateMutability: 'payable',
+    inputs: [
+      {
+        name: 'params',
+        type: 'tuple',
+        components: [
+          { name: 'path', type: 'bytes' },
+          { name: 'recipient', type: 'address' },
+          { name: 'amountIn', type: 'uint256' },
+          { name: 'amountOutMinimum', type: 'uint256' },
         ],
       },
     ],
@@ -58,6 +78,24 @@ const ZERO = '0x0000000000000000000000000000000000000000';
 /** Default 15% — meme pools move a lot between preview and send */
 export const DEFAULT_SWAP_SLIPPAGE_BPS = 1500;
 
+export type SwapRoute =
+  | {
+      kind: 'single';
+      fee: number;
+      poolAddress: Address;
+    }
+  | {
+      kind: 'multi';
+      /** token → mid → wrapped */
+      feeIn: number;
+      feeOut: number;
+      mid: Address;
+      midSymbol: string;
+      poolIn: Address;
+      poolOut: Address;
+      path: Hex;
+    };
+
 export type SwapPreview = {
   tokenIn: Address;
   symbol: string;
@@ -71,7 +109,59 @@ export type SwapPreview = {
   estimatedOutHuman: number;
   amountOutMinimum: bigint;
   slippageBps: number;
+  route: SwapRoute;
+  routeLabel: string;
 };
+
+/** Best direct token→WETH/WBNB, else multi-hop token→stable→wrapped (v3 only). */
+export async function findRouteToWrapped(
+  chainId: SupportedChainId,
+  token: Address,
+): Promise<SwapRoute | null> {
+  const wrapped = CHAINS[chainId].wrapped;
+  if (token.toLowerCase() === wrapped.toLowerCase()) return null;
+
+  const direct = await findBestPoolToWrapped(chainId, token);
+  if (direct) {
+    return { kind: 'single', fee: direct.fee, poolAddress: direct.pool };
+  }
+
+  // Multi-hop via primary stable (USDT on BSC, USDG on Robinhood, else USDC)
+  const mids = [primaryStable(chainId), CHAINS[chainId].usdc, CHAINS[chainId].usdt, CHAINS[chainId].usdg]
+    .filter((a): a is Address => !!a)
+    .filter((a, i, arr) => arr.findIndex((x) => x.toLowerCase() === a.toLowerCase()) === i)
+    .filter((a) => a.toLowerCase() !== token.toLowerCase());
+
+  let best: SwapRoute | null = null;
+  let bestScore = 0n;
+
+  for (const mid of mids) {
+    const legIn = await findBestPool(chainId, token, mid);
+    const legOut = await findBestPool(chainId, mid, wrapped);
+    if (!legIn || !legOut) continue;
+    // Score by min liquidity of the two legs (bottleneck)
+    const score = legIn.liquidity < legOut.liquidity ? legIn.liquidity : legOut.liquidity;
+    if (score > bestScore) {
+      bestScore = score;
+      const midMeta = await getTokenMeta(chainId, mid);
+      const path = encodePacked(
+        ['address', 'uint24', 'address', 'uint24', 'address'],
+        [token, legIn.fee, mid, legOut.fee, wrapped],
+      );
+      best = {
+        kind: 'multi',
+        feeIn: legIn.fee,
+        feeOut: legOut.fee,
+        mid,
+        midSymbol: midMeta.symbol,
+        poolIn: legIn.pool,
+        poolOut: legOut.pool,
+        path,
+      };
+    }
+  }
+  return best;
+}
 
 export async function findBestPoolToWrapped(
   chainId: SupportedChainId,
@@ -228,22 +318,60 @@ export async function previewSwapToNative(
   const amt = amountIn != null && amountIn > 0n ? amountIn : bal;
   if (amt <= 0n) throw new Error(`No balance of ${meta.symbol}`);
 
-  const pool = await findBestPoolToWrapped(chainId, token);
-  if (!pool) {
+  const route = await findRouteToWrapped(chainId, token);
+  if (!route) {
+    const mid = primaryStable(chainId);
+    const midSym = mid ? (await getTokenMeta(chainId, mid)).symbol : 'USDT/USDC';
     throw new Error(
-      `No Uniswap v3 pool ${meta.symbol}→${CHAINS[chainId].wrappedSymbol}. ` +
-        `Only v3 SwapRouter02 is supported for /tokens swaps (not v4-only pairs).`,
+      `No Uniswap v3 route ${meta.symbol}→${CHAINS[chainId].wrappedSymbol} ` +
+        `(direct or via ${midSym}). v4-only pairs need a v3 hop (e.g. meme→${midSym}→WBNB).`,
     );
   }
 
-  const estimatedOut = await estimateAmountOut(
-    chainId,
-    pool.pool,
-    token,
-    amt,
-    meta.decimals,
-    18,
-  );
+  let estimatedOut = 0n;
+  let fee = 0;
+  let poolAddress: Address = CHAINS[chainId].wrapped;
+  let routeLabel = '';
+
+  if (route.kind === 'single') {
+    fee = route.fee;
+    poolAddress = route.poolAddress;
+    routeLabel = `direct · fee ${(fee / 10000).toFixed(2)}%`;
+    estimatedOut = await estimateAmountOut(
+      chainId,
+      route.poolAddress,
+      token,
+      amt,
+      meta.decimals,
+      18,
+    );
+  } else {
+    fee = route.feeIn;
+    poolAddress = route.poolIn;
+    routeLabel =
+      `via ${route.midSymbol} · ` +
+      `${(route.feeIn / 10000).toFixed(2)}% + ${(route.feeOut / 10000).toFixed(2)}%`;
+    const midMeta = await getTokenMeta(chainId, route.mid);
+    const midOut = await estimateAmountOut(
+      chainId,
+      route.poolIn,
+      token,
+      amt,
+      meta.decimals,
+      midMeta.decimals,
+    );
+    if (midOut > 0n) {
+      estimatedOut = await estimateAmountOut(
+        chainId,
+        route.poolOut,
+        route.mid,
+        midOut,
+        midMeta.decimals,
+        18,
+      );
+    }
+  }
+
   // minOut with slippage; floor at 0 if estimate failed
   const amountOutMinimum =
     estimatedOut > 0n
@@ -260,12 +388,14 @@ export async function previewSwapToNative(
     amountIn: amt,
     amountInHuman: human,
     valueUsd: human * px,
-    fee: pool.fee,
-    poolAddress: pool.pool,
+    fee,
+    poolAddress,
     estimatedOut,
     estimatedOutHuman: humanToFloat(estimatedOut, 18),
     amountOutMinimum,
     slippageBps,
+    route,
+    routeLabel,
   };
 }
 
@@ -307,10 +437,7 @@ async function tryExactInputSingle(params: {
 }
 
 /**
- * Swap 100% of token → WETH/WBNB via SwapRouter02, then unwrap to native ETH/BNB.
- * Retries:
- * - outer: 3 full rounds (refresh balance/pools between rounds)
- * - fee tiers × minOut (slip → half → 0) × multicall / single+unwrap
+ * Swap token → WETH/WBNB via SwapRouter02 (direct or multi-hop via stable), then unwrap.
  */
 export async function swapTokenToNative(
   chainId: SupportedChainId,
@@ -321,22 +448,15 @@ export async function swapTokenToNative(
   const { withRetries } = await import('./retry.js');
   return withRetries(
     async (round) => {
-      // Live balance every round
       const preview = await previewSwapToNative(chainId, token, amountIn, slippageBps);
       const router = CHAINS[chainId].swapRouter02;
       const wrapped = CHAINS[chainId].wrapped;
       const owner = getHotWalletAddress();
       const wallet = getWalletClient(chainId);
       const client = getPublicClient(chainId);
+      const route = preview.route;
 
       await ensureAllowance(chainId, token, router, preview.amountIn);
-
-      const pools = await listPoolsToWrapped(chainId, token);
-      if (!pools.length) {
-        throw new Error(
-          `No liquid v3 pool for ${preview.symbol}→${CHAINS[chainId].wrappedSymbol}`,
-        );
-      }
 
       const minOutLevels = [
         preview.amountOutMinimum,
@@ -346,8 +466,72 @@ export async function swapTokenToNative(
 
       let lastErr = '';
       console.log(
-        `[swap] round ${round} pools=${pools.length} amt=${preview.amountIn} minOuts=${minOutLevels.join(',')}`,
+        `[swap] round ${round} route=${preview.routeLabel} amt=${preview.amountIn} minOuts=${minOutLevels.join(',')}`,
       );
+
+      // ── Multi-hop: exactInput(path) + unwrap ──────────────────────────
+      if (route.kind === 'multi') {
+        for (const minOut of minOutLevels) {
+          const swapData = encodeFunctionData({
+            abi: swapRouter02Abi,
+            functionName: 'exactInput',
+            args: [
+              {
+                path: route.path,
+                recipient: router,
+                amountIn: preview.amountIn,
+                amountOutMinimum: minOut,
+              },
+            ],
+          });
+          const unwrapData = encodeFunctionData({
+            abi: swapRouter02Abi,
+            functionName: 'unwrapWETH9',
+            args: [minOut, owner],
+          });
+          try {
+            await client.simulateContract({
+              address: router,
+              abi: swapRouter02Abi,
+              functionName: 'multicall',
+              args: [[swapData, unwrapData]],
+              account: owner,
+            });
+            const hash = await wallet.writeContract({
+              address: router,
+              abi: swapRouter02Abi,
+              functionName: 'multicall',
+              args: [[swapData, unwrapData]],
+              account: wallet.account!,
+              chain: wallet.chain,
+              gas: 900_000n,
+            });
+            const receipt = await client.waitForTransactionReceipt({ hash });
+            if (receipt.status !== 'success') throw new Error(`Swap tx reverted: ${hash}`);
+            console.log(`[swap] ok multi via ${route.midSymbol} minOut=${minOut} round=${round}`);
+            return {
+              hash,
+              txLink: txUrl(chainId, hash),
+              amountIn: preview.amountIn,
+              symbol: preview.symbol,
+            };
+          } catch (e) {
+            lastErr = e instanceof Error ? e.message : String(e);
+          }
+        }
+        throw new Error(
+          `Multi-hop swap ${preview.symbol}→${route.midSymbol}→${CHAINS[chainId].wrappedSymbol} failed. ` +
+            `Last: ${lastErr.slice(0, 220)}`,
+        );
+      }
+
+      // ── Direct: try all fee tiers ─────────────────────────────────────
+      const pools = await listPoolsToWrapped(chainId, token);
+      if (!pools.length) {
+        throw new Error(
+          `No liquid v3 pool for ${preview.symbol}→${CHAINS[chainId].wrappedSymbol}`,
+        );
+      }
 
       for (const p of pools) {
         for (const minOut of minOutLevels) {
@@ -488,7 +672,7 @@ export function formatSwapPreview(p: SwapPreview, chainId: SupportedChainId): st
   return (
     `Swap ${formatUnits(p.amountIn, p.decimals)} ${p.symbol} → ${CHAINS[chainId].nativeSymbol}\n` +
     `Value ~${formatUsd(p.valueUsd)}\n` +
-    `Pool fee ${(p.fee / 10000).toFixed(2)}% · live balance\n` +
+    `Route: ${p.routeLabel}\n` +
     est +
     `Router: SwapRouter02 (v3)`
   );
