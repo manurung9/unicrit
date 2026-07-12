@@ -16,6 +16,9 @@ Paste a token CA → confirm → mint. Manage positions, close LP, and swap left
 | **List / close** | Compact positions + close buttons (v3 NPM + v4 POSM) |
 | **PnL** | Deposit / withdrawal ledger + live mark (DexScreener) |
 | **Tokens** | List non-core ERC-20s (Alchemy) · swap → ETH via SwapRouter02 |
+| **Bridge** | Robinhood ↔ BSC via [Relay](https://relay.link) (USDG/ETH/WETH ↔ USDT/BNB/WBNB) |
+| **Swap** | `/swap` same-chain native ↔ stable via Relay (ETH↔USDG · BNB↔USDT) |
+| **Revoke** | `/revoke` zeros unlimited ERC-20/Permit2 allowances (Uniswap · Permit2 · Relay) |
 
 ## Stack
 
@@ -48,6 +51,7 @@ npm run dev
 | `RPC_4663` | Robinhood RPC (Alchemy/QuickNode recommended) |
 | `RPC_56` | BSC RPC |
 | `PRIVATE_KEY` | Optional; else auto-generated into `data/hot-wallet.json` |
+| `RELAY_API_KEY` | Optional; higher rate limits for `/bridge` ([get key](https://docs.relay.link/references/api/api-keys)) |
 
 ## Security (read this)
 
@@ -80,6 +84,9 @@ This bot is **custodial** (one hot wallet). Only add trusted Telegram user ids.
 | `/start` | Help + settings menu |
 | `/settings` | Chain, width %, amount %, deposit mode (inline, persistent) |
 | `/wallet` | Hot wallet balances |
+| `/bridge` | Bridge Robinhood ↔ BSC (Relay) |
+| `/swap` | Same-chain native ↔ stable (Relay) |
+| `/revoke` | Scan & revoke unlimited token approvals |
 | `/list` | Positions + **Close** buttons |
 | `/close` | Close menu |
 | `/tokens` | Non-core tokens · swap → native |
@@ -94,6 +101,17 @@ This bot is **custodial** (one hot wallet). Only add trusted Telegram user ids.
 Official Uniswap v3 addresses (factory, NPM, SwapRouter02, WETH) live in `src/config.ts` — these are **public** deployment addresses, not secrets.
 
 USDG on Robinhood: `0x5fc5360D0400a0Fd4f2af552ADD042D716F1d168` (chain public token list).
+
+### Bridge (Relay)
+
+`/bridge` quotes and executes via `https://api.relay.link/quote/v2`:
+
+| Direction | From | To |
+|-----------|------|-----|
+| RH → BSC | USDG · ETH · WETH | USDT · BNB · WBNB |
+| BSC → RH | USDT · BNB · WBNB | USDG · ETH · WETH |
+
+Same-kind pairs are suggested (USDG↔USDT, ETH↔BNB, WETH↔WBNB); cross pairs work too. Native deposits keep a small gas reserve.
 
 ## Scripts
 

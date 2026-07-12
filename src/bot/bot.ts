@@ -11,7 +11,15 @@ import {
   type SupportedChainId,
 } from '../config.js';
 import { requireAuth } from './auth.js';
-import { getSession, resetFlow, syncSessionFromPrefs, type UserSession } from './session.js';
+import {
+  getSession,
+  resetFlow,
+  clearBridgeSession,
+  clearSwapSession,
+  clearRevokeSession,
+  syncSessionFromPrefs,
+  type UserSession,
+} from './session.js';
 import { getHotWalletAddress } from '../chain/clients.js';
 import { listPoolsForToken, MIN_POOL_TVL_USD } from '../chain/pools.js';
 import { describeMintPreview, mintSingleSided } from '../chain/mint.js';
@@ -119,8 +127,21 @@ Close flow
 1. /list → Close → Confirm (anti fat-finger)
 2. Auto-swap (settings): OFF · →ETH (meme+USDG) · →USDG (meme)
 
+Bridge (Relay)
+1. /bridge — Robinhood ↔ BSC
+2. Pick direction → from token → to token → amount
+3. Quote → Confirm (USDG/ETH/WETH ↔ USDT/BNB/WBNB)
+
+Swap (Relay)
+1. /swap — same-chain native ↔ stable
+2. ETH↔USDG (RH) · BNB↔USDT (BSC) · wrapped variants
+3. Amount → Quote → Confirm
+
+Security
+1. /revoke — scan & zero unlimited approvals (Uniswap · Permit2 · Relay)
+
 Commands
-/settings · /wallet · /list · /close · /tokens · /pnl · /history · /generate #id · /tp #id · /add · /cancel · /help
+/settings · /wallet · /bridge · /swap · /revoke · /list · /close · /tokens · /pnl · /history · /generate #id · /tp #id · /add · /cancel · /help
 
 Experimental TP/SL
 1. /settings → TP/SL ON · set default TP% / SL%
@@ -1096,6 +1117,474 @@ export function createBot(): Bot {
     }
   });
 
+  // ── /swap (Relay same-chain native ↔ stable) ────────────────────────────
+  // Callbacks use rswap: prefix so they don't clash with /tokens Uniswap swap:
+  bot.command('swap', async (ctx) => {
+    if (!(await requireAuth(ctx))) return;
+    resetFlow(ctx.from!.id);
+    const s = getSession(ctx.from!.id);
+    // Default to settings chain
+    s.swapChainId = s.chainId;
+    await replySwapPairs(ctx, s);
+  });
+
+  bot.callbackQuery(/^rswap:chain:(\d+)$/, async (ctx) => {
+    if (!(await requireAuth(ctx))) return;
+    const chainId = Number(ctx.match![1]);
+    if (!isSupportedChainId(chainId)) {
+      await ctx.answerCallbackQuery({ text: 'Invalid chain' });
+      return;
+    }
+    const s = getSession(ctx.from!.id);
+    clearSwapSession(s);
+    s.swapChainId = chainId;
+    await ctx.answerCallbackQuery({ text: CHAINS[chainId].name });
+    await replySwapPairs(ctx, s, true);
+  });
+
+  bot.callbackQuery(/^rswap:pair:([A-Za-z0-9]+):([A-Za-z0-9]+)$/, async (ctx) => {
+    if (!(await requireAuth(ctx))) return;
+    const s = getSession(ctx.from!.id);
+    const fromSym = ctx.match![1]!.toUpperCase();
+    const toSym = ctx.match![2]!.toUpperCase();
+    const chainId = s.swapChainId ?? s.chainId;
+    const { isSwapAssetSymbol } = await import('../chain/relay.js');
+    if (!isSwapAssetSymbol(chainId, fromSym) || !isSwapAssetSymbol(chainId, toSym)) {
+      await ctx.answerCallbackQuery({ text: 'Unknown pair' });
+      return;
+    }
+    if (fromSym === toSym) {
+      await ctx.answerCallbackQuery({ text: 'Pick different tokens' });
+      return;
+    }
+    s.swapChainId = chainId;
+    s.swapFromSymbol = fromSym;
+    s.swapToSymbol = toSym;
+    s.swapAmount = undefined;
+    s.swapPreview = undefined;
+    await ctx.answerCallbackQuery({ text: `${fromSym} → ${toSym}` });
+    await replySwapAmount(ctx, s);
+  });
+
+  bot.callbackQuery(/^rswap:amt:(25|50|100)$/, async (ctx) => {
+    if (!(await requireAuth(ctx))) return;
+    const s = getSession(ctx.from!.id);
+    const pct = Number(ctx.match![1]);
+    await ctx.answerCallbackQuery({ text: `${pct}%` });
+    await runSwapQuote(ctx, s, { mode: 'percent', percent: pct });
+  });
+
+  bot.callbackQuery('rswap:amt:custom', async (ctx) => {
+    if (!(await requireAuth(ctx))) return;
+    const s = getSession(ctx.from!.id);
+    if (!s.swapFromSymbol || s.swapChainId == null) {
+      await ctx.answerCallbackQuery({ text: 'Start with /swap' });
+      return;
+    }
+    s.step = 'await_swap_amount';
+    await ctx.answerCallbackQuery({ text: 'Type amount' });
+    try {
+      await ctx.editMessageText(
+        `Send amount of ${s.swapFromSymbol} to swap (e.g. 10 or 0.05).\n/cancel to abort.`,
+      );
+    } catch {
+      await ctx.reply(
+        `Send amount of ${s.swapFromSymbol} to swap (e.g. 10 or 0.05).\n/cancel to abort.`,
+      );
+    }
+  });
+
+  bot.callbackQuery('rswap:confirm', async (ctx) => {
+    if (!(await requireAuth(ctx))) return;
+    const s = getSession(ctx.from!.id);
+    if (
+      s.swapChainId == null ||
+      !s.swapFromSymbol ||
+      !s.swapToSymbol ||
+      s.swapAmount == null
+    ) {
+      await ctx.answerCallbackQuery({ text: 'Session expired — /swap again' });
+      return;
+    }
+    await ctx.answerCallbackQuery({ text: 'Swapping…' });
+    const {
+      previewSwap,
+      executeRelayQuote,
+      formatSwapResult,
+    } = await import('../chain/relay.js');
+    try {
+      await ctx.editMessageText('⏳ Getting fresh quote…');
+    } catch {
+      /* ignore */
+    }
+    try {
+      const preview = await previewSwap({
+        chainId: s.swapChainId,
+        fromSymbol: s.swapFromSymbol,
+        toSymbol: s.swapToSymbol,
+        amount: s.swapAmount,
+      });
+      s.swapPreview = preview;
+      try {
+        await ctx.editMessageText(
+          `⏳ Swapping ${preview.amountInFormatted} ${preview.from.symbol} → ${preview.to.symbol}…`,
+        );
+      } catch {
+        /* ignore */
+      }
+      const result = await executeRelayQuote(preview.quote, async (msg) => {
+        try {
+          await ctx.editMessageText(`⏳ ${msg}`);
+        } catch {
+          /* ignore */
+        }
+      });
+      clearSwapSession(s);
+      s.step = 'idle';
+      await ctx.reply(formatSwapResult(result, preview), {
+        link_preview_options: { is_disabled: true },
+      });
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      console.error('[relay swap failed]', msg);
+      await ctx.reply(`Swap failed:\n${msg.slice(0, 600)}`);
+    }
+  });
+
+  bot.callbackQuery('rswap:refresh', async (ctx) => {
+    if (!(await requireAuth(ctx))) return;
+    const s = getSession(ctx.from!.id);
+    if (s.swapAmount == null) {
+      await ctx.answerCallbackQuery({ text: 'No amount yet' });
+      return;
+    }
+    await ctx.answerCallbackQuery({ text: 'Refreshing quote…' });
+    await runSwapQuote(ctx, s, { mode: 'raw', amount: s.swapAmount });
+  });
+
+  bot.callbackQuery('rswap:cancel', async (ctx) => {
+    if (!(await requireAuth(ctx))) return;
+    const s = getSession(ctx.from!.id);
+    clearSwapSession(s);
+    s.step = 'idle';
+    await ctx.answerCallbackQuery({ text: 'Cancelled' });
+    try {
+      await ctx.editMessageText('Swap cancelled.');
+    } catch {
+      await ctx.reply('Swap cancelled.');
+    }
+  });
+
+  // ── /revoke (zero unlimited ERC-20 / Permit2 approvals) ─────────────────
+  bot.command('revoke', async (ctx) => {
+    if (!(await requireAuth(ctx))) return;
+    resetFlow(ctx.from!.id);
+    await replyRevokeMenu(ctx);
+  });
+
+  bot.callbackQuery(/^revoke:scan:(all|4663|56)$/, async (ctx) => {
+    if (!(await requireAuth(ctx))) return;
+    const which = ctx.match![1]!;
+    await ctx.answerCallbackQuery({ text: 'Scanning…' });
+    const chainIds: SupportedChainId[] =
+      which === 'all' ? [4663, 56] : [Number(which) as SupportedChainId];
+    await runRevokeScan(ctx, chainIds);
+  });
+
+  bot.callbackQuery(/^revoke:one:(\d+)$/, async (ctx) => {
+    if (!(await requireAuth(ctx))) return;
+    const s = getSession(ctx.from!.id);
+    const idx = Number(ctx.match![1]);
+    const list = s.revokeApprovals ?? [];
+    const a = list[idx];
+    if (!a) {
+      await ctx.answerCallbackQuery({ text: 'Stale list — /revoke again' });
+      return;
+    }
+    await ctx.answerCallbackQuery({ text: 'Revoking…' });
+    try {
+      await ctx.editMessageText(
+        `⏳ Revoking ${a.tokenSymbol} → ${a.spenderLabel} on ${CHAINS[a.chainId].name}…`,
+      );
+    } catch {
+      /* ignore */
+    }
+    try {
+      const { revokeApproval } = await import('../chain/revoke.js');
+      const r = await revokeApproval(a);
+      // drop from session list
+      s.revokeApprovals = list.filter((_, i) => i !== idx);
+      await ctx.reply(
+        `✅ Revoked ${a.tokenSymbol} → ${a.spenderLabel}\n${r.link}`,
+        { link_preview_options: { is_disabled: true } },
+      );
+      if (s.revokeApprovals.length) {
+        await replyRevokeList(ctx, s.revokeApprovals);
+      } else {
+        clearRevokeSession(s);
+        s.step = 'idle';
+        await ctx.reply('🔒 All listed approvals revoked.');
+      }
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      await ctx.reply(`Revoke failed:\n${msg.slice(0, 500)}`);
+    }
+  });
+
+  bot.callbackQuery('revoke:all', async (ctx) => {
+    if (!(await requireAuth(ctx))) return;
+    const s = getSession(ctx.from!.id);
+    const list = s.revokeApprovals ?? [];
+    if (!list.length) {
+      await ctx.answerCallbackQuery({ text: 'Nothing to revoke' });
+      return;
+    }
+    await ctx.answerCallbackQuery({ text: `Revoking ${list.length}…` });
+    try {
+      await ctx.editMessageText(`⏳ Revoking ${list.length} approval(s)…`);
+    } catch {
+      /* ignore */
+    }
+    try {
+      const { revokeAll } = await import('../chain/revoke.js');
+      const { ok, failed } = await revokeAll(list, async (msg, i, total) => {
+        try {
+          await ctx.editMessageText(`⏳ ${i}/${total}: ${msg}`);
+        } catch {
+          /* ignore */
+        }
+      });
+      clearRevokeSession(s);
+      s.step = 'idle';
+      const lines = [
+        `🔒 Revoke complete: ${ok.length} ok` +
+          (failed.length ? `, ${failed.length} failed` : ''),
+      ];
+      for (const r of ok.slice(0, 12)) {
+        lines.push(
+          `✅ ${r.approval.tokenSymbol}→${r.approval.spenderLabel}: ${r.link}`,
+        );
+      }
+      if (ok.length > 12) lines.push(`… +${ok.length - 12} more`);
+      for (const f of failed.slice(0, 5)) {
+        lines.push(
+          `❌ ${f.approval.tokenSymbol}→${f.approval.spenderLabel}: ${f.error.slice(0, 80)}`,
+        );
+      }
+      await ctx.reply(lines.join('\n'), {
+        link_preview_options: { is_disabled: true },
+      });
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      await ctx.reply(`Revoke-all failed:\n${msg.slice(0, 500)}`);
+    }
+  });
+
+  bot.callbackQuery('revoke:cancel', async (ctx) => {
+    if (!(await requireAuth(ctx))) return;
+    const s = getSession(ctx.from!.id);
+    clearRevokeSession(s);
+    s.step = 'idle';
+    await ctx.answerCallbackQuery({ text: 'Cancelled' });
+    try {
+      await ctx.editMessageText('Revoke cancelled.');
+    } catch {
+      await ctx.reply('Revoke cancelled.');
+    }
+  });
+
+  // ── /bridge (Relay: Robinhood ↔ BSC) ─────────────────────────────────────
+  bot.command('bridge', async (ctx) => {
+    if (!(await requireAuth(ctx))) return;
+    resetFlow(ctx.from!.id);
+    await replyBridgeDirection(ctx);
+  });
+
+  bot.callbackQuery(/^bridge:dir:(\d+):(\d+)$/, async (ctx) => {
+    if (!(await requireAuth(ctx))) return;
+    const from = Number(ctx.match![1]);
+    const to = Number(ctx.match![2]);
+    if (!isSupportedChainId(from) || !isSupportedChainId(to) || from === to) {
+      await ctx.answerCallbackQuery({ text: 'Invalid direction' });
+      return;
+    }
+    const s = getSession(ctx.from!.id);
+    clearBridgeSession(s);
+    s.bridgeFromChain = from;
+    s.bridgeToChain = to;
+    s.step = 'idle';
+    await ctx.answerCallbackQuery({ text: `${CHAINS[from].name} → ${CHAINS[to].name}` });
+    await replyBridgeFromToken(ctx, s);
+  });
+
+  bot.callbackQuery(/^bridge:from:([A-Za-z0-9]+)$/, async (ctx) => {
+    if (!(await requireAuth(ctx))) return;
+    const s = getSession(ctx.from!.id);
+    if (s.bridgeFromChain == null || s.bridgeToChain == null) {
+      await ctx.answerCallbackQuery({ text: 'Start with /bridge' });
+      return;
+    }
+    const sym = ctx.match![1]!;
+    const { isBridgeAssetSymbol } = await import('../chain/relay.js');
+    if (!isBridgeAssetSymbol(s.bridgeFromChain, sym)) {
+      await ctx.answerCallbackQuery({ text: 'Unknown token' });
+      return;
+    }
+    s.bridgeFromSymbol = sym.toUpperCase();
+    s.bridgeToSymbol = undefined;
+    s.bridgeAmount = undefined;
+    s.bridgePreview = undefined;
+    await ctx.answerCallbackQuery({ text: `From ${s.bridgeFromSymbol}` });
+    await replyBridgeToToken(ctx, s);
+  });
+
+  bot.callbackQuery(/^bridge:to:([A-Za-z0-9]+)$/, async (ctx) => {
+    if (!(await requireAuth(ctx))) return;
+    const s = getSession(ctx.from!.id);
+    if (s.bridgeFromChain == null || s.bridgeToChain == null || !s.bridgeFromSymbol) {
+      await ctx.answerCallbackQuery({ text: 'Start with /bridge' });
+      return;
+    }
+    const sym = ctx.match![1]!;
+    const { isBridgeAssetSymbol } = await import('../chain/relay.js');
+    if (!isBridgeAssetSymbol(s.bridgeToChain, sym)) {
+      await ctx.answerCallbackQuery({ text: 'Unknown token' });
+      return;
+    }
+    s.bridgeToSymbol = sym.toUpperCase();
+    s.bridgeAmount = undefined;
+    s.bridgePreview = undefined;
+    await ctx.answerCallbackQuery({ text: `To ${s.bridgeToSymbol}` });
+    await replyBridgeAmount(ctx, s);
+  });
+
+  bot.callbackQuery(/^bridge:amt:(25|50|100)$/, async (ctx) => {
+    if (!(await requireAuth(ctx))) return;
+    const s = getSession(ctx.from!.id);
+    const pct = Number(ctx.match![1]);
+    await ctx.answerCallbackQuery({ text: `${pct}%` });
+    await runBridgeQuote(ctx, s, { mode: 'percent', percent: pct });
+  });
+
+  bot.callbackQuery('bridge:amt:custom', async (ctx) => {
+    if (!(await requireAuth(ctx))) return;
+    const s = getSession(ctx.from!.id);
+    if (!s.bridgeFromSymbol || s.bridgeFromChain == null) {
+      await ctx.answerCallbackQuery({ text: 'Start with /bridge' });
+      return;
+    }
+    s.step = 'await_bridge_amount';
+    await ctx.answerCallbackQuery({ text: 'Type amount' });
+    try {
+      await ctx.editMessageText(
+        `Send amount of ${s.bridgeFromSymbol} to bridge (e.g. 10 or 0.05).\n/cancel to abort.`,
+      );
+    } catch {
+      await ctx.reply(
+        `Send amount of ${s.bridgeFromSymbol} to bridge (e.g. 10 or 0.05).\n/cancel to abort.`,
+      );
+    }
+  });
+
+  bot.callbackQuery('bridge:confirm', async (ctx) => {
+    if (!(await requireAuth(ctx))) return;
+    const s = getSession(ctx.from!.id);
+    if (
+      s.bridgeFromChain == null ||
+      s.bridgeToChain == null ||
+      !s.bridgeFromSymbol ||
+      !s.bridgeToSymbol ||
+      s.bridgeAmount == null
+    ) {
+      await ctx.answerCallbackQuery({ text: 'Session expired — /bridge again' });
+      return;
+    }
+    await ctx.answerCallbackQuery({ text: 'Bridging…' });
+
+    const {
+      previewBridge,
+      executeRelayQuote,
+      formatBridgeResult,
+    } = await import('../chain/relay.js');
+
+    try {
+      await ctx.editMessageText('⏳ Getting fresh quote…');
+    } catch {
+      /* ignore */
+    }
+
+    try {
+      // Re-quote so steps/calldata are fresh
+      const preview = await previewBridge({
+        fromChain: s.bridgeFromChain,
+        toChain: s.bridgeToChain,
+        fromSymbol: s.bridgeFromSymbol,
+        toSymbol: s.bridgeToSymbol,
+        amount: s.bridgeAmount,
+      });
+      s.bridgePreview = preview;
+
+      try {
+        await ctx.editMessageText(
+          `⏳ Bridging ${preview.amountInFormatted} ${preview.from.symbol} → ${preview.to.symbol}…`,
+        );
+      } catch {
+        /* ignore */
+      }
+
+      const result = await executeRelayQuote(preview.quote, async (msg) => {
+        try {
+          await ctx.editMessageText(`⏳ ${msg}`);
+        } catch {
+          /* ignore edit races */
+        }
+      });
+
+      clearBridgeSession(s);
+      s.step = 'idle';
+      await ctx.reply(formatBridgeResult(result, preview), {
+        link_preview_options: { is_disabled: true },
+      });
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      console.error('[bridge failed]', msg);
+      await ctx.reply(`Bridge failed:\n${msg.slice(0, 600)}`);
+    }
+  });
+
+  bot.callbackQuery('bridge:refresh', async (ctx) => {
+    if (!(await requireAuth(ctx))) return;
+    const s = getSession(ctx.from!.id);
+    if (s.bridgeAmount == null) {
+      await ctx.answerCallbackQuery({ text: 'No amount yet' });
+      return;
+    }
+    await ctx.answerCallbackQuery({ text: 'Refreshing quote…' });
+    await runBridgeQuote(ctx, s, { mode: 'raw', amount: s.bridgeAmount });
+  });
+
+  bot.callbackQuery('bridge:cancel', async (ctx) => {
+    if (!(await requireAuth(ctx))) return;
+    const s = getSession(ctx.from!.id);
+    clearBridgeSession(s);
+    s.step = 'idle';
+    await ctx.answerCallbackQuery({ text: 'Cancelled' });
+    try {
+      await ctx.editMessageText('Bridge cancelled.');
+    } catch {
+      await ctx.reply('Bridge cancelled.');
+    }
+  });
+
+  bot.callbackQuery('bridge:back:dir', async (ctx) => {
+    if (!(await requireAuth(ctx))) return;
+    const s = getSession(ctx.from!.id);
+    clearBridgeSession(s);
+    s.step = 'idle';
+    await ctx.answerCallbackQuery();
+    await replyBridgeDirection(ctx, true);
+  });
+
   // Text / CA / percent
   bot.on('message:text', async (ctx) => {
     if (!(await requireAuth(ctx))) return;
@@ -1128,6 +1617,30 @@ export function createBot(): Bot {
       s.step = 'idle';
       await ctx.reply(`Range width set to **${w}%**.`, { parse_mode: 'Markdown' });
       await replySettings(ctx);
+      return;
+    }
+
+    // Custom bridge amount
+    if (s.step === 'await_bridge_amount') {
+      const raw = text.replace(/,/g, '.').replace(/[^\d.eE+-]/g, '');
+      const amt = Number(raw);
+      if (!Number.isFinite(amt) || amt <= 0 || amt > 1_000_000_000) {
+        await ctx.reply('Enter a positive amount (e.g. 10 or 0.05). /cancel to abort.');
+        return;
+      }
+      await runBridgeQuote(ctx, s, { mode: 'fixed', fixedHuman: amt });
+      return;
+    }
+
+    // Custom Relay swap amount
+    if (s.step === 'await_swap_amount') {
+      const raw = text.replace(/,/g, '.').replace(/[^\d.eE+-]/g, '');
+      const amt = Number(raw);
+      if (!Number.isFinite(amt) || amt <= 0 || amt > 1_000_000_000) {
+        await ctx.reply('Enter a positive amount (e.g. 10 or 0.05). /cancel to abort.');
+        return;
+      }
+      await runSwapQuote(ctx, s, { mode: 'fixed', fixedHuman: amt });
       return;
     }
 
@@ -1414,6 +1927,475 @@ async function executeClosePosition(
   } catch (e) {
     const msg = e instanceof Error ? e.message : String(e);
     await ctx.reply(`Close failed:\n${msg.slice(0, 500)}`);
+  }
+}
+
+async function replySwapPairs(
+  ctx: Context,
+  s: UserSession,
+  edit = false,
+): Promise<void> {
+  const chainId = s.swapChainId ?? s.chainId;
+  s.swapChainId = chainId;
+  const { swapPairs, getBridgeableBalance, getBridgeAsset } = await import(
+    '../chain/relay.js'
+  );
+  const { formatUnits } = await import('../chain/tokens.js');
+  const pairs = swapPairs(chainId);
+
+  // Balances for native + stable
+  const balLines: string[] = [];
+  const seen = new Set<string>();
+  for (const p of pairs) {
+    for (const sym of [p.fromSymbol, p.toSymbol]) {
+      if (seen.has(sym)) continue;
+      seen.add(sym);
+      try {
+        const asset = getBridgeAsset(chainId, sym);
+        const bal = await withTimeout(
+          getBridgeableBalance(chainId, asset),
+          10_000,
+          sym,
+        );
+        balLines.push(
+          `  ${sym}: ${formatUnits(bal, asset.decimals, 6)}` +
+            (asset.isNative ? ' (gas reserved)' : ''),
+        );
+      } catch {
+        balLines.push(`  ${sym}: ?`);
+      }
+    }
+  }
+
+  const text =
+    `💱 Swap via Relay · ${CHAINS[chainId].name}\n\n` +
+    `Balances:\n${balLines.join('\n')}\n\n` +
+    `Pick pair (native ↔ stable):`;
+
+  const kb = new InlineKeyboard();
+  for (const p of pairs) {
+    kb.text(p.label, `rswap:pair:${p.fromSymbol}:${p.toSymbol}`).row();
+  }
+  // Chain switcher
+  kb.text(mark(chainId === 4663, 'Robinhood'), 'rswap:chain:4663')
+    .text(mark(chainId === 56, 'BSC'), 'rswap:chain:56')
+    .row()
+    .text('❌ Cancel', 'rswap:cancel');
+
+  if (edit && ctx.callbackQuery?.message) {
+    try {
+      await ctx.editMessageText(text, { reply_markup: kb });
+      return;
+    } catch {
+      /* fall through */
+    }
+  }
+  await ctx.reply(text, { reply_markup: kb });
+}
+
+async function replySwapAmount(ctx: Context, s: UserSession): Promise<void> {
+  const chainId = s.swapChainId!;
+  const { getBridgeAsset, getBridgeableBalance } = await import('../chain/relay.js');
+  const { formatUnits } = await import('../chain/tokens.js');
+  const asset = getBridgeAsset(chainId, s.swapFromSymbol!);
+  let balStr = '?';
+  try {
+    const bal = await withTimeout(getBridgeableBalance(chainId, asset), 10_000, 'bal');
+    balStr = formatUnits(bal, asset.decimals, 6);
+  } catch {
+    /* ok */
+  }
+
+  const text =
+    `💱 ${CHAINS[chainId].name}\n` +
+    `${s.swapFromSymbol} → ${s.swapToSymbol}\n` +
+    `Available: ${balStr} ${s.swapFromSymbol}` +
+    (asset.isNative ? ' (gas reserved)' : '') +
+    `\n\nPick amount:`;
+
+  const kb = new InlineKeyboard()
+    .text('25%', 'rswap:amt:25')
+    .text('50%', 'rswap:amt:50')
+    .text('100%', 'rswap:amt:100')
+    .row()
+    .text('Custom…', 'rswap:amt:custom')
+    .row()
+    .text('← Pairs', `rswap:chain:${chainId}`)
+    .text('❌ Cancel', 'rswap:cancel');
+
+  try {
+    await ctx.editMessageText(text, { reply_markup: kb });
+  } catch {
+    await ctx.reply(text, { reply_markup: kb });
+  }
+}
+
+async function runSwapQuote(
+  ctx: Context,
+  s: UserSession,
+  amountSpec:
+    | { mode: 'percent'; percent: number }
+    | { mode: 'fixed'; fixedHuman: number }
+    | { mode: 'raw'; amount: bigint },
+): Promise<void> {
+  if (s.swapChainId == null || !s.swapFromSymbol || !s.swapToSymbol) {
+    await ctx.reply('Swap session incomplete — start with /swap');
+    return;
+  }
+
+  const {
+    getBridgeAsset,
+    getBridgeableBalance,
+    resolveBridgeAmount,
+    previewSwap,
+    formatSwapPreviewRelay,
+  } = await import('../chain/relay.js');
+
+  try {
+    const fromAsset = getBridgeAsset(s.swapChainId, s.swapFromSymbol);
+    const bal = await getBridgeableBalance(s.swapChainId, fromAsset);
+    let amount: bigint;
+    if (amountSpec.mode === 'raw') {
+      amount = amountSpec.amount;
+    } else if (amountSpec.mode === 'percent') {
+      amount = resolveBridgeAmount(bal, {
+        mode: 'percent',
+        percent: amountSpec.percent,
+        decimals: fromAsset.decimals,
+      });
+    } else {
+      amount = resolveBridgeAmount(bal, {
+        mode: 'fixed',
+        fixedHuman: amountSpec.fixedHuman,
+        decimals: fromAsset.decimals,
+      });
+    }
+
+    s.swapAmount = amount;
+    s.step = 'swap_confirm';
+
+    const statusMsg = await ctx.reply('⏳ Fetching Relay quote…');
+    const preview = await previewSwap({
+      chainId: s.swapChainId,
+      fromSymbol: s.swapFromSymbol,
+      toSymbol: s.swapToSymbol,
+      amount,
+    });
+    s.swapPreview = preview;
+
+    const kb = new InlineKeyboard()
+      .text('✅ Confirm swap', 'rswap:confirm')
+      .text('🔄 Refresh', 'rswap:refresh')
+      .row()
+      .text('← Amount', `rswap:pair:${s.swapFromSymbol}:${s.swapToSymbol}`)
+      .text('❌ Cancel', 'rswap:cancel');
+
+    const text = formatSwapPreviewRelay(preview);
+    try {
+      await ctx.api.editMessageText(ctx.chat!.id, statusMsg.message_id, text, {
+        reply_markup: kb,
+      });
+    } catch {
+      await ctx.reply(text, { reply_markup: kb });
+    }
+  } catch (e) {
+    const msg = e instanceof Error ? e.message : String(e);
+    console.error('[relay swap quote]', msg);
+    await ctx.reply(`Quote failed:\n${msg.slice(0, 500)}`);
+  }
+}
+
+async function replyRevokeMenu(ctx: Context): Promise<void> {
+  const text =
+    `🔒 Revoke approvals\n\n` +
+    `Scans unlimited ERC-20 / Permit2 allowances to Uniswap, Permit2, and Relay.\n` +
+    `Sets allowance to 0 so a compromised contract can't pull tokens.\n\n` +
+    `Pick chains to scan:`;
+  const kb = new InlineKeyboard()
+    .text('Robinhood', 'revoke:scan:4663')
+    .text('BSC', 'revoke:scan:56')
+    .row()
+    .text('Both chains', 'revoke:scan:all')
+    .row()
+    .text('❌ Cancel', 'revoke:cancel');
+  await ctx.reply(text, { reply_markup: kb });
+}
+
+async function runRevokeScan(ctx: Context, chainIds: SupportedChainId[]): Promise<void> {
+  const s = getSession(ctx.from!.id);
+  const names = chainIds.map((id) => CHAINS[id].name).join(' + ');
+  let statusMsg: { message_id: number } | undefined;
+  try {
+    statusMsg = await ctx.reply(`⏳ Scanning approvals on ${names}…`);
+  } catch {
+    /* ignore */
+  }
+
+  try {
+    const { scanApprovalsMulti, formatApprovalsList } = await import(
+      '../chain/revoke.js'
+    );
+    const list = await scanApprovalsMulti(chainIds);
+    s.revokeApprovals = list;
+    s.step = 'revoke_list';
+
+    const text = formatApprovalsList(list);
+    const kb = new InlineKeyboard();
+    if (list.length) {
+      // up to 8 individual buttons, then Revoke all
+      const maxBtns = Math.min(list.length, 8);
+      for (let i = 0; i < maxBtns; i++) {
+        const a = list[i]!;
+        const label = `${i + 1}. ${a.tokenSymbol}→${a.spenderLabel}`.slice(0, 48);
+        kb.text(label, `revoke:one:${i}`);
+        if (i % 2 === 1) kb.row();
+      }
+      if (maxBtns % 2 === 1) kb.row();
+      kb.text(`🚫 Revoke all (${list.length})`, 'revoke:all').row();
+    }
+    kb.text('🔄 Rescan', `revoke:scan:${chainIds.length === 2 ? 'all' : chainIds[0]}`)
+      .text('❌ Cancel', 'revoke:cancel');
+
+    if (statusMsg && ctx.chat) {
+      try {
+        await ctx.api.editMessageText(ctx.chat.id, statusMsg.message_id, text, {
+          reply_markup: kb,
+        });
+        return;
+      } catch {
+        /* fall through */
+      }
+    }
+    await ctx.reply(text, { reply_markup: kb });
+  } catch (e) {
+    const msg = e instanceof Error ? e.message : String(e);
+    await ctx.reply(`Scan failed:\n${msg.slice(0, 500)}`);
+  }
+}
+
+async function replyRevokeList(
+  ctx: Context,
+  list: import('../chain/revoke.js').FoundApproval[],
+): Promise<void> {
+  const { formatApprovalsList } = await import('../chain/revoke.js');
+  const text = formatApprovalsList(list);
+  const kb = new InlineKeyboard();
+  const maxBtns = Math.min(list.length, 8);
+  for (let i = 0; i < maxBtns; i++) {
+    const a = list[i]!;
+    kb.text(
+      `${i + 1}. ${a.tokenSymbol}→${a.spenderLabel}`.slice(0, 48),
+      `revoke:one:${i}`,
+    );
+    if (i % 2 === 1) kb.row();
+  }
+  if (maxBtns % 2 === 1) kb.row();
+  if (list.length) kb.text(`🚫 Revoke all (${list.length})`, 'revoke:all').row();
+  kb.text('❌ Done', 'revoke:cancel');
+  await ctx.reply(text, { reply_markup: kb });
+}
+
+async function replyBridgeDirection(ctx: Context, edit = false): Promise<void> {
+  const text =
+    `🌉 Bridge via Relay\n\n` +
+    `Robinhood (USDG · ETH · WETH) ↔ BSC (USDT · BNB · WBNB)\n` +
+    `Pick direction:`;
+  const kb = new InlineKeyboard()
+    .text('Robinhood → BSC', 'bridge:dir:4663:56')
+    .row()
+    .text('BSC → Robinhood', 'bridge:dir:56:4663')
+    .row()
+    .text('❌ Cancel', 'bridge:cancel');
+  if (edit && ctx.callbackQuery?.message) {
+    try {
+      await ctx.editMessageText(text, { reply_markup: kb });
+      return;
+    } catch {
+      /* fall through */
+    }
+  }
+  await ctx.reply(text, { reply_markup: kb });
+}
+
+async function replyBridgeFromToken(ctx: Context, s: UserSession): Promise<void> {
+  const from = s.bridgeFromChain!;
+  const to = s.bridgeToChain!;
+  const { BRIDGE_ASSETS, getBridgeableBalance } = await import('../chain/relay.js');
+  const { formatUnits } = await import('../chain/tokens.js');
+
+  const lines = [
+    `🌉 ${CHAINS[from].name} → ${CHAINS[to].name}`,
+    ``,
+    `Pick token to send:`,
+  ];
+  const kb = new InlineKeyboard();
+  for (const asset of BRIDGE_ASSETS[from]) {
+    let balStr = '?';
+    try {
+      const bal = await withTimeout(getBridgeableBalance(from, asset), 10_000, asset.symbol);
+      balStr = formatUnits(bal, asset.decimals, 6);
+    } catch {
+      /* ok */
+    }
+    lines.push(`  ${asset.symbol}: ${balStr}`);
+    kb.text(`${asset.symbol}`, `bridge:from:${asset.symbol}`);
+  }
+  kb.row().text('← Back', 'bridge:back:dir').text('❌ Cancel', 'bridge:cancel');
+
+  try {
+    await ctx.editMessageText(lines.join('\n'), { reply_markup: kb });
+  } catch {
+    await ctx.reply(lines.join('\n'), { reply_markup: kb });
+  }
+}
+
+async function replyBridgeToToken(ctx: Context, s: UserSession): Promise<void> {
+  const from = s.bridgeFromChain!;
+  const to = s.bridgeToChain!;
+  const { BRIDGE_ASSETS, suggestedDestSymbol } = await import('../chain/relay.js');
+  const suggested = suggestedDestSymbol(from, s.bridgeFromSymbol!, to);
+
+  const lines = [
+    `🌉 ${CHAINS[from].name} → ${CHAINS[to].name}`,
+    `Send: ${s.bridgeFromSymbol}`,
+    ``,
+    `Receive as (★ suggested same-kind):`,
+  ];
+  const kb = new InlineKeyboard();
+  for (const asset of BRIDGE_ASSETS[to]) {
+    const label =
+      asset.symbol.toUpperCase() === suggested.toUpperCase()
+        ? `★ ${asset.symbol}`
+        : asset.symbol;
+    kb.text(label, `bridge:to:${asset.symbol}`);
+  }
+  kb.row()
+    .text('← From token', `bridge:dir:${from}:${to}`)
+    .text('❌ Cancel', 'bridge:cancel');
+
+  try {
+    await ctx.editMessageText(lines.join('\n'), { reply_markup: kb });
+  } catch {
+    await ctx.reply(lines.join('\n'), { reply_markup: kb });
+  }
+}
+
+async function replyBridgeAmount(ctx: Context, s: UserSession): Promise<void> {
+  const from = s.bridgeFromChain!;
+  const to = s.bridgeToChain!;
+  const { getBridgeAsset, getBridgeableBalance } = await import('../chain/relay.js');
+  const { formatUnits } = await import('../chain/tokens.js');
+  const asset = getBridgeAsset(from, s.bridgeFromSymbol!);
+  let balStr = '?';
+  try {
+    const bal = await withTimeout(getBridgeableBalance(from, asset), 10_000, 'bal');
+    balStr = formatUnits(bal, asset.decimals, 6);
+  } catch {
+    /* ok */
+  }
+
+  const text =
+    `🌉 ${CHAINS[from].name} → ${CHAINS[to].name}\n` +
+    `${s.bridgeFromSymbol} → ${s.bridgeToSymbol}\n` +
+    `Available: ${balStr} ${s.bridgeFromSymbol}` +
+    (asset.isNative ? ' (gas reserved)' : '') +
+    `\n\nPick amount:`;
+
+  const kb = new InlineKeyboard()
+    .text('25%', 'bridge:amt:25')
+    .text('50%', 'bridge:amt:50')
+    .text('100%', 'bridge:amt:100')
+    .row()
+    .text('Custom…', 'bridge:amt:custom')
+    .row()
+    .text('← To token', `bridge:from:${s.bridgeFromSymbol}`)
+    .text('❌ Cancel', 'bridge:cancel');
+
+  try {
+    await ctx.editMessageText(text, { reply_markup: kb });
+  } catch {
+    await ctx.reply(text, { reply_markup: kb });
+  }
+}
+
+async function runBridgeQuote(
+  ctx: Context,
+  s: UserSession,
+  amountSpec:
+    | { mode: 'percent'; percent: number }
+    | { mode: 'fixed'; fixedHuman: number }
+    | { mode: 'raw'; amount: bigint },
+): Promise<void> {
+  if (
+    s.bridgeFromChain == null ||
+    s.bridgeToChain == null ||
+    !s.bridgeFromSymbol ||
+    !s.bridgeToSymbol
+  ) {
+    await ctx.reply('Bridge session incomplete — start with /bridge');
+    return;
+  }
+
+  const {
+    getBridgeAsset,
+    getBridgeableBalance,
+    resolveBridgeAmount,
+    previewBridge,
+    formatBridgePreview,
+  } = await import('../chain/relay.js');
+
+  try {
+    const fromAsset = getBridgeAsset(s.bridgeFromChain, s.bridgeFromSymbol);
+    const bal = await getBridgeableBalance(s.bridgeFromChain, fromAsset);
+    let amount: bigint;
+    if (amountSpec.mode === 'raw') {
+      amount = amountSpec.amount;
+    } else if (amountSpec.mode === 'percent') {
+      amount = resolveBridgeAmount(bal, {
+        mode: 'percent',
+        percent: amountSpec.percent,
+        decimals: fromAsset.decimals,
+      });
+    } else {
+      amount = resolveBridgeAmount(bal, {
+        mode: 'fixed',
+        fixedHuman: amountSpec.fixedHuman,
+        decimals: fromAsset.decimals,
+      });
+    }
+
+    s.bridgeAmount = amount;
+    s.step = 'bridge_confirm';
+
+    const statusMsg = await ctx.reply('⏳ Fetching Relay quote…');
+    const preview = await previewBridge({
+      fromChain: s.bridgeFromChain,
+      toChain: s.bridgeToChain,
+      fromSymbol: s.bridgeFromSymbol,
+      toSymbol: s.bridgeToSymbol,
+      amount,
+    });
+    s.bridgePreview = preview;
+
+    const kb = new InlineKeyboard()
+      .text('✅ Confirm bridge', 'bridge:confirm')
+      .text('🔄 Refresh', 'bridge:refresh')
+      .row()
+      .text('← Amount', `bridge:to:${s.bridgeToSymbol}`)
+      .text('❌ Cancel', 'bridge:cancel');
+
+    const text = formatBridgePreview(preview);
+    try {
+      await ctx.api.editMessageText(ctx.chat!.id, statusMsg.message_id, text, {
+        reply_markup: kb,
+      });
+    } catch {
+      await ctx.reply(text, { reply_markup: kb });
+    }
+  } catch (e) {
+    const msg = e instanceof Error ? e.message : String(e);
+    console.error('[bridge quote]', msg);
+    await ctx.reply(`Quote failed:\n${msg.slice(0, 500)}`);
   }
 }
 

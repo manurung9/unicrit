@@ -2,6 +2,8 @@ import type { Address } from 'viem';
 import type { SupportedChainId } from '../config.js';
 import type { ListedPool } from '../chain/pools.js';
 import { getUserPrefs, type DepositMode, type SizeMode } from '../db/index.js';
+import type { BridgePreview } from '../chain/relay.js';
+import type { FoundApproval } from '../chain/revoke.js';
 
 export type FlowStep =
   | 'idle'
@@ -16,7 +18,12 @@ export type FlowStep =
   | 'await_settings_tp'
   | 'await_settings_sl'
   | 'confirm_mint'
-  | 'pick_close';
+  | 'pick_close'
+  | 'await_bridge_amount'
+  | 'bridge_confirm'
+  | 'await_swap_amount'
+  | 'swap_confirm'
+  | 'revoke_list';
 
 export type UserSession = {
   chainId: SupportedChainId;
@@ -34,6 +41,21 @@ export type UserSession = {
   closeTokenIds?: string[];
   /** /tokens list for swap buttons */
   walletTokens?: { address: Address; symbol: string }[];
+  /** /bridge flow */
+  bridgeFromChain?: SupportedChainId;
+  bridgeToChain?: SupportedChainId;
+  bridgeFromSymbol?: string;
+  bridgeToSymbol?: string;
+  bridgeAmount?: bigint;
+  bridgePreview?: BridgePreview;
+  /** /swap (Relay same-chain native↔stable) */
+  swapChainId?: SupportedChainId;
+  swapFromSymbol?: string;
+  swapToSymbol?: string;
+  swapAmount?: bigint;
+  swapPreview?: BridgePreview;
+  /** /revoke scanned approvals */
+  revokeApprovals?: FoundApproval[];
 };
 
 const sessions = new Map<number, UserSession>();
@@ -69,7 +91,29 @@ export function syncSessionFromPrefs(userId: number): UserSession {
   return s;
 }
 
-/** Reset mint/close flow; keep persistent prefs. */
+/** Clear bridge-only session fields. */
+export function clearBridgeSession(s: UserSession): void {
+  s.bridgeFromChain = undefined;
+  s.bridgeToChain = undefined;
+  s.bridgeFromSymbol = undefined;
+  s.bridgeToSymbol = undefined;
+  s.bridgeAmount = undefined;
+  s.bridgePreview = undefined;
+}
+
+export function clearSwapSession(s: UserSession): void {
+  s.swapChainId = undefined;
+  s.swapFromSymbol = undefined;
+  s.swapToSymbol = undefined;
+  s.swapAmount = undefined;
+  s.swapPreview = undefined;
+}
+
+export function clearRevokeSession(s: UserSession): void {
+  s.revokeApprovals = undefined;
+}
+
+/** Reset mint/close/bridge/swap/revoke flow; keep persistent prefs. */
 export function resetFlow(userId: number): void {
   const s = getSession(userId);
   const { chainId, widthPercent, balancePercent, sizeMode, fixedAmountHuman, depositMode } = s;
@@ -80,6 +124,9 @@ export function resetFlow(userId: number): void {
   s.depositToken = undefined;
   s.depositSymbol = undefined;
   s.closeTokenIds = undefined;
+  clearBridgeSession(s);
+  clearSwapSession(s);
+  clearRevokeSession(s);
   s.chainId = chainId;
   s.widthPercent = widthPercent;
   s.balancePercent = balancePercent;
