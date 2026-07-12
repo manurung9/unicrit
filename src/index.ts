@@ -31,6 +31,8 @@ async function main() {
       { command: 'settings', description: 'Chain, width, amount, auto-swaps, TP/SL' },
       { command: 'wallet', description: 'Hot wallet balances' },
       { command: 'bridge', description: 'Bridge RH ↔ BSC via Relay' },
+      { command: 'swap', description: 'Swap native ↔ stable via Relay' },
+      { command: 'revoke', description: 'Revoke unlimited token approvals' },
       { command: 'list', description: 'Open LP positions + close' },
       { command: 'close', description: 'Close a position' },
       { command: 'tokens', description: 'Extra tokens · swap to native' },

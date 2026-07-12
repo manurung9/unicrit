@@ -3,6 +3,7 @@ import type { RangePreset, SupportedChainId } from '../config.js';
 import type { ListedPool } from '../chain/pools.js';
 import { getUserPrefs, type DepositMode, type SizeMode } from '../db/index.js';
 import type { BridgePreview } from '../chain/relay.js';
+import type { FoundApproval } from '../chain/revoke.js';
 
 export type FlowStep =
   | 'idle'
@@ -18,7 +19,10 @@ export type FlowStep =
   | 'confirm_mint'
   | 'pick_close'
   | 'await_bridge_amount'
-  | 'bridge_confirm';
+  | 'bridge_confirm'
+  | 'await_swap_amount'
+  | 'swap_confirm'
+  | 'revoke_list';
 
 export type UserSession = {
   chainId: SupportedChainId;
@@ -43,6 +47,14 @@ export type UserSession = {
   bridgeToSymbol?: string;
   bridgeAmount?: bigint;
   bridgePreview?: BridgePreview;
+  /** /swap (Relay same-chain native↔stable) */
+  swapChainId?: SupportedChainId;
+  swapFromSymbol?: string;
+  swapToSymbol?: string;
+  swapAmount?: bigint;
+  swapPreview?: BridgePreview;
+  /** /revoke scanned approvals */
+  revokeApprovals?: FoundApproval[];
 };
 
 const sessions = new Map<number, UserSession>();
@@ -88,7 +100,19 @@ export function clearBridgeSession(s: UserSession): void {
   s.bridgePreview = undefined;
 }
 
-/** Reset mint/close/bridge flow; keep persistent prefs. */
+export function clearSwapSession(s: UserSession): void {
+  s.swapChainId = undefined;
+  s.swapFromSymbol = undefined;
+  s.swapToSymbol = undefined;
+  s.swapAmount = undefined;
+  s.swapPreview = undefined;
+}
+
+export function clearRevokeSession(s: UserSession): void {
+  s.revokeApprovals = undefined;
+}
+
+/** Reset mint/close/bridge/swap/revoke flow; keep persistent prefs. */
 export function resetFlow(userId: number): void {
   const s = getSession(userId);
   const { chainId, widthPercent, balancePercent, sizeMode, fixedAmountHuman, depositMode } = s;
@@ -100,6 +124,8 @@ export function resetFlow(userId: number): void {
   s.depositSymbol = undefined;
   s.closeTokenIds = undefined;
   clearBridgeSession(s);
+  clearSwapSession(s);
+  clearRevokeSession(s);
   s.chainId = chainId;
   s.widthPercent = widthPercent;
   s.balancePercent = balancePercent;

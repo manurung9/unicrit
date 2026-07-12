@@ -1,5 +1,5 @@
 /**
- * Relay Protocol client — quote + execute cross-chain bridges.
+ * Relay Protocol client — quote + execute bridges and same-chain swaps.
  * API: https://docs.relay.link/references/api/get-quote-v2
  */
 import {
@@ -114,6 +114,32 @@ export function isBridgeAssetSymbol(chainId: SupportedChainId, symbol: string): 
   return BRIDGE_ASSETS[chainId].some(
     (x) => x.symbol.toUpperCase() === symbol.toUpperCase(),
   );
+}
+
+/** Same-chain swap pairs: native ↔ primary stable (also wrapped variants). */
+export type SwapPair = {
+  fromSymbol: string;
+  toSymbol: string;
+  /** short button label */
+  label: string;
+};
+
+export function swapPairs(chainId: SupportedChainId): SwapPair[] {
+  const c = CHAINS[chainId];
+  const native = c.nativeSymbol; // ETH | BNB
+  const wrapped = c.wrappedSymbol; // WETH | WBNB
+  // Primary stable per chain (matches depositAssets priority)
+  const stable = chainId === 4663 ? 'USDG' : 'USDT';
+  return [
+    { fromSymbol: native, toSymbol: stable, label: `${native} → ${stable}` },
+    { fromSymbol: stable, toSymbol: native, label: `${stable} → ${native}` },
+    { fromSymbol: wrapped, toSymbol: stable, label: `${wrapped} → ${stable}` },
+    { fromSymbol: stable, toSymbol: wrapped, label: `${stable} → ${wrapped}` },
+  ];
+}
+
+export function isSwapAssetSymbol(chainId: SupportedChainId, symbol: string): boolean {
+  return isBridgeAssetSymbol(chainId, symbol);
 }
 
 // ── Quote types (subset of Relay quote/v2) ──────────────────────────────────
@@ -635,16 +661,17 @@ export type BridgePreview = {
   rate?: string;
 };
 
-export async function previewBridge(params: {
+/**
+ * Quote a Relay trade: cross-chain bridge or same-chain swap.
+ * Pass equal chain ids for native↔stable (and wrapped) swaps.
+ */
+export async function previewRelayTrade(params: {
   fromChain: SupportedChainId;
   toChain: SupportedChainId;
   fromSymbol: string;
   toSymbol: string;
   amount: bigint;
 }): Promise<BridgePreview> {
-  if (params.fromChain === params.toChain) {
-    throw new Error('Origin and destination must differ');
-  }
   if (params.amount <= 0n) throw new Error('Amount must be > 0');
 
   const from = getBridgeAsset(params.fromChain, params.fromSymbol);
@@ -659,7 +686,7 @@ export async function previewBridge(params: {
     );
   }
 
-  // Native gas check when depositing ERC-20 (need gas for approve+deposit)
+  // Native gas check when spending ERC-20 (need gas for approve+swap/deposit)
   if (!from.isNative) {
     const native = await getNativeBalance(params.fromChain);
     if (native < GAS_RESERVE_WEI[params.fromChain] / 2n) {
@@ -706,6 +733,39 @@ export async function previewBridge(params: {
   };
 }
 
+/** Cross-chain bridge only (rejects same-chain). */
+export async function previewBridge(params: {
+  fromChain: SupportedChainId;
+  toChain: SupportedChainId;
+  fromSymbol: string;
+  toSymbol: string;
+  amount: bigint;
+}): Promise<BridgePreview> {
+  if (params.fromChain === params.toChain) {
+    throw new Error('Origin and destination must differ — use /swap for same-chain');
+  }
+  return previewRelayTrade(params);
+}
+
+/** Same-chain native/stable swap via Relay. */
+export async function previewSwap(params: {
+  chainId: SupportedChainId;
+  fromSymbol: string;
+  toSymbol: string;
+  amount: bigint;
+}): Promise<BridgePreview> {
+  if (params.fromSymbol.toUpperCase() === params.toSymbol.toUpperCase()) {
+    throw new Error('From and to tokens must differ');
+  }
+  return previewRelayTrade({
+    fromChain: params.chainId,
+    toChain: params.chainId,
+    fromSymbol: params.fromSymbol,
+    toSymbol: params.toSymbol,
+    amount: params.amount,
+  });
+}
+
 function formatUsdMoney(raw: string | undefined, digits = 2): string | undefined {
   if (raw == null || raw === '') return undefined;
   const n = Number(raw);
@@ -723,12 +783,10 @@ function formatPriceImpact(percent: string | undefined): string | undefined {
   return `${sign}${n.toFixed(2)}%`;
 }
 
-export function formatBridgePreview(p: BridgePreview): string {
-  const fromName = CHAINS[p.fromChain].name;
-  const toName = CHAINS[p.toChain].name;
+function formatRelayQuoteLines(p: BridgePreview, title: string, routeLine: string): string {
   const lines = [
-    `🌉 Bridge via Relay`,
-    `${fromName} → ${toName}`,
+    title,
+    routeLine,
     ``,
     `Send: ${p.amountInFormatted} ${p.from.symbol}`,
     `Recv: ~${p.amountOutFormatted} ${p.to.symbol}` +
@@ -756,10 +814,31 @@ export function formatBridgePreview(p: BridgePreview): string {
   return lines.join('\n');
 }
 
-export function formatBridgeResult(r: BridgeExecuteResult, p: BridgePreview): string {
-  const lines = [
-    `✅ Bridged ${p.amountInFormatted} ${p.from.symbol} → ~${p.amountOutFormatted} ${p.to.symbol}`,
+export function formatBridgePreview(p: BridgePreview): string {
+  return formatRelayQuoteLines(
+    p,
+    `🌉 Bridge via Relay`,
     `${CHAINS[p.fromChain].name} → ${CHAINS[p.toChain].name}`,
+  );
+}
+
+export function formatSwapPreviewRelay(p: BridgePreview): string {
+  return formatRelayQuoteLines(
+    p,
+    `💱 Swap via Relay`,
+    `${CHAINS[p.fromChain].name} · ${p.from.symbol} → ${p.to.symbol}`,
+  );
+}
+
+export function formatBridgeResult(r: BridgeExecuteResult, p: BridgePreview): string {
+  const same = p.fromChain === p.toChain;
+  const lines = [
+    same
+      ? `✅ Swapped ${p.amountInFormatted} ${p.from.symbol} → ~${p.amountOutFormatted} ${p.to.symbol}`
+      : `✅ Bridged ${p.amountInFormatted} ${p.from.symbol} → ~${p.amountOutFormatted} ${p.to.symbol}`,
+    same
+      ? `${CHAINS[p.fromChain].name}`
+      : `${CHAINS[p.fromChain].name} → ${CHAINS[p.toChain].name}`,
   ];
   for (const tx of r.originTxs) {
     lines.push(`Origin tx: ${tx.link}`);
@@ -777,3 +856,5 @@ export function formatBridgeResult(r: BridgeExecuteResult, p: BridgePreview): st
   if (r.requestId) lines.push(`Request: ${r.requestId.slice(0, 18)}…`);
   return lines.join('\n');
 }
+
+export const formatSwapResult = formatBridgeResult;

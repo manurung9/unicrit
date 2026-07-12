@@ -17,6 +17,8 @@ Paste a token CA → confirm → mint. Manage positions, close LP, and swap left
 | **PnL** | Deposit / withdrawal ledger + live mark (DexScreener) |
 | **Tokens** | List non-core ERC-20s (Alchemy) · swap → ETH via SwapRouter02 |
 | **Bridge** | Robinhood ↔ BSC via [Relay](https://relay.link) (USDG/ETH/WETH ↔ USDT/BNB/WBNB) |
+| **Swap** | `/swap` same-chain native ↔ stable via Relay (ETH↔USDG · BNB↔USDT) |
+| **Revoke** | `/revoke` zeros unlimited ERC-20/Permit2 allowances (Uniswap · Permit2 · Relay) |
 
 ## Stack
 
@@ -83,6 +85,8 @@ This bot is **custodial** (one hot wallet). Only add trusted Telegram user ids.
 | `/settings` | Chain, width %, amount %, deposit mode (inline, persistent) |
 | `/wallet` | Hot wallet balances |
 | `/bridge` | Bridge Robinhood ↔ BSC (Relay) |
+| `/swap` | Same-chain native ↔ stable (Relay) |
+| `/revoke` | Scan & revoke unlimited token approvals |
 | `/list` | Positions + **Close** buttons |
 | `/close` | Close menu |
 | `/tokens` | Non-core tokens · swap → native |
