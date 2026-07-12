@@ -286,7 +286,11 @@ export function createBot(): Bot {
     setUserPrefs(ctx.from!.id, { closeSwapTarget: target });
     syncSessionFromPrefs(ctx.from!.id);
     const label =
-      target === 'off' ? 'OFF' : target === 'eth' ? `→${CHAINS[getUserPrefs(ctx.from!.id).chainId].nativeSymbol}` : '→USDG';
+      target === 'off'
+        ? 'OFF'
+        : target === 'eth'
+          ? `→${CHAINS[getUserPrefs(ctx.from!.id).chainId].nativeSymbol}`
+          : `→${getUserPrefs(ctx.from!.id).chainId === 4663 ? 'USDG' : 'USDT'}`;
     await ctx.answerCallbackQuery({ text: `Close auto-swap ${label}` });
     await replySettings(ctx, true);
   });
@@ -350,12 +354,14 @@ export function createBot(): Bot {
         ? 'OFF'
         : p.closeSwapTarget === 'eth'
           ? `→${CHAINS[p.chainId].nativeSymbol}`
-          : '→USDG';
+          : p.chainId === 4663
+            ? '→USDG'
+            : '→USDT';
     try {
       await ctx.editMessageText(
         `Settings saved.\n` +
           `${CHAINS[p.chainId].name} · width ${p.widthPercent}% · size ${formatSizePref(p)} · deposit ${p.depositMode}\n` +
-          `Close auto-swap: ${closeL} · Mint ETH→stable: ${p.autoSwapEthToStable ? 'ON' : 'OFF'}\n` +
+          `Close auto-swap: ${closeL} · Mint native→stable: ${p.autoSwapEthToStable ? 'ON' : 'OFF'}\n` +
           `TP/SL: ${p.tpSlEnabled ? 'ON' : 'OFF'} (TP +${p.tpPercent}% / SL -${p.slPercent}%)\n\n` +
           `Paste a token CA to mint.`,
       );
@@ -793,9 +799,9 @@ export function createBot(): Bot {
       const meta0 = await getTokenMeta(s.chainId, result.token0);
       const meta1 = await getTokenMeta(s.chainId, result.token1);
       const name =
-        !['WETH', 'WBNB', 'USDC', 'USDG'].includes(meta0.symbol.toUpperCase())
+        !['WETH', 'WBNB', 'USDC', 'USDG', 'USDT'].includes(meta0.symbol.toUpperCase())
           ? meta0.symbol
-          : !['WETH', 'WBNB', 'USDC', 'USDG'].includes(meta1.symbol.toUpperCase())
+          : !['WETH', 'WBNB', 'USDC', 'USDG', 'USDT'].includes(meta1.symbol.toUpperCase())
             ? meta1.symbol
             : `${meta0.symbol}/${meta1.symbol}`;
       setPositionLabel(s.chainId, result.tokenId.toString(), name);
@@ -998,6 +1004,7 @@ export function createBot(): Bot {
       // Always track wrapped + stables; position pair filled after we know tokens
       await snapAddr(CHAINS[s.chainId].wrapped);
       if (CHAINS[s.chainId].usdg) await snapAddr(CHAINS[s.chainId].usdg!);
+      if (CHAINS[s.chainId].usdt) await snapAddr(CHAINS[s.chainId].usdt!);
       if (CHAINS[s.chainId].usdc) await snapAddr(CHAINS[s.chainId].usdc!);
 
       // Best-effort: also snap position tokens if still readable pre-close
@@ -1071,7 +1078,13 @@ export function createBot(): Bot {
       if (prefs.closeSwapTarget !== 'off') {
         const mode = prefs.closeSwapTarget === 'usdg' ? 'usdg' : 'eth';
         const dest =
-          mode === 'eth' ? CHAINS[s.chainId].nativeSymbol : s.chainId === 4663 ? 'USDG' : 'USDC';
+          mode === 'eth'
+            ? CHAINS[s.chainId].nativeSymbol
+            : s.chainId === 4663
+              ? 'USDG'
+              : CHAINS[s.chainId].usdt
+                ? 'USDT'
+                : 'USDC';
         try {
           await ctx.reply(
             `🔄 Auto-swapping position proceeds → ${dest}…\n_(only this close, not full wallet)_`,
@@ -1361,7 +1374,8 @@ async function formatSizeLineWithUsd(
   const chainId = prefs.chainId;
   const c = CHAINS[chainId];
   const amt = prefs.fixedAmountHuman;
-  const stableName = chainId === 4663 ? 'USDG' : 'USDC';
+  const stableName =
+    chainId === 4663 ? 'USDG' : c.usdt ? 'USDT' : c.usdc ? 'USDC' : 'stable';
   const wrappedSym = c.wrappedSymbol;
 
   try {
@@ -1392,17 +1406,22 @@ async function replySettings(ctx: Context, edit = false): Promise<void> {
       ? CHAINS[prefs.chainId].wrappedSymbol
       : prefs.depositMode === 'stable'
         ? prefs.chainId === 4663
-          ? 'USDG/USDC'
-          : 'USDC'
+          ? 'USDG'
+          : 'USDT/USDC'
         : 'Auto';
 
   const native = CHAINS[prefs.chainId].nativeSymbol;
-  const stableName = prefs.chainId === 4663 ? 'USDG' : 'USDC';
+  const stableName =
+    prefs.chainId === 4663
+      ? 'USDG'
+      : CHAINS[prefs.chainId].usdt
+        ? 'USDT'
+        : 'USDC';
   const closeLabel =
     prefs.closeSwapTarget === 'off'
       ? 'OFF'
       : prefs.closeSwapTarget === 'eth'
-        ? `→${native} (meme+USDG)`
+        ? `→${native} (meme+stable)`
         : `→${stableName} (meme)`;
   const sizeLine = await formatSizeLineWithUsd(prefs);
   const text =
@@ -1411,7 +1430,7 @@ async function replySettings(ctx: Context, edit = false): Promise<void> {
     `Range width: ${prefs.widthPercent}%\n` +
     `Size: ${sizeLine}\n` +
     `  (% of balance OR fixed deposit-token amount)\n` +
-    `  e.g. 0.1 WETH · ~$X  or  50 USDG · ~$50\n` +
+    `  e.g. 0.1 WETH · ~$X  or  50 USDG/USDT · ~$50\n` +
     `  Custom: tap Custom% / Custom fix, then type a number\n` +
     `Deposit: ${depLabel}\n` +
     `Close auto-swap: ${closeLabel}\n` +
@@ -1574,9 +1593,9 @@ async function handleList(ctx: Context, edit = false): Promise<void> {
     kb.text('🔄 Refresh', 'list:refresh').row();
     for (const p of positions.slice(0, 15)) {
       const name =
-        !['WETH', 'WBNB', 'USDC', 'USDG'].includes(p.symbol0.toUpperCase())
+        !['WETH', 'WBNB', 'USDC', 'USDG', 'USDT'].includes(p.symbol0.toUpperCase())
           ? p.symbol0
-          : !['WETH', 'WBNB', 'USDC', 'USDG'].includes(p.symbol1.toUpperCase())
+          : !['WETH', 'WBNB', 'USDC', 'USDG', 'USDT'].includes(p.symbol1.toUpperCase())
             ? p.symbol1
             : `#${p.tokenId}`;
       const ver = p.protocol === 'v4' ? 'v4' : 'v3';
@@ -1621,7 +1640,7 @@ async function handleList(ctx: Context, edit = false): Promise<void> {
 async function handleTokens(ctx: Context): Promise<void> {
   const s = syncSessionFromPrefs(ctx.from!.id);
   await ctx.reply(
-    `Scanning non-${CHAINS[s.chainId].nativeSymbol}/WETH/USDG tokens on ${CHAINS[s.chainId].name}…`,
+    `Scanning non-${CHAINS[s.chainId].nativeSymbol}/WETH/stable tokens on ${CHAINS[s.chainId].name}…`,
   );
   try {
     const { listNonCoreTokens, formatTokenLine } = await import('../chain/tokenBalances.js');
@@ -1629,7 +1648,7 @@ async function handleTokens(ctx: Context): Promise<void> {
     if (!tokens.length) {
       await ctx.reply(
         `No extra ERC-20 balances found (or RPC can't enumerate tokens).\n` +
-          `Alchemy RPC is required for discovery. Core: ETH/WETH/USDG/USDC hidden.`,
+          `Alchemy RPC is required for discovery. Core: native/WETH/stables hidden.`,
       );
       return;
     }

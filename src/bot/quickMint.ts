@@ -31,7 +31,8 @@ export function pickDepositAsset(
     (a) => a.address.toLowerCase() === CHAINS[chainId].wrapped.toLowerCase(),
   );
   const stable = assets.find(
-    (a) => (a.symbol === 'USDG' || a.symbol === 'USDC') && inPool(a.address),
+    (a) =>
+      (a.symbol === 'USDG' || a.symbol === 'USDT' || a.symbol === 'USDC') && inPool(a.address),
   );
   const wrappedIn = wrappedAsset && inPool(wrappedAsset.address) ? wrappedAsset : null;
 
@@ -71,7 +72,7 @@ export async function buildQuickMintConfirm(
   const dep = pickDepositAsset(s.chainId, pool, s.depositMode ?? 'auto');
   if (!dep) {
     throw new Error(
-      `No deposit asset (WETH/USDG/USDC) in top pool ${pool.poolAddress}. Change deposit mode in /settings.`,
+      `No deposit asset (WETH/USDG/USDT/USDC) in top pool ${pool.poolAddress}. Change deposit mode in /settings.`,
     );
   }
 

@@ -1222,28 +1222,60 @@ export function decodeV4PositionInfo(info: bigint): {
   };
 }
 
+/** Parallel ownerOf checks (batched) — filter to ids still owned by wallet. */
+async function filterOwnedTokenIds(
+  chainId: SupportedChainId,
+  posm: Address,
+  ownerLc: string,
+  idStrs: Iterable<string>,
+): Promise<bigint[]> {
+  const client = getPublicClient(chainId);
+  const list = [...idStrs];
+  const owned: bigint[] = [];
+  const batch = 15;
+  for (let i = 0; i < list.length; i += batch) {
+    const slice = list.slice(i, i + batch);
+    const results = await Promise.all(
+      slice.map(async (idStr) => {
+        try {
+          const id = BigInt(idStr);
+          const o = await client.readContract({
+            address: posm,
+            abi: v4PositionManagerAbi,
+            functionName: 'ownerOf',
+            args: [id],
+          });
+          return (o as string).toLowerCase() === ownerLc ? id : null;
+        } catch {
+          return null;
+        }
+      }),
+    );
+    for (const id of results) {
+      if (id != null) owned.push(id);
+    }
+  }
+  return owned;
+}
+
 /**
- * Discover v4 PositionManager NFTs for the hot wallet.
+ * Discover v4 PositionManager NFTs for the hot wallet (fast path).
  *
- * POSM is ERC-721 but NOT enumerable (no tokenOfOwnerByIndex).
- * Alchemy `alchemy_getNFTs` also fails on Robinhood (network UNRECOGNIZED).
+ * POSM is not ERC721Enumerable. Heavy getLogs/reverse-scan made /list hang on BSC.
  *
- * Strategy:
- * 1) ledger token ids (open + closed — re-check owner)
- * 2) Transfer logs to owner (works on eth_getLogs RPCs)
- * 3) if balanceOf still short: reverse-scan nextTokenId with ownerOf
+ * Order:
+ * 1) balanceOf — if 0, only verify open ledger ids and return
+ * 2) open (+ recent closed) ledger ids
+ * 3) Alchemy getNFTsForOwner when available (optional)
+ * 4) short reverse-scan only if still short of balanceOf (≤80 ids)
  */
 async function discoverV4TokenIds(chainId: SupportedChainId): Promise<bigint[]> {
+  const t0 = Date.now();
   const owner = getHotWalletAddress();
   const posm = CHAINS[chainId].v4PositionManager;
   const ids = new Set<string>();
   const client = getPublicClient(chainId);
   const ownerLc = owner.toLowerCase();
-
-  // 1) All ledger ids (mint path records these; closed may still be open on-chain)
-  for (const id of listTrackedTokenIds(chainId, 'all')) {
-    ids.add(id);
-  }
 
   let bal = 0n;
   try {
@@ -1257,94 +1289,98 @@ async function discoverV4TokenIds(chainId: SupportedChainId): Promise<bigint[]> 
     console.warn('[v4] balanceOf failed', e instanceof Error ? e.message : e);
   }
 
-  // 2) Transfer logs → this wallet (primary discovery when not Alchemy-enumerable)
-  if (bal > 0n || ids.size === 0) {
-    try {
-      const transferEvent = {
-        type: 'event',
-        name: 'Transfer',
-        inputs: [
-          { name: 'from', type: 'address', indexed: true },
-          { name: 'to', type: 'address', indexed: true },
-          { name: 'tokenId', type: 'uint256', indexed: true },
-        ],
-      } as const;
-
-      // Chunk from recent history backward so large chains don't blow the RPC
-      const latest = await client.getBlockNumber();
-      const chunk = 40_000n;
-      const maxChunks = 8; // ~320k blocks
-      for (let i = 0; i < maxChunks; i++) {
-        const toBlock = latest - chunk * BigInt(i);
-        if (toBlock < 0n) break;
-        const fromBlock = toBlock >= chunk - 1n ? toBlock - chunk + 1n : 0n;
-        try {
-          const logs = await client.getLogs({
-            address: posm,
-            event: transferEvent,
-            args: { to: owner },
-            fromBlock,
-            toBlock,
-          });
-          for (const log of logs) {
-            const tid = log.args.tokenId;
-            if (tid != null) ids.add(tid.toString());
-          }
-        } catch (e) {
-          console.warn(
-            `[v4] getLogs chunk ${fromBlock}-${toBlock}`,
-            e instanceof Error ? e.message.slice(0, 120) : e,
-          );
-        }
-        if (fromBlock === 0n) break;
-        // Early exit if we already have enough candidates (≥ balance)
-        if (bal > 0n && BigInt(ids.size) >= bal + 5n) break;
-      }
-    } catch (e) {
-      console.warn('[v4] Transfer log discover failed', e instanceof Error ? e.message : e);
+  // Ledger: prefer open; include closed only if we may still hold NFTs (bal > 0)
+  for (const id of listTrackedTokenIds(chainId, 'open')) {
+    ids.add(id);
+  }
+  if (bal > 0n) {
+    for (const id of listTrackedTokenIds(chainId, 'closed')) {
+      ids.add(id);
     }
   }
 
-  // 3) Alchemy NFT API (works on mainnet/BSC Alchemy; not Robinhood)
+  // Fast path: no v4 NFTs — skip Alchemy/logs/scan entirely
+  if (bal === 0n) {
+    const owned = ids.size
+      ? await filterOwnedTokenIds(chainId, posm, ownerLc, ids)
+      : [];
+    console.log(
+      `[v4] discover chain=${chainId} balanceOf=0 candidates=${ids.size} owned=${owned.length} ${Date.now() - t0}ms`,
+    );
+    return owned;
+  }
+
+  // Alchemy: getAssetTransfers (erc721) — getNFTs often unsupported on BSC
   const rpc = config.rpc[chainId];
   if (rpc.includes('alchemy.com') || rpc.includes('g.alchemy.com')) {
     try {
-      const res = await fetch(rpc, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({
-          jsonrpc: '2.0',
-          id: 1,
-          method: 'alchemy_getNFTs',
-          params: [
-            {
-              owner,
-              contractAddresses: [posm],
-              withMetadata: false,
-            },
-          ],
-        }),
-      });
-      const j = (await res.json()) as {
-        result?: { ownedNfts?: { id?: { tokenId?: string }; tokenId?: string }[] };
-        error?: { message?: string };
-      };
-      if (j.error?.message) {
-        // Robinhood: "Specified network [UNRECOGNIZED] not found"
-        console.warn('[v4] alchemy_getNFTs', j.error.message.slice(0, 100));
-      }
-      for (const nft of j.result?.ownedNfts ?? []) {
-        const raw = nft.id?.tokenId ?? nft.tokenId;
-        if (raw) ids.add(BigInt(raw).toString());
+      // Page transfers TO this wallet for POSM (inbound mints/transfers)
+      let pageKey: string | undefined;
+      for (let page = 0; page < 5; page++) {
+        const params: Record<string, unknown> = {
+          fromBlock: '0x0',
+          toBlock: 'latest',
+          toAddress: owner,
+          contractAddresses: [posm],
+          category: ['erc721'],
+          withMetadata: false,
+          excludeZeroValue: false,
+          maxCount: '0x3e8', // 1000
+        };
+        if (pageKey) params.pageKey = pageKey;
+        const res = await fetch(rpc, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            jsonrpc: '2.0',
+            id: 1,
+            method: 'alchemy_getAssetTransfers',
+            params: [params],
+          }),
+          signal: AbortSignal.timeout(8_000),
+        });
+        const j = (await res.json()) as {
+          result?: {
+            transfers?: { tokenId?: string; erc721TokenId?: string }[];
+            pageKey?: string;
+          };
+          error?: { message?: string };
+        };
+        if (j.error?.message) {
+          console.warn('[v4] alchemy_getAssetTransfers', j.error.message.slice(0, 120));
+          break;
+        }
+        for (const tr of j.result?.transfers ?? []) {
+          const raw = tr.tokenId ?? tr.erc721TokenId;
+          if (raw) {
+            try {
+              ids.add(BigInt(raw).toString());
+            } catch {
+              /* hex tokenId */
+              try {
+                ids.add(BigInt(raw.startsWith('0x') ? raw : `0x${raw}`).toString());
+              } catch {
+                /* skip */
+              }
+            }
+          }
+        }
+        pageKey = j.result?.pageKey;
+        if (!pageKey) break;
       }
     } catch (e) {
-      console.warn('[v4] alchemy NFT discover failed', e instanceof Error ? e.message : e);
+      console.warn(
+        '[v4] alchemy transfers failed',
+        e instanceof Error ? e.message.slice(0, 80) : e,
+      );
     }
   }
 
-  // 4) Reverse-scan nextTokenId if still short of balanceOf
-  if (bal > 0n) {
-    // Count how many candidates we can already prove owned after verify — do after scan if needed
+  // Verify current candidates before any reverse scan
+  let owned = await filterOwnedTokenIds(chainId, posm, ownerLc, ids);
+
+  // Short reverse-scan only if still missing (no multi-minute 3k scan)
+  if (BigInt(owned.length) < bal) {
     let nextId = 0n;
     try {
       nextId = (await client.readContract({
@@ -1356,69 +1392,30 @@ async function discoverV4TokenIds(chainId: SupportedChainId): Promise<bigint[]> 
       nextId = 0n;
     }
     if (nextId > 1n) {
-      // Pre-count owned among candidates
-      let knownOwned = 0;
-      for (const idStr of ids) {
-        try {
-          const o = await client.readContract({
-            address: posm,
-            abi: v4PositionManagerAbi,
-            functionName: 'ownerOf',
-            args: [BigInt(idStr)],
-          });
-          if ((o as string).toLowerCase() === ownerLc) knownOwned++;
-        } catch {
-          /* */
+      const maxScan = 80n; // ~80 RPCs worst case, batched
+      const toCheck: string[] = [];
+      let scanned = 0n;
+      for (let id = nextId - 1n; id > 0n && scanned < maxScan; id--, scanned++) {
+        const s = id.toString();
+        if (!ids.has(s)) toCheck.push(s);
+      }
+      if (toCheck.length) {
+        const more = await filterOwnedTokenIds(chainId, posm, ownerLc, toCheck);
+        const have = new Set(owned.map((x) => x.toString()));
+        for (const id of more) {
+          if (!have.has(id.toString())) owned.push(id);
         }
       }
-      if (BigInt(knownOwned) < bal) {
-        const maxScan = 3_000n;
-        let scanned = 0n;
-        for (let id = nextId - 1n; id > 0n && scanned < maxScan; id--, scanned++) {
-          if (ids.has(id.toString())) continue;
-          try {
-            const o = await client.readContract({
-              address: posm,
-              abi: v4PositionManagerAbi,
-              functionName: 'ownerOf',
-              args: [id],
-            });
-            if ((o as string).toLowerCase() === ownerLc) {
-              ids.add(id.toString());
-              knownOwned++;
-              if (BigInt(knownOwned) >= bal) break;
-            }
-          } catch {
-            /* not minted / burned */
-          }
-        }
-        if (BigInt(knownOwned) < bal) {
-          console.warn(
-            `[v4] discover incomplete: balanceOf=${bal} found=${knownOwned} (scanned ${scanned})`,
-          );
-        }
+      if (BigInt(owned.length) < bal) {
+        console.warn(
+          `[v4] discover incomplete chain=${chainId} balanceOf=${bal} owned=${owned.length} (scan≤${maxScan})`,
+        );
       }
     }
   }
 
-  // Verify ownership (final)
-  const owned: bigint[] = [];
-  for (const idStr of ids) {
-    try {
-      const id = BigInt(idStr);
-      const o = await client.readContract({
-        address: posm,
-        abi: v4PositionManagerAbi,
-        functionName: 'ownerOf',
-        args: [id],
-      });
-      if ((o as string).toLowerCase() === ownerLc) owned.push(id);
-    } catch {
-      /* burned or invalid */
-    }
-  }
   console.log(
-    `[v4] discover chain=${chainId} balanceOf=${bal} candidates=${ids.size} owned=${owned.length}`,
+    `[v4] discover chain=${chainId} balanceOf=${bal} candidates=${ids.size} owned=${owned.length} ${Date.now() - t0}ms`,
   );
   return owned;
 }

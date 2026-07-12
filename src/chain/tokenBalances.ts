@@ -19,6 +19,7 @@ function skipSet(chainId: SupportedChainId): Set<string> {
   const c = CHAINS[chainId];
   const s = new Set<string>([c.wrapped.toLowerCase()]);
   if (c.usdg) s.add(c.usdg.toLowerCase());
+  if (c.usdt) s.add(c.usdt.toLowerCase());
   if (c.usdc) s.add(c.usdc.toLowerCase());
   // common stables / wrapped
   s.add('0x0000000000000000000000000000000000000000');

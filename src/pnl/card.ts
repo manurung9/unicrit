@@ -55,6 +55,7 @@ function quoteSymbol(chainId: SupportedChainId, pos: TrackedPosition): string {
   const t1 = pos.token1.toLowerCase();
   if (t0 === wrapped || t1 === wrapped) return c.wrappedSymbol; // WETH / WBNB
   if (c.usdg && (t0 === c.usdg.toLowerCase() || t1 === c.usdg.toLowerCase())) return 'USDG';
+  if (c.usdt && (t0 === c.usdt.toLowerCase() || t1 === c.usdt.toLowerCase())) return 'USDT';
   if (c.usdc && (t0 === c.usdc.toLowerCase() || t1 === c.usdc.toLowerCase())) return 'USDC';
   return c.wrappedSymbol;
 }

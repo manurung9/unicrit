@@ -136,6 +136,10 @@ export async function getTokenPriceUsd(
     priceCache.set(key, { usd: 1, at: Date.now() });
     return 1;
   }
+  if (c.usdt && c.usdt.toLowerCase() === lower) {
+    priceCache.set(key, { usd: 1, at: Date.now() });
+    return 1;
+  }
   if (c.usdc && c.usdc.toLowerCase() === lower) {
     priceCache.set(key, { usd: 1, at: Date.now() });
     return 1;
@@ -159,9 +163,10 @@ export async function getTokenPriceUsd(
     }
   }
 
-  // Wrapped native: try stable pairs explicitly (USDG/WETH, USDC/WBNB)
+  // Wrapped native: try stable pairs explicitly (USDG/WETH, USDT|USDC/WBNB)
   if (c.wrapped.toLowerCase() === lower) {
-    const stable = c.usdg ?? c.usdc;
+    const stables = [c.usdg, c.usdt, c.usdc].filter((a): a is typeof c.wrapped => !!a);
+    const stable = stables[0];
     if (stable) {
       const stablePairs = await fetchTokenPairs(stable);
       const match = stablePairs

@@ -153,6 +153,7 @@ function quoteSymbolForPos(chainId: SupportedChainId, pos: TrackedPosition): str
   const t1 = pos.token1.toLowerCase();
   if (t0 === wrapped || t1 === wrapped) return c.nativeSymbol; // ETH / BNB
   if (c.usdg && (t0 === c.usdg.toLowerCase() || t1 === c.usdg.toLowerCase())) return 'USDG';
+  if (c.usdt && (t0 === c.usdt.toLowerCase() || t1 === c.usdt.toLowerCase())) return 'USDT';
   if (c.usdc && (t0 === c.usdc.toLowerCase() || t1 === c.usdc.toLowerCase())) return 'USDC';
   return c.nativeSymbol;
 }

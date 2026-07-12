@@ -50,6 +50,7 @@ export const CHAINS = {
     /** Primary stable on Robinhood */
     usdg: '0x5fc5360D0400a0Fd4f2af552ADD042D716F1d168' as Address,
     usdc: (process.env.USDC_4663 as Address | undefined) ?? undefined,
+    usdt: undefined as Address | undefined,
     // Uniswap v4 (official deployments)
     v4PoolManager: '0x8366a39cc670b4001a1121b8f6a443a643e40951' as Address,
     v4PositionManager: '0x58daec3116aae6d93017baaea7749052e8a04fa7' as Address,
@@ -71,6 +72,8 @@ export const CHAINS = {
     wrapped: '0xbb4CdB9CBd36B01bD1cBaEBF2De08d9173bc095c' as Address,
     usdg: undefined as Address | undefined,
     usdc: '0x8AC76a51cc950d9822D68b83fE1Ad97B32Cd580d' as Address,
+    /** Binance-Peg BSC-USD (USDT) */
+    usdt: '0x55d398326f99059fF775485246999027B3197955' as Address,
     // Uniswap v4 (official deployments)
     v4PoolManager: '0x28e2ea090877bf75740558f6bfb36a5ffee9e9df' as Address,
     v4PositionManager: '0x7a4a5c919ae2541aed11041a1aeee68f1287f95b' as Address,
@@ -140,8 +143,16 @@ export function depositAssets(chainId: SupportedChainId): { address: Address; sy
     { address: c.wrapped, symbol: c.wrappedSymbol },
   ];
   if (c.usdg) out.push({ address: c.usdg, symbol: 'USDG' });
+  if (c.usdt) out.push({ address: c.usdt, symbol: 'USDT' });
   if (c.usdc) out.push({ address: c.usdc, symbol: 'USDC' });
   return out;
+}
+
+/** Prefer USDG (Robinhood) → USDT (BSC) → USDC */
+export function primaryStableAddress(chainId: SupportedChainId): Address | undefined {
+  const c = CHAINS[chainId];
+  const list = [c.usdg, c.usdt, c.usdc].filter((a): a is Address => !!a);
+  return list[0];
 }
 
 export function txUrl(chainId: SupportedChainId, hash: string): string {

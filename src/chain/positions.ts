@@ -203,6 +203,7 @@ export async function getPosition(
 }
 
 export async function listPositions(chainId: SupportedChainId): Promise<OnChainPosition[]> {
+  const t0 = Date.now();
   const { listV4Positions } = await import('./v4.js');
   const [v3Ids, v4] = await Promise.all([
     listNpmTokenIds(chainId),
@@ -211,13 +212,14 @@ export async function listPositions(chainId: SupportedChainId): Promise<OnChainP
       return [] as OnChainPosition[];
     }),
   ]);
-  const out: OnChainPosition[] = [];
-  for (const id of v3Ids) {
-    const p = await getPosition(chainId, id);
-    if (p) out.push(p);
-  }
-  out.push(...v4);
-  return out;
+  // Parallel detail fetches (sequential was slow with many NFTs)
+  const v3 = (
+    await Promise.all(v3Ids.map((id) => getPosition(chainId, id).catch(() => null)))
+  ).filter((p): p is OnChainPosition => p != null);
+  console.log(
+    `[list] chain=${chainId} v3=${v3.length}/${v3Ids.length} v4=${v4.length} ${Date.now() - t0}ms`,
+  );
+  return [...v3, ...v4];
 }
 
 /** Prefer non-wrapped symbol as display name */

@@ -18,7 +18,7 @@ import {
   type PositionTpSl,
 } from '../db/index.js';
 import { closePosition } from '../chain/close.js';
-import { formatPositionLine, getPosition, listPositions } from '../chain/positions.js';
+import { formatPositionLine, getPosition } from '../chain/positions.js';
 import { computePositionPnl } from '../pnl/compute.js';
 import { formatUsd } from '../price/dexscreener.js';
 
@@ -99,9 +99,9 @@ async function measurePnl(
     const pnl = await computePositionPnl(chainId, tokenId, live);
     const label =
       live.symbol0 && live.symbol1
-        ? !['WETH', 'WBNB', 'USDC', 'USDG'].includes(live.symbol0.toUpperCase())
+        ? !['WETH', 'WBNB', 'USDC', 'USDG', 'USDT'].includes(live.symbol0.toUpperCase())
           ? live.symbol0
-          : !['WETH', 'WBNB', 'USDC', 'USDG'].includes(live.symbol1.toUpperCase())
+          : !['WETH', 'WBNB', 'USDC', 'USDG', 'USDT'].includes(live.symbol1.toUpperCase())
             ? live.symbol1
             : `#${tokenId}`
         : `#${tokenId}`;
@@ -204,13 +204,6 @@ async function tick(bot: Bot): Promise<void> {
     for (const [chainIdNum, positions] of byChain) {
       if (!isSupportedChainId(chainIdNum)) continue;
       const chainId = chainIdNum as SupportedChainId;
-
-      // Optional bulk list for v3 cache warmth (ignore failures)
-      try {
-        await listPositions(chainId);
-      } catch {
-        /* per-position measure still runs */
-      }
 
       for (const p of positions) {
         const key = posKey(p);

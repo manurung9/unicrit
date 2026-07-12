@@ -669,6 +669,7 @@ export function isCoreToken(
   const lower = address.toLowerCase();
   if (lower === c.wrapped.toLowerCase()) return true;
   if (c.usdg && lower === c.usdg.toLowerCase()) return true;
+  if (c.usdt && lower === c.usdt.toLowerCase()) return true;
   if (c.usdc && lower === c.usdc.toLowerCase()) return true;
   if (lower === ZERO) return true;
   if (symbol && CORE_SYMBOLS.has(symbol.toUpperCase())) return true;
@@ -730,7 +731,8 @@ export async function swapAfterClose(
   const stable = primaryStable(chainId);
   const wrapped = c.wrapped;
   const nativeSym = c.nativeSymbol;
-  const stableSym = chainId === 4663 ? 'USDG' : 'USDC';
+  const stableSym =
+    chainId === 4663 ? 'USDG' : c.usdt ? 'USDT' : c.usdc ? 'USDC' : 'stable';
 
   // Merge duplicate tokens (token0/token1 same address edge case)
   const merged = new Map<string, RecoveredToken>();
@@ -750,7 +752,9 @@ export async function swapAfterClose(
     const key = addr.toLowerCase();
     const isWrapped = key === wrapped.toLowerCase();
     const isStable =
-      (c.usdg && key === c.usdg.toLowerCase()) || (c.usdc && key === c.usdc.toLowerCase());
+      (c.usdg && key === c.usdg.toLowerCase()) ||
+      (c.usdt && key === c.usdt.toLowerCase()) ||
+      (c.usdc && key === c.usdc.toLowerCase());
     const isMeme = !isWrapped && !isStable && !isCoreToken(chainId, addr, t.symbol);
 
     let bal: bigint;
@@ -1064,16 +1068,18 @@ export async function prepareStableDepositForMint(params: {
   return { lines: prep.lines };
 }
 
-/** Chain stable used for auto-swap (USDG preferred on Robinhood, else USDC) */
+/** Chain stable used for auto-swap (USDG → USDT → USDC) */
 export function primaryStable(chainId: SupportedChainId): Address | null {
   const c = CHAINS[chainId];
-  return c.usdg ?? c.usdc ?? null;
+  const list = [c.usdg, c.usdt, c.usdc].filter((a): a is Address => !!a);
+  return list[0] ?? null;
 }
 
 export function isStableToken(chainId: SupportedChainId, token: Address): boolean {
   const c = CHAINS[chainId];
   const lower = token.toLowerCase();
   if (c.usdg && c.usdg.toLowerCase() === lower) return true;
+  if (c.usdt && c.usdt.toLowerCase() === lower) return true;
   if (c.usdc && c.usdc.toLowerCase() === lower) return true;
   return false;
 }
