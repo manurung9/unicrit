@@ -52,6 +52,7 @@ npm run dev
 | `RPC_56` | BSC RPC |
 | `PRIVATE_KEY` | Optional; else auto-generated into `data/hot-wallet.json` |
 | `RELAY_API_KEY` | Optional; higher rate limits for `/bridge` ([get key](https://docs.relay.link/references/api/api-keys)) |
+| `UNISWAP_API_KEY` | Optional; Uniswap Trading API for multi-hop v2/v3/v4 auto-swaps after close ([portal](https://developers.uniswap.org/)) |
 
 ## Security (read this)
 

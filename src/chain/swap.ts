@@ -438,6 +438,7 @@ async function tryExactInputSingle(params: {
 
 /**
  * Swap token → WETH/WBNB via SwapRouter02 (direct or multi-hop via stable), then unwrap.
+ * Prefers Uniswap Trading API (native out) when UNISWAP_API_KEY is set.
  */
 export async function swapTokenToNative(
   chainId: SupportedChainId,
@@ -445,6 +446,35 @@ export async function swapTokenToNative(
   amountIn?: bigint,
   slippageBps = DEFAULT_SWAP_SLIPPAGE_BPS,
 ): Promise<{ hash: Hash; txLink: string; amountIn: bigint; symbol: string }> {
+  const meta = await getTokenMeta(chainId, token);
+  const client = getPublicClient(chainId);
+  const owner = getHotWalletAddress();
+  const bal = await client.readContract({
+    address: token,
+    abi: erc20Abi,
+    functionName: 'balanceOf',
+    args: [owner],
+  });
+  const amt = amountIn != null && amountIn > 0n ? amountIn : bal;
+  if (amt <= 0n) throw new Error(`No balance of ${meta.symbol}`);
+
+  const { hasTradingApiKey, swapTokenToNativeViaApi } = await import('./tradingApi.js');
+  if (hasTradingApiKey()) {
+    try {
+      const slipPct = Math.min(50, Math.max(0.1, slippageBps / 100));
+      const r = await swapTokenToNativeViaApi(chainId, token, amt, slipPct);
+      return {
+        hash: r.hash,
+        txLink: r.txLink,
+        amountIn: r.amountIn,
+        symbol: meta.symbol,
+      };
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      console.warn('[swapTokenToNative] Trading API failed, local fallback:', msg.slice(0, 240));
+    }
+  }
+
   const { withRetries } = await import('./retry.js');
   return withRetries(
     async (round) => {
@@ -678,7 +708,7 @@ export function formatSwapPreview(p: SwapPreview, chainId: SupportedChainId): st
   );
 }
 
-// ── Generic token→token (v3) ─────────────────────────────────────────
+// ── Generic token→token (v3 local + Trading API) ─────────────────────
 
 export async function findBestPool(
   chainId: SupportedChainId,
@@ -713,74 +743,198 @@ export async function findBestPool(
   return best;
 }
 
+export type TokenToTokenRoute =
+  | {
+      kind: 'single';
+      fee: number;
+      poolAddress: Address;
+    }
+  | {
+      kind: 'multi';
+      feeIn: number;
+      feeOut: number;
+      mid: Address;
+      midSymbol: string;
+      poolIn: Address;
+      poolOut: Address;
+      path: Hex;
+    };
+
 /**
- * Exact-in swap tokenIn → tokenOut via deepest v3 pool. Recipient = wallet.
+ * Best direct tokenIn→tokenOut v3 pool, else multi-hop via WETH / other stables.
+ * Fixes meme→USDG when only meme/WETH exists (e.g. TRASH→WETH→USDG).
  */
-export async function swapExactIn(
+export async function findRouteTokenToToken(
+  chainId: SupportedChainId,
+  tokenIn: Address,
+  tokenOut: Address,
+): Promise<TokenToTokenRoute | null> {
+  if (tokenIn.toLowerCase() === tokenOut.toLowerCase()) return null;
+
+  const direct = await findBestPool(chainId, tokenIn, tokenOut);
+  if (direct) {
+    return { kind: 'single', fee: direct.fee, poolAddress: direct.pool };
+  }
+
+  const wrapped = CHAINS[chainId].wrapped;
+  const mids = [
+    wrapped,
+    primaryStable(chainId),
+    CHAINS[chainId].usdc,
+    CHAINS[chainId].usdt,
+    CHAINS[chainId].usdg,
+  ]
+    .filter((a): a is Address => !!a)
+    .filter((a, i, arr) => arr.findIndex((x) => x.toLowerCase() === a.toLowerCase()) === i)
+    .filter(
+      (a) =>
+        a.toLowerCase() !== tokenIn.toLowerCase() &&
+        a.toLowerCase() !== tokenOut.toLowerCase(),
+    );
+
+  let best: TokenToTokenRoute | null = null;
+  let bestScore = 0n;
+
+  for (const mid of mids) {
+    const legIn = await findBestPool(chainId, tokenIn, mid);
+    const legOut = await findBestPool(chainId, mid, tokenOut);
+    if (!legIn || !legOut) continue;
+    const score = legIn.liquidity < legOut.liquidity ? legIn.liquidity : legOut.liquidity;
+    if (score > bestScore) {
+      bestScore = score;
+      const midMeta = await getTokenMeta(chainId, mid);
+      const path = encodePacked(
+        ['address', 'uint24', 'address', 'uint24', 'address'],
+        [tokenIn, legIn.fee, mid, legOut.fee, tokenOut],
+      );
+      best = {
+        kind: 'multi',
+        feeIn: legIn.fee,
+        feeOut: legOut.fee,
+        mid,
+        midSymbol: midMeta.symbol,
+        poolIn: legIn.pool,
+        poolOut: legOut.pool,
+        path,
+      };
+    }
+  }
+  return best;
+}
+
+/** Local SwapRouter02 exact-in (single or multi-hop v3). */
+async function swapExactInLocal(
   chainId: SupportedChainId,
   tokenIn: Address,
   tokenOut: Address,
   amountIn: bigint,
-  slippageBps = 500, // 5% for stable/WETH pairs
+  slippageBps: number,
 ): Promise<{ hash: Hash; txLink: string; amountIn: bigint }> {
-  if (amountIn <= 0n) throw new Error('amountIn is 0');
-  if (tokenIn.toLowerCase() === tokenOut.toLowerCase()) {
-    throw new Error('tokenIn === tokenOut');
-  }
-
-  const pool = await findBestPool(chainId, tokenIn, tokenOut);
-  if (!pool) {
-    const mIn = await getTokenMeta(chainId, tokenIn);
-    const mOut = await getTokenMeta(chainId, tokenOut);
-    throw new Error(`No v3 pool ${mIn.symbol}→${mOut.symbol}`);
-  }
-
   const [metaIn, metaOut] = await Promise.all([
     getTokenMeta(chainId, tokenIn),
     getTokenMeta(chainId, tokenOut),
   ]);
-  const est = await estimateAmountOut(
-    chainId,
-    pool.pool,
-    tokenIn,
-    amountIn,
-    metaIn.decimals,
-    metaOut.decimals,
-  );
-  const minLevels = [
-    est > 0n ? (est * BigInt(10_000 - slippageBps)) / 10_000n : 0n,
-    est > 0n ? (est * BigInt(10_000 - slippageBps * 2)) / 10_000n : 0n,
-    0n,
-  ].filter((v, i, a) => a.indexOf(v) === i);
+  const route = await findRouteTokenToToken(chainId, tokenIn, tokenOut);
+  if (!route) {
+    throw new Error(
+      `No v3 route ${metaIn.symbol}→${metaOut.symbol} ` +
+        `(direct or via ${CHAINS[chainId].wrappedSymbol}/stable). ` +
+        `Try UNISWAP_API_KEY for v4 multi-hop.`,
+    );
+  }
 
   const router = CHAINS[chainId].swapRouter02;
   const owner = getHotWalletAddress();
   const wallet = getWalletClient(chainId);
   const client = getPublicClient(chainId);
-
   await ensureAllowance(chainId, tokenIn, router, amountIn);
+
+  let estimatedOut = 0n;
+  if (route.kind === 'single') {
+    estimatedOut = await estimateAmountOut(
+      chainId,
+      route.poolAddress,
+      tokenIn,
+      amountIn,
+      metaIn.decimals,
+      metaOut.decimals,
+    );
+  } else {
+    const midMeta = await getTokenMeta(chainId, route.mid);
+    const midOut = await estimateAmountOut(
+      chainId,
+      route.poolIn,
+      tokenIn,
+      amountIn,
+      metaIn.decimals,
+      midMeta.decimals,
+    );
+    if (midOut > 0n) {
+      estimatedOut = await estimateAmountOut(
+        chainId,
+        route.poolOut,
+        route.mid,
+        midOut,
+        midMeta.decimals,
+        metaOut.decimals,
+      );
+    }
+  }
+
+  const minLevels = [
+    estimatedOut > 0n ? (estimatedOut * BigInt(10_000 - slippageBps)) / 10_000n : 0n,
+    estimatedOut > 0n
+      ? (estimatedOut * BigInt(10_000 - Math.min(slippageBps * 2, 9000))) / 10_000n
+      : 0n,
+    0n,
+  ].filter((v, i, a) => a.indexOf(v) === i);
 
   const { withRetries } = await import('./retry.js');
   return withRetries(
     async (round) => {
-      // Re-estimate each round (price moves)
-      const est2 = await estimateAmountOut(
-        chainId,
-        pool.pool,
-        tokenIn,
-        amountIn,
-        metaIn.decimals,
-        metaOut.decimals,
-      );
-      const levels = [
-        est2 > 0n ? (est2 * BigInt(10_000 - slippageBps)) / 10_000n : 0n,
-        est2 > 0n ? (est2 * BigInt(10_000 - Math.min(slippageBps * 2, 9000))) / 10_000n : 0n,
-        0n,
-      ].filter((v, i, a) => a.indexOf(v) === i);
-
       let lastErr = '';
-      for (const minOut of levels) {
+      for (const minOut of minLevels) {
         try {
+          if (route.kind === 'multi') {
+            await client.simulateContract({
+              address: router,
+              abi: swapRouter02Abi,
+              functionName: 'exactInput',
+              args: [
+                {
+                  path: route.path,
+                  recipient: owner,
+                  amountIn,
+                  amountOutMinimum: minOut,
+                },
+              ],
+              account: owner,
+            });
+            const hash = await wallet.writeContract({
+              address: router,
+              abi: swapRouter02Abi,
+              functionName: 'exactInput',
+              args: [
+                {
+                  path: route.path,
+                  recipient: owner,
+                  amountIn,
+                  amountOutMinimum: minOut,
+                },
+              ],
+              account: wallet.account!,
+              chain: wallet.chain,
+              gas: 700_000n,
+            });
+            const receipt = await client.waitForTransactionReceipt({ hash });
+            if (receipt.status !== 'success') throw new Error(`swap reverted ${hash}`);
+            console.log(
+              `[swapExactIn] multi ${metaIn.symbol}→${route.midSymbol}→${metaOut.symbol} ` +
+                `min=${minOut} round=${round}`,
+            );
+            return { hash, txLink: txUrl(chainId, hash), amountIn };
+          }
+
           await client.simulateContract({
             address: router,
             abi: swapRouter02Abi,
@@ -789,7 +943,7 @@ export async function swapExactIn(
               {
                 tokenIn,
                 tokenOut,
-                fee: pool.fee,
+                fee: route.fee,
                 recipient: owner,
                 amountIn,
                 amountOutMinimum: minOut,
@@ -806,7 +960,7 @@ export async function swapExactIn(
               {
                 tokenIn,
                 tokenOut,
-                fee: pool.fee,
+                fee: route.fee,
                 recipient: owner,
                 amountIn,
                 amountOutMinimum: minOut,
@@ -820,17 +974,54 @@ export async function swapExactIn(
           const receipt = await client.waitForTransactionReceipt({ hash });
           if (receipt.status !== 'success') throw new Error(`swap reverted ${hash}`);
           console.log(
-            `[swapExactIn] ${metaIn.symbol}→${metaOut.symbol} fee=${pool.fee} min=${minOut} round=${round}`,
+            `[swapExactIn] ${metaIn.symbol}→${metaOut.symbol} fee=${route.fee} min=${minOut} round=${round}`,
           );
           return { hash, txLink: txUrl(chainId, hash), amountIn };
         } catch (e) {
           lastErr = e instanceof Error ? e.message : String(e);
         }
       }
-      throw new Error(`swapExactIn round ${round} failed: ${lastErr.slice(0, 200)}`);
+      throw new Error(`swapExactIn local round ${round} failed: ${lastErr.slice(0, 200)}`);
     },
-    { times: 3, backoffMs: 900, label: 'swapExactIn' },
+    { times: 3, backoffMs: 900, label: 'swapExactInLocal' },
   );
+}
+
+/**
+ * Exact-in tokenIn → tokenOut.
+ * Prefers Uniswap Trading API (v2/v3/v4 multi-hop), falls back to local SwapRouter02.
+ */
+export async function swapExactIn(
+  chainId: SupportedChainId,
+  tokenIn: Address,
+  tokenOut: Address,
+  amountIn: bigint,
+  slippageBps = 500, // 5% for stable/WETH pairs
+): Promise<{ hash: Hash; txLink: string; amountIn: bigint }> {
+  if (amountIn <= 0n) throw new Error('amountIn is 0');
+  if (tokenIn.toLowerCase() === tokenOut.toLowerCase()) {
+    throw new Error('tokenIn === tokenOut');
+  }
+
+  const { hasTradingApiKey, swapViaTradingApi } = await import('./tradingApi.js');
+  if (hasTradingApiKey()) {
+    try {
+      const slipPct = Math.min(50, Math.max(0.1, slippageBps / 100));
+      const r = await swapViaTradingApi({
+        chainId,
+        tokenIn,
+        tokenOut,
+        amountIn,
+        slippagePercent: slipPct,
+      });
+      return { hash: r.hash, txLink: r.txLink, amountIn: r.amountIn };
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      console.warn('[swapExactIn] Trading API failed, local fallback:', msg.slice(0, 240));
+    }
+  }
+
+  return swapExactInLocal(chainId, tokenIn, tokenOut, amountIn, slippageBps);
 }
 
 const CORE_SYMBOLS = new Set([
@@ -1266,5 +1457,268 @@ export function isStableToken(chainId: SupportedChainId, token: Address): boolea
   if (c.usdt && c.usdt.toLowerCase() === lower) return true;
   if (c.usdc && c.usdc.toLowerCase() === lower) return true;
   return false;
+}
+
+/** Native gas token sentinel (Uniswap Trading API convention) */
+export const NATIVE_TOKEN = '0x0000000000000000000000000000000000000000' as Address;
+
+export type FlexibleSwapLeg = {
+  /** ERC-20 address, or NATIVE_TOKEN for gas token */
+  token: Address;
+  isNative: boolean;
+  symbol: string;
+  decimals: number;
+};
+
+/**
+ * Exact-in any→any for /swap custom CA.
+ * Prefers Trading API; local fallback: wrap/unwrap + v3 multi-hop.
+ */
+export async function swapFlexible(params: {
+  chainId: SupportedChainId;
+  tokenIn: Address;
+  tokenOut: Address;
+  amountIn: bigint;
+  fromIsNative?: boolean;
+  toIsNative?: boolean;
+  slippageBps?: number;
+}): Promise<{ hash: Hash; txLink: string; amountIn: bigint; routeLabel: string }> {
+  const {
+    chainId,
+    amountIn,
+    slippageBps = DEFAULT_SWAP_SLIPPAGE_BPS,
+  } = params;
+  if (amountIn <= 0n) throw new Error('amountIn is 0');
+
+  const fromIsNative = params.fromIsNative === true;
+  const toIsNative = params.toIsNative === true;
+  let tokenIn = params.tokenIn;
+  let tokenOut = params.tokenOut;
+  if (fromIsNative) tokenIn = NATIVE_TOKEN;
+  if (toIsNative) tokenOut = NATIVE_TOKEN;
+
+  if (tokenIn.toLowerCase() === tokenOut.toLowerCase() && fromIsNative === toIsNative) {
+    throw new Error('tokenIn === tokenOut');
+  }
+
+  const { hasTradingApiKey, swapViaTradingApi } = await import('./tradingApi.js');
+  if (hasTradingApiKey()) {
+    try {
+      const slipPct = Math.min(50, Math.max(0.1, slippageBps / 100));
+      const r = await swapViaTradingApi({
+        chainId,
+        tokenIn,
+        tokenOut,
+        amountIn,
+        slippagePercent: slipPct,
+      });
+      return {
+        hash: r.hash,
+        txLink: r.txLink,
+        amountIn: r.amountIn,
+        routeLabel: r.routeLabel,
+      };
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      console.warn('[swapFlexible] Trading API failed, local fallback:', msg.slice(0, 240));
+    }
+  }
+
+  // ── Local fallback ────────────────────────────────────────────────────
+  const wrapped = CHAINS[chainId].wrapped;
+
+  // native → token: wrap then swap WETH→token
+  if (fromIsNative && !toIsNative) {
+    const { wrapNative } = await import('./wrap.js');
+    await wrapNative(chainId, amountIn);
+    const r = await swapExactInLocal(
+      chainId,
+      wrapped,
+      tokenOut,
+      amountIn,
+      slippageBps,
+    );
+    return { ...r, routeLabel: 'local · wrap + v3' };
+  }
+
+  // token → native
+  if (!fromIsNative && toIsNative) {
+    const r = await swapTokenToNative(chainId, tokenIn, amountIn, slippageBps);
+    return {
+      hash: r.hash,
+      txLink: r.txLink,
+      amountIn: r.amountIn,
+      routeLabel: 'local · v3 → unwrap',
+    };
+  }
+
+  // ERC-20 → ERC-20
+  if (!fromIsNative && !toIsNative) {
+    const r = await swapExactInLocal(chainId, tokenIn, tokenOut, amountIn, slippageBps);
+    return { ...r, routeLabel: 'local · v3 multi-hop' };
+  }
+
+  // native → native nonsense
+  throw new Error('Cannot swap native to native');
+}
+
+/**
+ * Soft quote for custom CA swap (Trading API preferred; else rough local estimate).
+ */
+export async function previewFlexibleSwap(params: {
+  chainId: SupportedChainId;
+  tokenIn: Address;
+  tokenOut: Address;
+  amountIn: bigint;
+  fromIsNative?: boolean;
+  toIsNative?: boolean;
+  fromSymbol: string;
+  toSymbol: string;
+  fromDecimals: number;
+  toDecimals: number;
+  slippageBps?: number;
+}): Promise<{
+  amountIn: bigint;
+  amountInHuman: string;
+  estimatedOut?: bigint;
+  estimatedOutHuman?: string;
+  routeLabel: string;
+  text: string;
+}> {
+  const {
+    chainId,
+    amountIn,
+    fromSymbol,
+    toSymbol,
+    fromDecimals,
+    toDecimals,
+    slippageBps = DEFAULT_SWAP_SLIPPAGE_BPS,
+  } = params;
+  const fromIsNative = params.fromIsNative === true;
+  const toIsNative = params.toIsNative === true;
+  let tokenIn = params.tokenIn;
+  let tokenOut = params.tokenOut;
+  if (fromIsNative) tokenIn = NATIVE_TOKEN;
+  if (toIsNative) tokenOut = NATIVE_TOKEN;
+
+  const amountInHuman = formatUnits(amountIn, fromDecimals);
+  let estimatedOut: bigint | undefined;
+  let routeLabel = 'local estimate';
+
+  const { hasTradingApiKey } = await import('./tradingApi.js');
+  if (hasTradingApiKey()) {
+    try {
+      // Lightweight quote via Trading API /quote only (no broadcast)
+      const { TRADING_API_URL } = await import('./tradingApi.js');
+      const key = process.env.UNISWAP_API_KEY!.trim();
+      const owner = getHotWalletAddress();
+      const slipPct = Math.min(50, Math.max(0.1, slippageBps / 100));
+      const res = await fetch(`${TRADING_API_URL}/quote`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-api-key': key,
+          'x-universal-router-version': '2.0',
+        },
+        body: JSON.stringify({
+          swapper: owner,
+          tokenIn,
+          tokenOut,
+          tokenInChainId: String(chainId),
+          tokenOutChainId: String(chainId),
+          amount: amountIn.toString(),
+          type: 'EXACT_INPUT',
+          slippageTolerance: slipPct,
+          protocols: ['V2', 'V3', 'V4'],
+          routingPreference: 'CLASSIC',
+        }),
+      });
+      const json = (await res.json()) as {
+        routing?: string;
+        quote?: { output?: { amount?: string }; route?: unknown[] };
+        detail?: string;
+      };
+      if (!res.ok) throw new Error(json.detail ?? `quote ${res.status}`);
+      if (json.quote?.output?.amount) {
+        estimatedOut = BigInt(json.quote.output.amount);
+      }
+      const hops = Array.isArray(json.quote?.route) ? json.quote!.route!.length : 0;
+      routeLabel = `Uniswap API · ${json.routing ?? 'CLASSIC'}${hops ? ` · ${hops} hop(s)` : ''}`;
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      console.warn('[previewFlexibleSwap] API quote failed:', msg.slice(0, 160));
+    }
+  }
+
+  // Local rough estimate if no API out
+  if (estimatedOut == null) {
+    try {
+      const inAddr = fromIsNative ? CHAINS[chainId].wrapped : tokenIn;
+      const outAddr = toIsNative ? CHAINS[chainId].wrapped : tokenOut;
+      const route = await findRouteTokenToToken(chainId, inAddr, outAddr);
+      if (route?.kind === 'single') {
+        estimatedOut = await estimateAmountOut(
+          chainId,
+          route.poolAddress,
+          inAddr,
+          amountIn,
+          fromDecimals,
+          toDecimals,
+        );
+        routeLabel = `local v3 · fee ${(route.fee / 10000).toFixed(2)}%`;
+      } else if (route?.kind === 'multi') {
+        const midMeta = await getTokenMeta(chainId, route.mid);
+        const midOut = await estimateAmountOut(
+          chainId,
+          route.poolIn,
+          inAddr,
+          amountIn,
+          fromDecimals,
+          midMeta.decimals,
+        );
+        if (midOut > 0n) {
+          estimatedOut = await estimateAmountOut(
+            chainId,
+            route.poolOut,
+            route.mid,
+            midOut,
+            midMeta.decimals,
+            toDecimals,
+          );
+        }
+        routeLabel = `local v3 · via ${route.midSymbol}`;
+      } else {
+        routeLabel = 'no local v3 route (needs UNISWAP_API_KEY or liquidity)';
+      }
+    } catch {
+      routeLabel = 'estimate unavailable';
+    }
+  }
+
+  const outHuman =
+    estimatedOut != null ? formatUnits(estimatedOut, toDecimals) : undefined;
+  const slip = (slippageBps / 100).toFixed(1);
+  const lines = [
+    `💱 Swap · ${CHAINS[chainId].name}`,
+    `${fromSymbol} → ${toSymbol}`,
+    ``,
+    `Send: ${amountInHuman} ${fromSymbol}`,
+    outHuman != null
+      ? `Recv: ~${outHuman} ${toSymbol}`
+      : `Recv: (quote at confirm — multi-hop / v4)`,
+    `Route: ${routeLabel}`,
+    `Slippage: ${slip}%`,
+    ``,
+    `Quotes move fast — confirm soon.`,
+  ];
+
+  return {
+    amountIn,
+    amountInHuman,
+    estimatedOut,
+    estimatedOutHuman: outHuman,
+    routeLabel,
+    text: lines.join('\n'),
+  };
 }
 

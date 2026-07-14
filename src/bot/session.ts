@@ -23,7 +23,14 @@ export type FlowStep =
   | 'bridge_confirm'
   | 'await_swap_amount'
   | 'swap_confirm'
-  | 'revoke_list';
+  | 'await_swap_to_ca'
+  | 'await_swap_from_ca'
+  | 'revoke_list'
+  | 'await_wrap_amount'
+  | 'await_unwrap_amount';
+
+/** /swap: Relay listed pairs vs Uniswap custom CA */
+export type SwapKind = 'relay' | 'token';
 
 export type UserSession = {
   chainId: SupportedChainId;
@@ -48,14 +55,24 @@ export type UserSession = {
   bridgeToSymbol?: string;
   bridgeAmount?: bigint;
   bridgePreview?: BridgePreview;
-  /** /swap (Relay same-chain native↔stable) */
+  /** /swap (Relay same-chain native↔stable, or Uniswap custom CA) */
   swapChainId?: SupportedChainId;
+  swapKind?: SwapKind;
   swapFromSymbol?: string;
   swapToSymbol?: string;
+  /** ERC-20 addresses; native uses zero address when swapFromIsNative/to */
+  swapFromToken?: Address;
+  swapToToken?: Address;
+  swapFromIsNative?: boolean;
+  swapToIsNative?: boolean;
   swapAmount?: bigint;
   swapPreview?: BridgePreview;
+  /** Uniswap custom quote lines (when swapKind=token) */
+  swapTokenQuoteText?: string;
   /** /revoke scanned approvals */
   revokeApprovals?: FoundApproval[];
+  /** /wrap · /unwrap pending amount (wei) */
+  wrapAmount?: bigint;
 };
 
 const sessions = new Map<number, UserSession>();
@@ -103,17 +120,27 @@ export function clearBridgeSession(s: UserSession): void {
 
 export function clearSwapSession(s: UserSession): void {
   s.swapChainId = undefined;
+  s.swapKind = undefined;
   s.swapFromSymbol = undefined;
   s.swapToSymbol = undefined;
+  s.swapFromToken = undefined;
+  s.swapToToken = undefined;
+  s.swapFromIsNative = undefined;
+  s.swapToIsNative = undefined;
   s.swapAmount = undefined;
   s.swapPreview = undefined;
+  s.swapTokenQuoteText = undefined;
 }
 
 export function clearRevokeSession(s: UserSession): void {
   s.revokeApprovals = undefined;
 }
 
-/** Reset mint/close/bridge/swap/revoke flow; keep persistent prefs. */
+export function clearWrapSession(s: UserSession): void {
+  s.wrapAmount = undefined;
+}
+
+/** Reset mint/close/bridge/swap/revoke/wrap flow; keep persistent prefs. */
 export function resetFlow(userId: number): void {
   const s = getSession(userId);
   const { chainId, widthPercent, balancePercent, sizeMode, fixedAmountHuman, depositMode } = s;
@@ -127,6 +154,7 @@ export function resetFlow(userId: number): void {
   clearBridgeSession(s);
   clearSwapSession(s);
   clearRevokeSession(s);
+  clearWrapSession(s);
   s.chainId = chainId;
   s.widthPercent = widthPercent;
   s.balancePercent = balancePercent;

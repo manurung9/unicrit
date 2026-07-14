@@ -17,6 +17,7 @@ import {
   clearBridgeSession,
   clearSwapSession,
   clearRevokeSession,
+  clearWrapSession,
   syncSessionFromPrefs,
   type UserSession,
 } from './session.js';
@@ -32,8 +33,15 @@ import {
   getTokenMeta,
   parsePercentOfBalance,
   humanToFloat,
+  humanToRaw,
 } from '../chain/tokens.js';
-import { getEffectiveDepositBalance, getNativeBalance } from '../chain/wrap.js';
+import {
+  getEffectiveDepositBalance,
+  getNativeBalance,
+  getWrappableNative,
+  wrapNative,
+  unwrapNative,
+} from '../chain/wrap.js';
 import { formatUsd, getTokenPriceUsd, valueUsd } from '../price/dexscreener.js';
 import {
   markClosed,
@@ -132,16 +140,22 @@ Bridge (Relay)
 2. Pick direction → from token → to token → amount
 3. Quote → Confirm (USDG/ETH/WETH ↔ USDT/BNB/WBNB)
 
-Swap (Relay)
-1. /swap — same-chain native ↔ stable
+Swap
+1. /swap — same-chain native ↔ stable (Relay) or custom CA (Uniswap)
 2. ETH↔USDG (RH) · BNB↔USDT (BSC) · wrapped variants
-3. Amount → Quote → Confirm
+3. Buy/Sell custom token CA (Trading API multi-hop v2/v3/v4)
+4. Amount → Quote → Confirm
+
+Wrap
+1. /wrap — native → WETH/WBNB (keeps gas reserve)
+2. /unwrap — WETH/WBNB → native
+3. Optional amount: /wrap 0.05 · /unwrap all
 
 Security
 1. /revoke — scan & zero unlimited approvals (Uniswap · Permit2 · Relay)
 
 Commands
-/settings · /wallet · /bridge · /swap · /revoke · /list · /close · /tokens · /pnl · /history · /generate #id · /tp #id · /add · /cancel · /help
+/settings · /wallet · /bridge · /swap · /wrap · /unwrap · /revoke · /list · /close · /tokens · /pnl · /history · /generate #id · /tp #id · /add · /cancel · /help
 
 Experimental TP/SL
 1. /settings → TP/SL ON · set default TP% / SL%
@@ -529,6 +543,187 @@ export function createBot(): Bot {
       }
     }
     await ctx.reply(lines.join('\n'));
+  });
+
+  // ── /wrap · /unwrap (native ↔ WETH/WBNB) ─────────────────────────────
+  bot.command('wrap', async (ctx) => {
+    if (!(await requireAuth(ctx))) return;
+    resetFlow(ctx.from!.id);
+    const s = getSession(ctx.from!.id);
+    const chainId = s.chainId;
+    const c = CHAINS[chainId];
+    const arg = (ctx.match as string | undefined)?.trim() ?? '';
+    try {
+      const wrappable = await getWrappableNative(chainId);
+      if (wrappable <= 0n) {
+        await ctx.reply(
+          `Nothing to wrap on ${c.name}.\n` +
+            `Need native ${c.nativeSymbol} above gas reserve.`,
+        );
+        return;
+      }
+      if (arg) {
+        const amt = parseWrapArg(arg, wrappable);
+        if (amt == null) {
+          await ctx.reply('Usage: /wrap · /wrap 0.05 · /wrap all');
+          return;
+        }
+        await executeWrap(ctx, chainId, amt);
+        return;
+      }
+      const kb = new InlineKeyboard()
+        .text('25%', 'wrap:pct:25')
+        .text('50%', 'wrap:pct:50')
+        .text('All', 'wrap:pct:100')
+        .row()
+        .text('Custom…', 'wrap:custom')
+        .text('Cancel', 'wrap:cancel');
+      await ctx.reply(
+        `Wrap ${c.nativeSymbol} → ${c.wrappedSymbol} on ${c.name}\n` +
+          `Wrappable (after gas reserve): \`${formatUnits(wrappable, 18)}\` ${c.nativeSymbol}\n\n` +
+          `Pick amount or /wrap 0.05`,
+        { parse_mode: 'Markdown', reply_markup: kb },
+      );
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      await ctx.reply(`Wrap failed: ${msg.slice(0, 300)}`);
+    }
+  });
+
+  bot.command('unwrap', async (ctx) => {
+    if (!(await requireAuth(ctx))) return;
+    resetFlow(ctx.from!.id);
+    const s = getSession(ctx.from!.id);
+    const chainId = s.chainId;
+    const c = CHAINS[chainId];
+    const arg = (ctx.match as string | undefined)?.trim() ?? '';
+    try {
+      const bal = await getTokenBalance(chainId, c.wrapped);
+      if (bal <= 0n) {
+        await ctx.reply(`No ${c.wrappedSymbol} on ${c.name} to unwrap.`);
+        return;
+      }
+      if (arg) {
+        const amt = parseWrapArg(arg, bal);
+        if (amt == null) {
+          await ctx.reply('Usage: /unwrap · /unwrap 0.05 · /unwrap all');
+          return;
+        }
+        await executeUnwrap(ctx, chainId, amt);
+        return;
+      }
+      const kb = new InlineKeyboard()
+        .text('25%', 'unwrap:pct:25')
+        .text('50%', 'unwrap:pct:50')
+        .text('All', 'unwrap:pct:100')
+        .row()
+        .text('Custom…', 'unwrap:custom')
+        .text('Cancel', 'unwrap:cancel');
+      await ctx.reply(
+        `Unwrap ${c.wrappedSymbol} → ${c.nativeSymbol} on ${c.name}\n` +
+          `Balance: \`${formatUnits(bal, 18)}\` ${c.wrappedSymbol}\n\n` +
+          `Pick amount or /unwrap 0.05`,
+        { parse_mode: 'Markdown', reply_markup: kb },
+      );
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      await ctx.reply(`Unwrap failed: ${msg.slice(0, 300)}`);
+    }
+  });
+
+  bot.callbackQuery(/^wrap:pct:(25|50|100)$/, async (ctx) => {
+    if (!(await requireAuth(ctx))) return;
+    const s = getSession(ctx.from!.id);
+    const pct = Number(ctx.match![1]);
+    try {
+      const wrappable = await getWrappableNative(s.chainId);
+      const amt = (wrappable * BigInt(pct)) / 100n;
+      if (amt <= 0n) {
+        await ctx.answerCallbackQuery({ text: 'Nothing to wrap' });
+        return;
+      }
+      await ctx.answerCallbackQuery({ text: `Wrap ${pct}%…` });
+      await executeWrap(ctx, s.chainId, amt, true);
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      await ctx.answerCallbackQuery({ text: 'Failed' });
+      await ctx.reply(`Wrap failed: ${msg.slice(0, 300)}`);
+    }
+  });
+
+  bot.callbackQuery(/^unwrap:pct:(25|50|100)$/, async (ctx) => {
+    if (!(await requireAuth(ctx))) return;
+    const s = getSession(ctx.from!.id);
+    const pct = Number(ctx.match![1]);
+    const wrapped = CHAINS[s.chainId].wrapped;
+    try {
+      const bal = await getTokenBalance(s.chainId, wrapped);
+      const amt = (bal * BigInt(pct)) / 100n;
+      if (amt <= 0n) {
+        await ctx.answerCallbackQuery({ text: 'Nothing to unwrap' });
+        return;
+      }
+      await ctx.answerCallbackQuery({ text: `Unwrap ${pct}%…` });
+      await executeUnwrap(ctx, s.chainId, amt, true);
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      await ctx.answerCallbackQuery({ text: 'Failed' });
+      await ctx.reply(`Unwrap failed: ${msg.slice(0, 300)}`);
+    }
+  });
+
+  bot.callbackQuery('wrap:custom', async (ctx) => {
+    if (!(await requireAuth(ctx))) return;
+    const s = getSession(ctx.from!.id);
+    s.step = 'await_wrap_amount';
+    await ctx.answerCallbackQuery({ text: 'Type amount' });
+    try {
+      await ctx.editMessageText(
+        `Send amount of ${CHAINS[s.chainId].nativeSymbol} to wrap (e.g. 0.05).\n/cancel to abort.`,
+      );
+    } catch {
+      await ctx.reply(
+        `Send amount of ${CHAINS[s.chainId].nativeSymbol} to wrap (e.g. 0.05).\n/cancel to abort.`,
+      );
+    }
+  });
+
+  bot.callbackQuery('unwrap:custom', async (ctx) => {
+    if (!(await requireAuth(ctx))) return;
+    const s = getSession(ctx.from!.id);
+    s.step = 'await_unwrap_amount';
+    await ctx.answerCallbackQuery({ text: 'Type amount' });
+    try {
+      await ctx.editMessageText(
+        `Send amount of ${CHAINS[s.chainId].wrappedSymbol} to unwrap (e.g. 0.05).\n/cancel to abort.`,
+      );
+    } catch {
+      await ctx.reply(
+        `Send amount of ${CHAINS[s.chainId].wrappedSymbol} to unwrap (e.g. 0.05).\n/cancel to abort.`,
+      );
+    }
+  });
+
+  bot.callbackQuery('wrap:cancel', async (ctx) => {
+    if (!(await requireAuth(ctx))) return;
+    clearWrapSession(getSession(ctx.from!.id));
+    await ctx.answerCallbackQuery({ text: 'Cancelled' });
+    try {
+      await ctx.editMessageText('Wrap cancelled.');
+    } catch {
+      /* ignore */
+    }
+  });
+
+  bot.callbackQuery('unwrap:cancel', async (ctx) => {
+    if (!(await requireAuth(ctx))) return;
+    clearWrapSession(getSession(ctx.from!.id));
+    await ctx.answerCallbackQuery({ text: 'Cancelled' });
+    try {
+      await ctx.editMessageText('Unwrap cancelled.');
+    } catch {
+      /* ignore */
+    }
   });
 
   bot.command('add', async (ctx) => {
@@ -1117,7 +1312,7 @@ export function createBot(): Bot {
     }
   });
 
-  // ── /swap (Relay same-chain native ↔ stable) ────────────────────────────
+  // ── /swap (Relay native↔stable · Uniswap custom CA) ─────────────────────
   // Callbacks use rswap: prefix so they don't clash with /tokens Uniswap swap:
   bot.command('swap', async (ctx) => {
     if (!(await requireAuth(ctx))) return;
@@ -1125,6 +1320,7 @@ export function createBot(): Bot {
     const s = getSession(ctx.from!.id);
     // Default to settings chain
     s.swapChainId = s.chainId;
+    s.swapKind = 'relay';
     await replySwapPairs(ctx, s);
   });
 
@@ -1138,6 +1334,7 @@ export function createBot(): Bot {
     const s = getSession(ctx.from!.id);
     clearSwapSession(s);
     s.swapChainId = chainId;
+    s.swapKind = 'relay';
     await ctx.answerCallbackQuery({ text: CHAINS[chainId].name });
     await replySwapPairs(ctx, s, true);
   });
@@ -1158,11 +1355,115 @@ export function createBot(): Bot {
       return;
     }
     s.swapChainId = chainId;
+    s.swapKind = 'relay';
     s.swapFromSymbol = fromSym;
     s.swapToSymbol = toSym;
+    s.swapFromToken = undefined;
+    s.swapToToken = undefined;
+    s.swapFromIsNative = undefined;
+    s.swapToIsNative = undefined;
     s.swapAmount = undefined;
     s.swapPreview = undefined;
+    s.swapTokenQuoteText = undefined;
     await ctx.answerCallbackQuery({ text: `${fromSym} → ${toSym}` });
+    await replySwapAmount(ctx, s);
+  });
+
+  // Buy custom CA: pick pay asset → paste destination CA
+  bot.callbackQuery('rswap:buyca', async (ctx) => {
+    if (!(await requireAuth(ctx))) return;
+    const s = getSession(ctx.from!.id);
+    const chainId = s.swapChainId ?? s.chainId;
+    s.swapChainId = chainId;
+    s.swapKind = 'token';
+    s.swapToToken = undefined;
+    s.swapToSymbol = undefined;
+    s.swapToIsNative = false;
+    s.swapAmount = undefined;
+    await ctx.answerCallbackQuery({ text: 'Buy custom CA' });
+    await replySwapPickPayAsset(ctx, s, 'buy');
+  });
+
+  // Sell custom CA: paste source CA → pick receive asset
+  bot.callbackQuery('rswap:sellca', async (ctx) => {
+    if (!(await requireAuth(ctx))) return;
+    const s = getSession(ctx.from!.id);
+    const chainId = s.swapChainId ?? s.chainId;
+    s.swapChainId = chainId;
+    s.swapKind = 'token';
+    s.swapFromToken = undefined;
+    s.swapFromSymbol = undefined;
+    s.swapFromIsNative = false;
+    s.swapToToken = undefined;
+    s.swapToSymbol = undefined;
+    s.swapAmount = undefined;
+    s.step = 'await_swap_from_ca';
+    await ctx.answerCallbackQuery({ text: 'Sell custom CA' });
+    try {
+      await ctx.editMessageText(
+        `💱 Sell custom token on ${CHAINS[chainId].name}\n\n` +
+          `Paste the token CA you want to sell.\n` +
+          `/cancel to abort.`,
+      );
+    } catch {
+      await ctx.reply(
+        `💱 Sell custom token on ${CHAINS[chainId].name}\n\n` +
+          `Paste the token CA you want to sell.\n` +
+          `/cancel to abort.`,
+      );
+    }
+  });
+
+  // Pay-with asset for buy-CA (from = listed, to = CA next)
+  bot.callbackQuery(/^rswap:pay:([A-Za-z0-9]+)$/, async (ctx) => {
+    if (!(await requireAuth(ctx))) return;
+    const s = getSession(ctx.from!.id);
+    const chainId = s.swapChainId ?? s.chainId;
+    const sym = ctx.match![1]!.toUpperCase();
+    const { isSwapAssetSymbol } = await import('../chain/relay.js');
+    if (!isSwapAssetSymbol(chainId, sym)) {
+      await ctx.answerCallbackQuery({ text: 'Unknown asset' });
+      return;
+    }
+    applyListedAssetAsFrom(s, chainId, sym);
+    s.swapKind = 'token';
+    s.step = 'await_swap_to_ca';
+    await ctx.answerCallbackQuery({ text: `Pay with ${sym}` });
+    try {
+      await ctx.editMessageText(
+        `💱 Buy custom token · pay with ${sym}\n` +
+          `${CHAINS[chainId].name}\n\n` +
+          `Paste the token CA you want to buy.\n` +
+          `/cancel to abort.`,
+      );
+    } catch {
+      await ctx.reply(
+        `💱 Buy custom token · pay with ${sym}\n` +
+          `Paste the token CA you want to buy.\n` +
+          `/cancel to abort.`,
+      );
+    }
+  });
+
+  // Receive asset for sell-CA (from = CA already set)
+  bot.callbackQuery(/^rswap:recv:([A-Za-z0-9]+)$/, async (ctx) => {
+    if (!(await requireAuth(ctx))) return;
+    const s = getSession(ctx.from!.id);
+    const chainId = s.swapChainId ?? s.chainId;
+    const sym = ctx.match![1]!.toUpperCase();
+    const { isSwapAssetSymbol } = await import('../chain/relay.js');
+    if (!isSwapAssetSymbol(chainId, sym)) {
+      await ctx.answerCallbackQuery({ text: 'Unknown asset' });
+      return;
+    }
+    if (!s.swapFromToken || !s.swapFromSymbol) {
+      await ctx.answerCallbackQuery({ text: 'Paste sell CA first' });
+      return;
+    }
+    applyListedAssetAsTo(s, chainId, sym);
+    s.swapKind = 'token';
+    s.swapAmount = undefined;
+    await ctx.answerCallbackQuery({ text: `Receive ${sym}` });
     await replySwapAmount(ctx, s);
   });
 
@@ -1197,16 +1498,67 @@ export function createBot(): Bot {
   bot.callbackQuery('rswap:confirm', async (ctx) => {
     if (!(await requireAuth(ctx))) return;
     const s = getSession(ctx.from!.id);
-    if (
-      s.swapChainId == null ||
-      !s.swapFromSymbol ||
-      !s.swapToSymbol ||
-      s.swapAmount == null
-    ) {
+    if (s.swapChainId == null || !s.swapFromSymbol || !s.swapToSymbol || s.swapAmount == null) {
       await ctx.answerCallbackQuery({ text: 'Session expired — /swap again' });
       return;
     }
     await ctx.answerCallbackQuery({ text: 'Swapping…' });
+
+    // Custom CA → Uniswap Trading API / local multi-hop
+    if (s.swapKind === 'token') {
+      try {
+        await ctx.editMessageText(
+          `⏳ Swapping ${s.swapFromSymbol} → ${s.swapToSymbol}…`,
+        );
+      } catch {
+        /* ignore */
+      }
+      try {
+        const { swapFlexible, NATIVE_TOKEN } = await import('../chain/swap.js');
+        const tokenIn = s.swapFromIsNative
+          ? NATIVE_TOKEN
+          : (s.swapFromToken as Address);
+        const tokenOut = s.swapToIsNative
+          ? NATIVE_TOKEN
+          : (s.swapToToken as Address);
+        if (!tokenIn || !tokenOut) {
+          throw new Error('Missing token addresses — /swap again');
+        }
+        const fromSym = s.swapFromSymbol;
+        const toSym = s.swapToSymbol;
+        const amtRaw = s.swapAmount;
+        const fromNative = s.swapFromIsNative === true;
+        const r = await swapFlexible({
+          chainId: s.swapChainId,
+          tokenIn,
+          tokenOut,
+          amountIn: amtRaw,
+          fromIsNative: fromNative,
+          toIsNative: s.swapToIsNative === true,
+        });
+        const amtIn = formatUnits(
+          amtRaw,
+          fromNative
+            ? 18
+            : (await getTokenMeta(s.swapChainId, tokenIn)).decimals,
+        );
+        clearSwapSession(s);
+        s.step = 'idle';
+        await ctx.reply(
+          `✅ Swapped ${amtIn} ${fromSym} → ${toSym}\n` +
+            `Route: ${r.routeLabel}\n` +
+            `tx: ${r.txLink}`,
+          { link_preview_options: { is_disabled: true } },
+        );
+      } catch (e) {
+        const msg = e instanceof Error ? e.message : String(e);
+        console.error('[token swap failed]', msg);
+        await ctx.reply(`Swap failed:\n${msg.slice(0, 600)}`);
+      }
+      return;
+    }
+
+    // Relay listed pairs
     const {
       previewSwap,
       executeRelayQuote,
@@ -1632,7 +1984,7 @@ export function createBot(): Bot {
       return;
     }
 
-    // Custom Relay swap amount
+    // Custom Relay / Uniswap swap amount
     if (s.step === 'await_swap_amount') {
       const raw = text.replace(/,/g, '.').replace(/[^\d.eE+-]/g, '');
       const amt = Number(raw);
@@ -1641,6 +1993,104 @@ export function createBot(): Bot {
         return;
       }
       await runSwapQuote(ctx, s, { mode: 'fixed', fixedHuman: amt });
+      return;
+    }
+
+    // /swap buy custom CA — paste destination token
+    if (s.step === 'await_swap_to_ca') {
+      const m = text.match(/0x[a-fA-F0-9]{40}/);
+      if (!m) {
+        await ctx.reply('Paste a valid token CA (0x…). /cancel to abort.');
+        return;
+      }
+      try {
+        const ca = assertAddress(m[0]!);
+        const chainId = s.swapChainId ?? s.chainId;
+        if (!s.swapFromSymbol) {
+          await ctx.reply('Session expired — start with /swap');
+          s.step = 'idle';
+          return;
+        }
+        const meta = await getTokenMeta(chainId, ca);
+        s.swapKind = 'token';
+        s.swapToToken = ca;
+        s.swapToIsNative = false;
+        s.swapToSymbol = meta.symbol || ca.slice(0, 8);
+        s.swapAmount = undefined;
+        s.step = 'idle';
+        await ctx.reply(
+          `Buying *${s.swapToSymbol}* (\`${ca}\`)\n` +
+            `Pay with: ${s.swapFromSymbol}`,
+          { parse_mode: 'Markdown' },
+        );
+        await replySwapAmount(ctx, s);
+      } catch (e) {
+        const msg = e instanceof Error ? e.message : String(e);
+        await ctx.reply(`Invalid token: ${msg.slice(0, 200)}`);
+      }
+      return;
+    }
+
+    // /swap sell custom CA — paste source token
+    if (s.step === 'await_swap_from_ca') {
+      const m = text.match(/0x[a-fA-F0-9]{40}/);
+      if (!m) {
+        await ctx.reply('Paste a valid token CA (0x…). /cancel to abort.');
+        return;
+      }
+      try {
+        const ca = assertAddress(m[0]!);
+        const chainId = s.swapChainId ?? s.chainId;
+        const meta = await getTokenMeta(chainId, ca);
+        s.swapKind = 'token';
+        s.swapFromToken = ca;
+        s.swapFromIsNative = false;
+        s.swapFromSymbol = meta.symbol || ca.slice(0, 8);
+        s.swapToToken = undefined;
+        s.swapToSymbol = undefined;
+        s.swapAmount = undefined;
+        s.step = 'idle';
+        await replySwapPickRecvAsset(ctx, s);
+      } catch (e) {
+        const msg = e instanceof Error ? e.message : String(e);
+        await ctx.reply(`Invalid token: ${msg.slice(0, 200)}`);
+      }
+      return;
+    }
+
+    // Custom wrap amount
+    if (s.step === 'await_wrap_amount') {
+      const raw = text.replace(/,/g, '.').replace(/[^\d.eE+-]/g, '');
+      const human = Number(raw);
+      if (!Number.isFinite(human) || human <= 0 || human > 1_000_000) {
+        await ctx.reply('Enter a positive amount (e.g. 0.05). /cancel to abort.');
+        return;
+      }
+      s.step = 'idle';
+      try {
+        await executeWrap(ctx, s.chainId, humanToRaw(human, 18));
+      } catch (e) {
+        const msg = e instanceof Error ? e.message : String(e);
+        await ctx.reply(`Wrap failed: ${msg.slice(0, 300)}`);
+      }
+      return;
+    }
+
+    // Custom unwrap amount
+    if (s.step === 'await_unwrap_amount') {
+      const raw = text.replace(/,/g, '.').replace(/[^\d.eE+-]/g, '');
+      const human = Number(raw);
+      if (!Number.isFinite(human) || human <= 0 || human > 1_000_000) {
+        await ctx.reply('Enter a positive amount (e.g. 0.05). /cancel to abort.');
+        return;
+      }
+      s.step = 'idle';
+      try {
+        await executeUnwrap(ctx, s.chainId, humanToRaw(human, 18));
+      } catch (e) {
+        const msg = e instanceof Error ? e.message : String(e);
+        await ctx.reply(`Unwrap failed: ${msg.slice(0, 300)}`);
+      }
       return;
     }
 
@@ -1941,6 +2391,7 @@ async function replySwapPairs(
     '../chain/relay.js'
   );
   const { formatUnits } = await import('../chain/tokens.js');
+  const { hasTradingApiKey } = await import('../chain/tradingApi.js');
   const pairs = swapPairs(chainId);
 
   // Balances for native + stable
@@ -1967,50 +2418,200 @@ async function replySwapPairs(
     }
   }
 
+  const apiNote = hasTradingApiKey()
+    ? 'Uniswap API for custom CA (v2/v3/v4 multi-hop)'
+    : 'custom CA uses local v3 multi-hop (set UNISWAP_API_KEY for best routes)';
+
   const text =
-    `💱 Swap via Relay · ${CHAINS[chainId].name}\n\n` +
+    `💱 Swap · ${CHAINS[chainId].name}\n\n` +
     `Balances:\n${balLines.join('\n')}\n\n` +
-    `Pick pair (native ↔ stable):`;
+    `Relay pairs (native ↔ stable):\n` +
+    `_or custom token CA · ${apiNote}_`;
 
   const kb = new InlineKeyboard();
   for (const p of pairs) {
     kb.text(p.label, `rswap:pair:${p.fromSymbol}:${p.toSymbol}`).row();
   }
-  // Chain switcher
-  kb.text(mark(chainId === 4663, 'Robinhood'), 'rswap:chain:4663')
+  kb.text('🛒 Buy custom CA', 'rswap:buyca')
+    .text('💸 Sell custom CA', 'rswap:sellca')
+    .row()
+    // Chain switcher
+    .text(mark(chainId === 4663, 'Robinhood'), 'rswap:chain:4663')
     .text(mark(chainId === 56, 'BSC'), 'rswap:chain:56')
     .row()
     .text('❌ Cancel', 'rswap:cancel');
 
   if (edit && ctx.callbackQuery?.message) {
     try {
-      await ctx.editMessageText(text, { reply_markup: kb });
+      await ctx.editMessageText(text, {
+        reply_markup: kb,
+        parse_mode: 'Markdown',
+      });
       return;
     } catch {
       /* fall through */
     }
   }
-  await ctx.reply(text, { reply_markup: kb });
+  await ctx.reply(text, { reply_markup: kb, parse_mode: 'Markdown' });
+}
+
+/** Pay-with assets when buying a custom CA */
+async function replySwapPickPayAsset(
+  ctx: Context,
+  s: UserSession,
+  _mode: 'buy',
+): Promise<void> {
+  const chainId = s.swapChainId!;
+  const c = CHAINS[chainId];
+  const stable = chainId === 4663 ? 'USDG' : 'USDT';
+  const kb = new InlineKeyboard()
+    .text(c.nativeSymbol, `rswap:pay:${c.nativeSymbol}`)
+    .text(c.wrappedSymbol, `rswap:pay:${c.wrappedSymbol}`)
+    .text(stable, `rswap:pay:${stable}`)
+    .row()
+    .text('← Back', `rswap:chain:${chainId}`)
+    .text('❌ Cancel', 'rswap:cancel');
+  const text =
+    `🛒 Buy custom CA · ${c.name}\n\n` +
+    `Pay with:`;
+  try {
+    await ctx.editMessageText(text, { reply_markup: kb });
+  } catch {
+    await ctx.reply(text, { reply_markup: kb });
+  }
+}
+
+/** Receive assets when selling a custom CA */
+async function replySwapPickRecvAsset(ctx: Context, s: UserSession): Promise<void> {
+  const chainId = s.swapChainId!;
+  const c = CHAINS[chainId];
+  const stable = chainId === 4663 ? 'USDG' : 'USDT';
+  const kb = new InlineKeyboard()
+    .text(c.nativeSymbol, `rswap:recv:${c.nativeSymbol}`)
+    .text(c.wrappedSymbol, `rswap:recv:${c.wrappedSymbol}`)
+    .text(stable, `rswap:recv:${stable}`)
+    .row()
+    .text('← Back', `rswap:chain:${chainId}`)
+    .text('❌ Cancel', 'rswap:cancel');
+  const text =
+    `💸 Sell ${s.swapFromSymbol ?? 'token'} · ${c.name}\n` +
+    `\`${s.swapFromToken}\`\n\n` +
+    `Receive:`;
+  try {
+    await ctx.editMessageText(text, {
+      reply_markup: kb,
+      parse_mode: 'Markdown',
+    });
+  } catch {
+    await ctx.reply(text, { reply_markup: kb, parse_mode: 'Markdown' });
+  }
+}
+
+function applyListedAssetAsFrom(
+  s: UserSession,
+  chainId: SupportedChainId,
+  sym: string,
+): void {
+  const c = CHAINS[chainId];
+  const u = sym.toUpperCase();
+  s.swapFromSymbol = u;
+  if (u === c.nativeSymbol.toUpperCase()) {
+    s.swapFromIsNative = true;
+    s.swapFromToken = '0x0000000000000000000000000000000000000000' as Address;
+  } else if (u === c.wrappedSymbol.toUpperCase()) {
+    s.swapFromIsNative = false;
+    s.swapFromToken = c.wrapped;
+  } else if (u === 'USDG' && c.usdg) {
+    s.swapFromIsNative = false;
+    s.swapFromToken = c.usdg;
+  } else if (u === 'USDT' && c.usdt) {
+    s.swapFromIsNative = false;
+    s.swapFromToken = c.usdt;
+  } else if (u === 'USDC' && c.usdc) {
+    s.swapFromIsNative = false;
+    s.swapFromToken = c.usdc;
+  } else {
+    throw new Error(`Unknown asset ${sym}`);
+  }
+}
+
+function applyListedAssetAsTo(
+  s: UserSession,
+  chainId: SupportedChainId,
+  sym: string,
+): void {
+  const c = CHAINS[chainId];
+  const u = sym.toUpperCase();
+  s.swapToSymbol = u;
+  if (u === c.nativeSymbol.toUpperCase()) {
+    s.swapToIsNative = true;
+    s.swapToToken = '0x0000000000000000000000000000000000000000' as Address;
+  } else if (u === c.wrappedSymbol.toUpperCase()) {
+    s.swapToIsNative = false;
+    s.swapToToken = c.wrapped;
+  } else if (u === 'USDG' && c.usdg) {
+    s.swapToIsNative = false;
+    s.swapToToken = c.usdg;
+  } else if (u === 'USDT' && c.usdt) {
+    s.swapToIsNative = false;
+    s.swapToToken = c.usdt;
+  } else if (u === 'USDC' && c.usdc) {
+    s.swapToIsNative = false;
+    s.swapToToken = c.usdc;
+  } else {
+    throw new Error(`Unknown asset ${sym}`);
+  }
 }
 
 async function replySwapAmount(ctx: Context, s: UserSession): Promise<void> {
   const chainId = s.swapChainId!;
-  const { getBridgeAsset, getBridgeableBalance } = await import('../chain/relay.js');
   const { formatUnits } = await import('../chain/tokens.js');
-  const asset = getBridgeAsset(chainId, s.swapFromSymbol!);
   let balStr = '?';
-  try {
-    const bal = await withTimeout(getBridgeableBalance(chainId, asset), 10_000, 'bal');
-    balStr = formatUnits(bal, asset.decimals, 6);
-  } catch {
-    /* ok */
+  let gasNote = '';
+
+  if (s.swapKind === 'token') {
+    try {
+      if (s.swapFromIsNative) {
+        const { getWrappableNative } = await import('../chain/wrap.js');
+        const bal = await withTimeout(getWrappableNative(chainId), 10_000, 'bal');
+        balStr = formatUnits(bal, 18, 6);
+        gasNote = ' (gas reserved)';
+      } else if (s.swapFromToken) {
+        const bal = await withTimeout(
+          getTokenBalance(chainId, s.swapFromToken),
+          10_000,
+          'bal',
+        );
+        const meta = await getTokenMeta(chainId, s.swapFromToken);
+        balStr = formatUnits(bal, meta.decimals, 6);
+      }
+    } catch {
+      /* ok */
+    }
+  } else {
+    const { getBridgeAsset, getBridgeableBalance } = await import('../chain/relay.js');
+    try {
+      const asset = getBridgeAsset(chainId, s.swapFromSymbol!);
+      const bal = await withTimeout(getBridgeableBalance(chainId, asset), 10_000, 'bal');
+      balStr = formatUnits(bal, asset.decimals, 6);
+      if (asset.isNative) gasNote = ' (gas reserved)';
+    } catch {
+      /* ok */
+    }
   }
 
+  const via =
+    s.swapKind === 'token' ? 'Uniswap' : 'Relay';
   const text =
-    `💱 ${CHAINS[chainId].name}\n` +
+    `💱 ${CHAINS[chainId].name} · ${via}\n` +
     `${s.swapFromSymbol} → ${s.swapToSymbol}\n` +
-    `Available: ${balStr} ${s.swapFromSymbol}` +
-    (asset.isNative ? ' (gas reserved)' : '') +
+    (s.swapKind === 'token' && s.swapToToken && !s.swapToIsNative
+      ? `To: \`${s.swapToToken}\`\n`
+      : '') +
+    (s.swapKind === 'token' && s.swapFromToken && !s.swapFromIsNative
+      ? `From: \`${s.swapFromToken}\`\n`
+      : '') +
+    `Available: ${balStr} ${s.swapFromSymbol}${gasNote}` +
     `\n\nPick amount:`;
 
   const kb = new InlineKeyboard()
@@ -2024,9 +2625,12 @@ async function replySwapAmount(ctx: Context, s: UserSession): Promise<void> {
     .text('❌ Cancel', 'rswap:cancel');
 
   try {
-    await ctx.editMessageText(text, { reply_markup: kb });
+    await ctx.editMessageText(text, {
+      reply_markup: kb,
+      parse_mode: 'Markdown',
+    });
   } catch {
-    await ctx.reply(text, { reply_markup: kb });
+    await ctx.reply(text, { reply_markup: kb, parse_mode: 'Markdown' });
   }
 }
 
@@ -2043,6 +2647,88 @@ async function runSwapQuote(
     return;
   }
 
+  // ── Custom CA via Uniswap ────────────────────────────────────────────
+  if (s.swapKind === 'token') {
+    try {
+      const chainId = s.swapChainId;
+      let fromDecimals = 18;
+      let bal = 0n;
+      if (s.swapFromIsNative) {
+        const { getWrappableNative } = await import('../chain/wrap.js');
+        bal = await getWrappableNative(chainId);
+        fromDecimals = 18;
+      } else if (s.swapFromToken) {
+        const meta = await getTokenMeta(chainId, s.swapFromToken);
+        fromDecimals = meta.decimals;
+        bal = await getTokenBalance(chainId, s.swapFromToken);
+      } else {
+        throw new Error('Missing from token');
+      }
+
+      let toDecimals = 18;
+      if (s.swapToIsNative) {
+        toDecimals = 18;
+      } else if (s.swapToToken) {
+        toDecimals = (await getTokenMeta(chainId, s.swapToToken)).decimals;
+      }
+
+      let amount: bigint;
+      if (amountSpec.mode === 'raw') {
+        amount = amountSpec.amount;
+      } else if (amountSpec.mode === 'percent') {
+        amount = parsePercentOfBalance(bal, amountSpec.percent);
+      } else {
+        amount = humanToRaw(amountSpec.fixedHuman, fromDecimals);
+        if (amount > bal) amount = bal;
+      }
+      if (amount <= 0n) throw new Error('Amount is 0 — check balance');
+
+      s.swapAmount = amount;
+      s.step = 'swap_confirm';
+
+      const statusMsg = await ctx.reply('⏳ Fetching Uniswap quote…');
+      const { previewFlexibleSwap, NATIVE_TOKEN } = await import('../chain/swap.js');
+      const preview = await previewFlexibleSwap({
+        chainId,
+        tokenIn: s.swapFromIsNative
+          ? NATIVE_TOKEN
+          : (s.swapFromToken as Address),
+        tokenOut: s.swapToIsNative
+          ? NATIVE_TOKEN
+          : (s.swapToToken as Address),
+        amountIn: amount,
+        fromIsNative: s.swapFromIsNative === true,
+        toIsNative: s.swapToIsNative === true,
+        fromSymbol: s.swapFromSymbol,
+        toSymbol: s.swapToSymbol,
+        fromDecimals,
+        toDecimals,
+      });
+      s.swapTokenQuoteText = preview.text;
+
+      const kb = new InlineKeyboard()
+        .text('✅ Confirm swap', 'rswap:confirm')
+        .text('🔄 Refresh', 'rswap:refresh')
+        .row()
+        .text('← Pairs', `rswap:chain:${chainId}`)
+        .text('❌ Cancel', 'rswap:cancel');
+
+      try {
+        await ctx.api.editMessageText(ctx.chat!.id, statusMsg.message_id, preview.text, {
+          reply_markup: kb,
+        });
+      } catch {
+        await ctx.reply(preview.text, { reply_markup: kb });
+      }
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      console.error('[token swap quote]', msg);
+      await ctx.reply(`Quote failed:\n${msg.slice(0, 500)}`);
+    }
+    return;
+  }
+
+  // ── Relay listed pairs ───────────────────────────────────────────────
   const {
     getBridgeAsset,
     getBridgeableBalance,
@@ -3011,4 +3697,68 @@ async function handleCloseMenu(ctx: Context): Promise<void> {
     const msg = e instanceof Error ? e.message : String(e);
     await ctx.reply(`Close menu failed: ${msg}`);
   }
+}
+
+/** Parse "all" | human number → raw wei, capped at maxAvailable. */
+function parseWrapArg(arg: string, maxAvailable: bigint): bigint | null {
+  const t = arg.trim().toLowerCase();
+  if (t === 'all' || t === 'max' || t === '100%') return maxAvailable;
+  const n = Number(t.replace(/,/g, '.').replace(/[^\d.eE+-]/g, ''));
+  if (!Number.isFinite(n) || n <= 0) return null;
+  const raw = humanToRaw(n, 18);
+  return raw > maxAvailable ? maxAvailable : raw;
+}
+
+async function executeWrap(
+  ctx: Context,
+  chainId: SupportedChainId,
+  amount: bigint,
+  editProgress = false,
+): Promise<void> {
+  const c = CHAINS[chainId];
+  const msg =
+    `⏳ Wrapping ${formatUnits(amount, 18)} ${c.nativeSymbol} → ${c.wrappedSymbol}…`;
+  if (editProgress) {
+    try {
+      await ctx.editMessageText(msg);
+    } catch {
+      await ctx.reply(msg);
+    }
+  } else {
+    await ctx.reply(msg);
+  }
+  const r = await wrapNative(chainId, amount);
+  clearWrapSession(getSession(ctx.from!.id));
+  await ctx.reply(
+    `✅ Wrapped ${formatUnits(r.amount, 18)} ${c.nativeSymbol} → ${c.wrappedSymbol}\n` +
+      `tx: ${txUrl(chainId, r.hash)}`,
+    { link_preview_options: { is_disabled: true } },
+  );
+}
+
+async function executeUnwrap(
+  ctx: Context,
+  chainId: SupportedChainId,
+  amount: bigint,
+  editProgress = false,
+): Promise<void> {
+  const c = CHAINS[chainId];
+  const msg =
+    `⏳ Unwrapping ${formatUnits(amount, 18)} ${c.wrappedSymbol} → ${c.nativeSymbol}…`;
+  if (editProgress) {
+    try {
+      await ctx.editMessageText(msg);
+    } catch {
+      await ctx.reply(msg);
+    }
+  } else {
+    await ctx.reply(msg);
+  }
+  const r = await unwrapNative(chainId, amount);
+  clearWrapSession(getSession(ctx.from!.id));
+  await ctx.reply(
+    `✅ Unwrapped ${formatUnits(r.amount, 18)} ${c.wrappedSymbol} → ${c.nativeSymbol}\n` +
+      `tx: ${txUrl(chainId, r.hash)}`,
+    { link_preview_options: { is_disabled: true } },
+  );
 }

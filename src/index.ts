@@ -12,6 +12,10 @@ async function main() {
   console.log('Wallet source:', config.walletSource, `(${config.walletPath})`);
   console.log('Allowed users:', [...config.allowedUserIds].join(', '));
   console.log('Chains: 4663 (Robinhood), 56 (BSC)');
+  console.log(
+    'Uniswap Trading API:',
+    process.env.UNISWAP_API_KEY?.trim() ? 'configured' : 'off (local v3 multi-hop only)',
+  );
 
   const bot = createBot();
 
@@ -31,7 +35,9 @@ async function main() {
       { command: 'settings', description: 'Chain, width, amount, auto-swaps, TP/SL' },
       { command: 'wallet', description: 'Hot wallet balances' },
       { command: 'bridge', description: 'Bridge RH ↔ BSC via Relay' },
-      { command: 'swap', description: 'Swap native ↔ stable via Relay' },
+      { command: 'swap', description: 'Swap native↔stable or custom CA' },
+      { command: 'wrap', description: 'Wrap native → WETH/WBNB' },
+      { command: 'unwrap', description: 'Unwrap WETH/WBNB → native' },
       { command: 'revoke', description: 'Revoke unlimited token approvals' },
       { command: 'list', description: 'Open LP positions + close' },
       { command: 'close', description: 'Close a position' },
