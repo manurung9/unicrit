@@ -33,6 +33,12 @@ export const RELAY_SPENDERS = {
   ] as Address[],
 } as const;
 
+/** Across Swap API deposit/spender contracts seen on RH + BSC quotes. */
+export const ACROSS_SPENDERS = {
+  /** Universal Swap / Spoke entry used by /swap/approval on BSC (and similar) */
+  swapEntry: '0x10D8b8DaA26d307489803e10477De69C0492B610' as Address,
+} as const;
+
 const MAX_UINT160 = (1n << 160n) - 1n;
 
 export type ApprovalKind = 'erc20' | 'permit2';
@@ -59,6 +65,7 @@ export function knownSpenders(chainId: SupportedChainId): SpenderInfo[] {
     { address: c.v4PositionManager, label: 'v4 POSM' },
     { address: RELAY_SPENDERS.erc20Router, label: 'Relay Router' },
     { address: RELAY_SPENDERS.approvalProxy, label: 'Relay ApprovalProxy' },
+    { address: ACROSS_SPENDERS.swapEntry, label: 'Across Swap' },
   ];
   let i = 0;
   for (const s of RELAY_SPENDERS.solvers) {

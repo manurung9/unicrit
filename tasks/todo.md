@@ -1,27 +1,22 @@
-# Bridge: Robinhood ↔ BSC via Relay
+# Bridge/Swap: Across + Relay best-quote aggregation
 
 ## Goal
-Add `/bridge` so the hot wallet can bridge between Robinhood (4663) and BSC (56) using Relay API.
-
-## Asset matrix
-| From RH | To BSC |
-|---------|--------|
-| USDG, ETH, WETH | USDT, BNB, WBNB |
-
-| From BSC | To RH |
-|----------|-------|
-| USDT, BNB, WBNB | USDG, ETH, WETH |
-
-Suggested same-kind pairs: USDG↔USDT, ETH↔BNB, WETH↔WBNB (cross pairs allowed).
+Integrate Across Swap API alongside Relay. Race both providers and execute the better expected output.
 
 ## Plan
-- [x] `src/chain/relay.ts` — quote/v2, execute transaction+signature steps, poll status/v3
-- [x] Bridge asset constants + session steps
-- [x] Bot: `/bridge` flow (direction → from → to → amount → quote → confirm)
-- [x] Register command, `.env.example` `RELAY_API_KEY`, README
-- [x] `npm run typecheck`
+- [x] `src/chain/across.ts` — GET /swap/approval, execute approvalTxns + swapTx, poll /deposit/status
+- [x] `src/chain/aggregate.ts` — parallel quotes, pick max amountOut, unified format/execute
+- [x] Bot `/bridge` + listed `/swap` use aggregator (re-quote on confirm)
+- [x] Session types → AggregatedPreview
+- [x] Revoke known Across spender; env example + README
+- [x] `npm run typecheck` clean
+- [x] Live quote race: BSC USDT→RH USDG (Relay vs Across both return quotes)
+
+## Notes
+- Across currently quotes **BSC → Robinhood** well; **Robinhood → BSC** often returns "No bridge routes" (falls back to Relay).
+- Same-chain swaps usually Relay-only (Across is crosschain-first).
+- Credentials: `ACROSS_API_KEY` + `ACROSS_INTEGRATOR_ID` in `.env` (never commit).
 
 ## Review
-- Live quotes verified for USDG↔USDT, ETH↔BNB, WETH↔WBNB and cross pairs.
+- Smoke: 1 USDT BSC→USDG RH → Relay ~0.950631, Across ~0.947273 → winner Relay.
 - Typecheck clean.
-- Execution path: re-quote on confirm → approve/deposit txs → poll `/intents/status/v3`.

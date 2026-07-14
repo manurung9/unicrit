@@ -2,7 +2,7 @@ import type { Address } from 'viem';
 import type { SupportedChainId } from '../config.js';
 import type { ListedPool } from '../chain/pools.js';
 import { getUserPrefs, type DepositMode, type SizeMode } from '../db/index.js';
-import type { BridgePreview } from '../chain/relay.js';
+import type { AggregatedPreview } from '../chain/aggregate.js';
 import type { FoundApproval } from '../chain/revoke.js';
 
 export type FlowStep =
@@ -56,8 +56,8 @@ export type UserSession = {
   bridgeFromSymbol?: string;
   bridgeToSymbol?: string;
   bridgeAmount?: bigint;
-  bridgePreview?: BridgePreview;
-  /** /swap (Relay same-chain native↔stable, or Uniswap custom CA) */
+  bridgePreview?: AggregatedPreview;
+  /** /swap (Relay/Across same-chain native↔stable, or Uniswap custom CA) */
   swapChainId?: SupportedChainId;
   swapKind?: SwapKind;
   swapFromSymbol?: string;
@@ -68,7 +68,7 @@ export type UserSession = {
   swapFromIsNative?: boolean;
   swapToIsNative?: boolean;
   swapAmount?: bigint;
-  swapPreview?: BridgePreview;
+  swapPreview?: AggregatedPreview;
   /** Uniswap custom quote lines (when swapKind=token) */
   swapTokenQuoteText?: string;
   /** /revoke scanned approvals */

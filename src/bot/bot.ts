@@ -135,13 +135,13 @@ Close flow
 1. /list → Close → Confirm (anti fat-finger)
 2. Auto-swap (settings): OFF · →ETH (meme+USDG) · →USDG (meme)
 
-Bridge (Relay)
-1. /bridge — Robinhood ↔ BSC
+Bridge
+1. /bridge — Robinhood ↔ BSC (best of Relay + Across)
 2. Pick direction → from token → to token → amount
 3. Quote → Confirm (USDG/ETH/WETH ↔ USDT/BNB/WBNB)
 
 Swap
-1. /swap — same-chain native ↔ stable (Relay) or custom CA (Uniswap)
+1. /swap — same-chain native ↔ stable (best quote) or custom CA (Uniswap)
 2. ETH↔USDG (RH) · BNB↔USDT (BSC) · wrapped variants
 3. Buy/Sell custom token CA (Trading API multi-hop v2/v3/v4)
 4. Amount → Quote → Confirm
@@ -152,7 +152,7 @@ Wrap
 3. Optional amount: /wrap 0.05 · /unwrap all
 
 Security
-1. /revoke — scan & zero unlimited approvals (Uniswap · Permit2 · Relay)
+1. /revoke — scan & zero unlimited approvals (Uniswap · Permit2 · Relay · Across)
 
 Commands
 /settings · /wallet · /bridge · /swap · /wrap · /unwrap · /revoke · /list · /close · /tokens · /pnl · /history · /generate #id · /tp #id · /add · /cancel · /help
@@ -1607,19 +1607,19 @@ export function createBot(): Bot {
       return;
     }
 
-    // Relay listed pairs
+    // Listed pairs: best of Relay + Across
     const {
-      previewSwap,
-      executeRelayQuote,
-      formatSwapResult,
-    } = await import('../chain/relay.js');
+      previewAggregatedSwap,
+      executeAggregatedQuote,
+      formatAggregatedResult,
+    } = await import('../chain/aggregate.js');
     try {
-      await ctx.editMessageText('⏳ Getting fresh quote…');
+      await ctx.editMessageText('⏳ Getting best quote (Relay + Across)…');
     } catch {
       /* ignore */
     }
     try {
-      const preview = await previewSwap({
+      const preview = await previewAggregatedSwap({
         chainId: s.swapChainId,
         fromSymbol: s.swapFromSymbol,
         toSymbol: s.swapToSymbol,
@@ -1628,12 +1628,12 @@ export function createBot(): Bot {
       s.swapPreview = preview;
       try {
         await ctx.editMessageText(
-          `⏳ Swapping ${preview.amountInFormatted} ${preview.from.symbol} → ${preview.to.symbol}…`,
+          `⏳ Swapping via ${preview.provider === 'across' ? 'Across' : 'Relay'}: ${preview.amountInFormatted} ${preview.from.symbol} → ${preview.to.symbol}…`,
         );
       } catch {
         /* ignore */
       }
-      const result = await executeRelayQuote(preview.quote, async (msg) => {
+      const result = await executeAggregatedQuote(preview, async (msg) => {
         try {
           await ctx.editMessageText(`⏳ ${msg}`);
         } catch {
@@ -1642,12 +1642,12 @@ export function createBot(): Bot {
       });
       clearSwapSession(s);
       s.step = 'idle';
-      await ctx.reply(formatSwapResult(result, preview), {
+      await ctx.reply(formatAggregatedResult(result, preview), {
         link_preview_options: { is_disabled: true },
       });
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
-      console.error('[relay swap failed]', msg);
+      console.error('[aggregated swap failed]', msg);
       await ctx.reply(`Swap failed:\n${msg.slice(0, 600)}`);
     }
   });
@@ -1794,7 +1794,7 @@ export function createBot(): Bot {
     }
   });
 
-  // ── /bridge (Relay: Robinhood ↔ BSC) ─────────────────────────────────────
+  // ── /bridge (best of Relay + Across: Robinhood ↔ BSC) ───────────────────
   bot.command('bridge', async (ctx) => {
     if (!(await requireAuth(ctx))) return;
     resetFlow(ctx.from!.id);
@@ -1903,20 +1903,20 @@ export function createBot(): Bot {
     await ctx.answerCallbackQuery({ text: 'Bridging…' });
 
     const {
-      previewBridge,
-      executeRelayQuote,
-      formatBridgeResult,
-    } = await import('../chain/relay.js');
+      previewAggregatedBridge,
+      executeAggregatedQuote,
+      formatAggregatedResult,
+    } = await import('../chain/aggregate.js');
 
     try {
-      await ctx.editMessageText('⏳ Getting fresh quote…');
+      await ctx.editMessageText('⏳ Getting best quote (Relay + Across)…');
     } catch {
       /* ignore */
     }
 
     try {
-      // Re-quote so steps/calldata are fresh
-      const preview = await previewBridge({
+      // Re-quote so steps/calldata are fresh (race providers again)
+      const preview = await previewAggregatedBridge({
         fromChain: s.bridgeFromChain,
         toChain: s.bridgeToChain,
         fromSymbol: s.bridgeFromSymbol,
@@ -1927,13 +1927,13 @@ export function createBot(): Bot {
 
       try {
         await ctx.editMessageText(
-          `⏳ Bridging ${preview.amountInFormatted} ${preview.from.symbol} → ${preview.to.symbol}…`,
+          `⏳ Bridging via ${preview.provider === 'across' ? 'Across' : 'Relay'}: ${preview.amountInFormatted} ${preview.from.symbol} → ${preview.to.symbol}…`,
         );
       } catch {
         /* ignore */
       }
 
-      const result = await executeRelayQuote(preview.quote, async (msg) => {
+      const result = await executeAggregatedQuote(preview, async (msg) => {
         try {
           await ctx.editMessageText(`⏳ ${msg}`);
         } catch {
@@ -1943,7 +1943,7 @@ export function createBot(): Bot {
 
       clearBridgeSession(s);
       s.step = 'idle';
-      await ctx.reply(formatBridgeResult(result, preview), {
+      await ctx.reply(formatAggregatedResult(result, preview), {
         link_preview_options: { is_disabled: true },
       });
     } catch (e) {
@@ -2573,7 +2573,7 @@ async function replySwapPairs(
   const text =
     `💱 Swap · ${CHAINS[chainId].name}\n\n` +
     `Balances:\n${balLines.join('\n')}\n\n` +
-    `Relay pairs (native ↔ stable):\n` +
+    `Listed pairs (native ↔ stable · best of Relay + Across):\n` +
     `_or custom token CA · ${apiNote}_`;
 
   const kb = new InlineKeyboard();
@@ -2749,7 +2749,7 @@ async function replySwapAmount(ctx: Context, s: UserSession): Promise<void> {
   }
 
   const via =
-    s.swapKind === 'token' ? 'Uniswap' : 'Relay';
+    s.swapKind === 'token' ? 'Uniswap' : 'best quote';
   const text =
     `💱 ${CHAINS[chainId].name} · ${via}\n` +
     `${s.swapFromSymbol} → ${s.swapToSymbol}\n` +
@@ -2876,14 +2876,16 @@ async function runSwapQuote(
     return;
   }
 
-  // ── Relay listed pairs ───────────────────────────────────────────────
+  // ── Listed pairs: best of Relay + Across ─────────────────────────────
   const {
     getBridgeAsset,
     getBridgeableBalance,
     resolveBridgeAmount,
-    previewSwap,
-    formatSwapPreviewRelay,
   } = await import('../chain/relay.js');
+  const {
+    previewAggregatedSwap,
+    formatAggregatedSwapPreview,
+  } = await import('../chain/aggregate.js');
 
   try {
     const fromAsset = getBridgeAsset(s.swapChainId, s.swapFromSymbol);
@@ -2908,8 +2910,8 @@ async function runSwapQuote(
     s.swapAmount = amount;
     s.step = 'swap_confirm';
 
-    const statusMsg = await ctx.reply('⏳ Fetching Relay quote…');
-    const preview = await previewSwap({
+    const statusMsg = await ctx.reply('⏳ Comparing Relay + Across quotes…');
+    const preview = await previewAggregatedSwap({
       chainId: s.swapChainId,
       fromSymbol: s.swapFromSymbol,
       toSymbol: s.swapToSymbol,
@@ -2924,7 +2926,7 @@ async function runSwapQuote(
       .text('← Amount', `rswap:pair:${s.swapFromSymbol}:${s.swapToSymbol}`)
       .text('❌ Cancel', 'rswap:cancel');
 
-    const text = formatSwapPreviewRelay(preview);
+    const text = formatAggregatedSwapPreview(preview);
     try {
       await ctx.api.editMessageText(ctx.chat!.id, statusMsg.message_id, text, {
         reply_markup: kb,
@@ -2934,7 +2936,7 @@ async function runSwapQuote(
     }
   } catch (e) {
     const msg = e instanceof Error ? e.message : String(e);
-    console.error('[relay swap quote]', msg);
+    console.error('[aggregated swap quote]', msg);
     await ctx.reply(`Quote failed:\n${msg.slice(0, 500)}`);
   }
 }
@@ -2942,7 +2944,7 @@ async function runSwapQuote(
 async function replyRevokeMenu(ctx: Context): Promise<void> {
   const text =
     `🔒 Revoke approvals\n\n` +
-    `Scans unlimited ERC-20 / Permit2 allowances to Uniswap, Permit2, and Relay.\n` +
+    `Scans unlimited ERC-20 / Permit2 allowances to Uniswap, Permit2, Relay, and Across.\n` +
     `Sets allowance to 0 so a compromised contract can't pull tokens.\n\n` +
     `Pick chains to scan:`;
   const kb = new InlineKeyboard()
@@ -3031,8 +3033,9 @@ async function replyRevokeList(
 
 async function replyBridgeDirection(ctx: Context, edit = false): Promise<void> {
   const text =
-    `🌉 Bridge via Relay\n\n` +
+    `🌉 Bridge (best of Relay + Across)\n\n` +
     `Robinhood (USDG · ETH · WETH) ↔ BSC (USDT · BNB · WBNB)\n` +
+    `Quotes race both providers — you get the best output.\n` +
     `Pick direction:`;
   const kb = new InlineKeyboard()
     .text('Robinhood → BSC', 'bridge:dir:4663:56')
@@ -3174,9 +3177,11 @@ async function runBridgeQuote(
     getBridgeAsset,
     getBridgeableBalance,
     resolveBridgeAmount,
-    previewBridge,
-    formatBridgePreview,
   } = await import('../chain/relay.js');
+  const {
+    previewAggregatedBridge,
+    formatAggregatedBridgePreview,
+  } = await import('../chain/aggregate.js');
 
   try {
     const fromAsset = getBridgeAsset(s.bridgeFromChain, s.bridgeFromSymbol);
@@ -3201,8 +3206,8 @@ async function runBridgeQuote(
     s.bridgeAmount = amount;
     s.step = 'bridge_confirm';
 
-    const statusMsg = await ctx.reply('⏳ Fetching Relay quote…');
-    const preview = await previewBridge({
+    const statusMsg = await ctx.reply('⏳ Comparing Relay + Across quotes…');
+    const preview = await previewAggregatedBridge({
       fromChain: s.bridgeFromChain,
       toChain: s.bridgeToChain,
       fromSymbol: s.bridgeFromSymbol,
@@ -3218,7 +3223,7 @@ async function runBridgeQuote(
       .text('← Amount', `bridge:to:${s.bridgeToSymbol}`)
       .text('❌ Cancel', 'bridge:cancel');
 
-    const text = formatBridgePreview(preview);
+    const text = formatAggregatedBridgePreview(preview);
     try {
       await ctx.api.editMessageText(ctx.chat!.id, statusMsg.message_id, text, {
         reply_markup: kb,

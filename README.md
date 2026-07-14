@@ -16,9 +16,9 @@ Paste a token CA → confirm → mint. Manage positions, close LP, and swap left
 | **List / close** | Compact positions + close buttons (v3 NPM + v4 POSM) |
 | **PnL** | Deposit / withdrawal ledger + live mark (DexScreener) |
 | **Tokens** | List non-core ERC-20s (Alchemy) · swap → ETH via SwapRouter02 |
-| **Bridge** | Robinhood ↔ BSC via [Relay](https://relay.link) (USDG/ETH/WETH ↔ USDT/BNB/WBNB) |
-| **Swap** | `/swap` same-chain native ↔ stable via Relay (ETH↔USDG · BNB↔USDT) |
-| **Revoke** | `/revoke` zeros unlimited ERC-20/Permit2 allowances (Uniswap · Permit2 · Relay) |
+| **Bridge** | Robinhood ↔ BSC — best quote from [Relay](https://relay.link) + [Across](https://across.to) (USDG/ETH/WETH ↔ USDT/BNB/WBNB) |
+| **Swap** | `/swap` same-chain native ↔ stable (Relay + Across) · custom CA via Uniswap |
+| **Revoke** | `/revoke` zeros unlimited ERC-20/Permit2 allowances (Uniswap · Permit2 · Relay · Across) |
 
 ## Stack
 
@@ -52,6 +52,8 @@ npm run dev
 | `RPC_56` | BSC RPC |
 | `PRIVATE_KEY` | Optional; else auto-generated into `data/hot-wallet.json` |
 | `RELAY_API_KEY` | Optional; higher rate limits for `/bridge` ([get key](https://docs.relay.link/references/api/api-keys)) |
+| `ACROSS_API_KEY` | Optional; Across Swap API for best-quote aggregation with Relay ([docs](https://docs.across.to/api-reference)) |
+| `ACROSS_INTEGRATOR_ID` | Optional; Across integrator id (required with `ACROSS_API_KEY`) |
 | `UNISWAP_API_KEY` | Optional; Uniswap Trading API for multi-hop v2/v3/v4 auto-swaps after close ([portal](https://developers.uniswap.org/)) |
 
 ## Security (read this)

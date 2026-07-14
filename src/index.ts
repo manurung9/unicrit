@@ -16,6 +16,12 @@ async function main() {
     'Uniswap Trading API:',
     process.env.UNISWAP_API_KEY?.trim() ? 'configured' : 'off (local v3 multi-hop only)',
   );
+  console.log(
+    'Across API:',
+    process.env.ACROSS_API_KEY?.trim() && process.env.ACROSS_INTEGRATOR_ID?.trim()
+      ? 'configured (quote aggregation with Relay)'
+      : 'off (Relay only)',
+  );
 
   const bot = createBot();
 
@@ -34,7 +40,7 @@ async function main() {
       { command: 'help', description: 'Show help' },
       { command: 'settings', description: 'Chain, width, amount, auto-swaps, TP/SL' },
       { command: 'wallet', description: 'Hot wallet balances' },
-      { command: 'bridge', description: 'Bridge RH ↔ BSC via Relay' },
+      { command: 'bridge', description: 'Bridge RH ↔ BSC (best quote)' },
       { command: 'swap', description: 'Swap native↔stable or custom CA' },
       { command: 'wrap', description: 'Wrap native → WETH/WBNB' },
       { command: 'unwrap', description: 'Unwrap WETH/WBNB → native' },
