@@ -2301,54 +2301,151 @@ async function executeClosePosition(
   try {
     // Snapshot wallet balances of position tokens BEFORE close so auto-swap
     // only spends the delta from THIS exit — never reserved ETH/USDG left in wallet.
+    // IMPORTANT: use full balance delta (principal + fees). Never cap to the
+    // pre-close estimate — that dropped unclaimed fees from auto-swap.
     const { getTokenBalance } = await import('../chain/tokens.js');
+    const { getNativeBalance } = await import('../chain/wrap.js');
     const balBefore = new Map<string, bigint>();
+    const snapshotted = new Set<string>();
+    const NATIVE_KEY = 'native';
     const snapAddr = async (a: Address) => {
+      const key = a.toLowerCase();
       try {
-        balBefore.set(a.toLowerCase(), await getTokenBalance(chainId, a));
+        balBefore.set(key, await getTokenBalance(chainId, a));
       } catch {
-        balBefore.set(a.toLowerCase(), 0n);
+        balBefore.set(key, 0n);
       }
+      snapshotted.add(key);
     };
+    const snapNative = async () => {
+      try {
+        balBefore.set(NATIVE_KEY, await getNativeBalance(chainId));
+      } catch {
+        balBefore.set(NATIVE_KEY, 0n);
+      }
+      snapshotted.add(NATIVE_KEY);
+    };
+
     await snapAddr(CHAINS[chainId].wrapped);
+    await snapNative(); // v4 TAKE can deliver native ETH/BNB for native currency pools
     if (CHAINS[chainId].usdg) await snapAddr(CHAINS[chainId].usdg!);
     if (CHAINS[chainId].usdt) await snapAddr(CHAINS[chainId].usdt!);
     if (CHAINS[chainId].usdc) await snapAddr(CHAINS[chainId].usdc!);
 
+    // Prefer direct position lookup (list can miss / race)
     try {
-      const opens = await listPositions(chainId);
-      const live = opens.find(
-        (p) => p.tokenId === tokenId && (p.protocol ?? 'v3') === protocol,
-      );
-      if (live) {
-        await snapAddr(live.token0);
-        await snapAddr(live.token1);
+      if (protocol === 'v4') {
+        const { getV4Position } = await import('../chain/v4.js');
+        const live = await getV4Position(chainId, tokenId);
+        if (live) {
+          await snapAddr(live.token0);
+          await snapAddr(live.token1);
+        }
+      } else {
+        const { getPosition } = await import('../chain/positions.js');
+        const live = await getPosition(chainId, tokenId);
+        if (live) {
+          await snapAddr(live.token0);
+          await snapAddr(live.token1);
+        }
       }
     } catch {
-      /* ok */
+      try {
+        const opens = await listPositions(chainId);
+        const live = opens.find(
+          (p) => p.tokenId === tokenId && (p.protocol ?? 'v3') === protocol,
+        );
+        if (live) {
+          await snapAddr(live.token0);
+          await snapAddr(live.token1);
+        }
+      } catch {
+        /* ok */
+      }
     }
 
     const result = await closePosition(chainId, tokenId, protocol);
 
+    /**
+     * Recovered amount for auto-swap = actual wallet increase from this close
+     * (principal + fees). Do NOT cap to the pre-close estimate.
+     * For WETH/WBNB also add native delta (v4 native currency settlements).
+     */
     const recoveredAmt = async (addr: Address, estimate: bigint): Promise<bigint> => {
       const key = addr.toLowerCase();
-      let after = 0n;
+      const wrapped = CHAINS[chainId].wrapped.toLowerCase();
+      let afterErc20 = 0n;
       try {
-        after = await getTokenBalance(chainId, addr);
+        afterErc20 = await getTokenBalance(chainId, addr);
       } catch {
-        return estimate;
+        afterErc20 = 0n;
       }
-      const before = balBefore.get(key) ?? 0n;
-      const delta = after > before ? after - before : 0n;
-      if (delta > 0n && estimate > 0n) return delta < estimate ? delta : estimate;
-      if (delta > 0n) return delta;
-      return estimate;
+      const beforeErc20 = balBefore.get(key) ?? 0n;
+      let delta =
+        snapshotted.has(key) && afterErc20 > beforeErc20
+          ? afterErc20 - beforeErc20
+          : 0n;
+
+      // Native leg (v4): ETH/BNB received for wrapped-side of the pair
+      if (key === wrapped && snapshotted.has(NATIVE_KEY)) {
+        let afterNat = 0n;
+        try {
+          afterNat = await getNativeBalance(chainId);
+        } catch {
+          afterNat = 0n;
+        }
+        const beforeNat = balBefore.get(NATIVE_KEY) ?? 0n;
+        if (afterNat > beforeNat) {
+          delta += afterNat - beforeNat;
+        }
+      }
+
+      if (delta > 0n) {
+        // Cap only by what we can spend: ERC20 after + (for WETH) wrappable native
+        // already folded into delta for accounting; actual wrap happens at swap time
+        return delta;
+      }
+
+      // Snapshot miss / zero delta: fall back to estimate capped by current balance
+      // (never sweep full wallet when we didn't snapshot this token)
+      if (estimate > 0n) {
+        const cap = afterErc20 > 0n ? afterErc20 : estimate;
+        return estimate < cap ? estimate : cap;
+      }
+      return 0n;
     };
 
-    const rec0 = await recoveredAmt(result.token0, result.amount0);
-    const rec1 = await recoveredAmt(result.token1, result.amount1);
+    let rec0 = await recoveredAmt(result.token0, result.amount0);
+    let rec1 = await recoveredAmt(result.token1, result.amount1);
+
+    // If recovered native into "WETH" bucket, wrap native shortfall so swap can spend ERC-20
+    const wrapForSwap = async (addr: Address, need: bigint) => {
+      if (addr.toLowerCase() !== CHAINS[chainId].wrapped.toLowerCase()) return need;
+      if (need <= 0n) return need;
+      try {
+        const bal = await getTokenBalance(chainId, addr);
+        if (bal >= need) return need;
+        const short = need - bal;
+        const { wrapNative, getWrappableNative } = await import('../chain/wrap.js');
+        const wrappable = await getWrappableNative(chainId);
+        const toWrap = short < wrappable ? short : wrappable;
+        if (toWrap > 0n) {
+          const w = await wrapNative(chainId, toWrap);
+          console.log(`[close auto-swap] wrapped ${toWrap} native for swap tx=${w.hash}`);
+        }
+        const after = await getTokenBalance(chainId, addr);
+        return after < need ? after : need;
+      } catch (e) {
+        console.warn('[close auto-swap] wrap for swap', e);
+        return need;
+      }
+    };
+    rec0 = await wrapForSwap(result.token0, rec0);
+    rec1 = await wrapForSwap(result.token1, rec1);
+
     console.log(
-      `[close auto-swap] #${tokenId} rec0=${rec0} rec1=${rec1} est0=${result.amount0} est1=${result.amount1}`,
+      `[close auto-swap] #${tokenId} rec0=${rec0} rec1=${rec1} est0=${result.amount0} est1=${result.amount1} ` +
+        `(delta-based, fees included)`,
     );
 
     recordLedger({

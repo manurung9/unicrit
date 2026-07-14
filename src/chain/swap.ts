@@ -881,6 +881,17 @@ async function swapExactInLocal(
     }
   }
 
+  if (estimatedOut > 0n) {
+    const { assertMaxPriceImpact } = await import('./priceImpact.js');
+    await assertMaxPriceImpact({
+      chainId,
+      tokenIn,
+      tokenOut,
+      amountIn,
+      amountOut: estimatedOut,
+    });
+  }
+
   const minLevels = [
     estimatedOut > 0n ? (estimatedOut * BigInt(10_000 - slippageBps)) / 10_000n : 0n,
     estimatedOut > 0n
@@ -1004,6 +1015,7 @@ export async function swapExactIn(
   }
 
   const { hasTradingApiKey, swapViaTradingApi } = await import('./tradingApi.js');
+  let apiErr = '';
   if (hasTradingApiKey()) {
     try {
       const slipPct = Math.min(50, Math.max(0.1, slippageBps / 100));
@@ -1016,12 +1028,23 @@ export async function swapExactIn(
       });
       return { hash: r.hash, txLink: r.txLink, amountIn: r.amountIn };
     } catch (e) {
-      const msg = e instanceof Error ? e.message : String(e);
-      console.warn('[swapExactIn] Trading API failed, local fallback:', msg.slice(0, 240));
+      apiErr = e instanceof Error ? e.message : String(e);
+      console.warn('[swapExactIn] Trading API failed, local fallback:', apiErr.slice(0, 240));
+      // If impact too high, local may also fail — still try alternate multi-hop path
     }
   }
 
-  return swapExactInLocal(chainId, tokenIn, tokenOut, amountIn, slippageBps);
+  try {
+    return await swapExactInLocal(chainId, tokenIn, tokenOut, amountIn, slippageBps);
+  } catch (e) {
+    const localErr = e instanceof Error ? e.message : String(e);
+    if (apiErr && /price impact/i.test(apiErr)) {
+      throw new Error(
+        `${apiErr} Local route also failed: ${localErr.slice(0, 160)}`,
+      );
+    }
+    throw e;
+  }
 }
 
 const CORE_SYMBOLS = new Set([

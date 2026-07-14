@@ -285,6 +285,54 @@ export async function swapViaTradingApi(params: {
     ? BigInt(quote.quote.output.amount)
     : undefined;
 
+  // Max 10% adverse vs market USD (e.g. $100 fair → reject ~$80 quote)
+  if (amountOutEstimated != null && amountOutEstimated > 0n) {
+    const { assertMaxPriceImpact, MAX_PRICE_IMPACT_BPS } = await import(
+      './priceImpact.js'
+    );
+    try {
+      await assertMaxPriceImpact({
+        chainId,
+        tokenIn,
+        tokenOut,
+        amountIn,
+        amountOut: amountOutEstimated,
+        maxImpactBps: MAX_PRICE_IMPACT_BPS,
+      });
+    } catch (impactErr) {
+      // Retry once with BEST_PRICE in case CLASSIC path was thin
+      console.warn(
+        '[tradingApi] impact reject, retry BEST_PRICE:',
+        impactErr instanceof Error ? impactErr.message : impactErr,
+      );
+      const quote2 = await tradingFetch<ClassicQuoteBody>('/quote', {
+        ...quoteBody,
+        routingPreference: 'BEST_PRICE',
+      });
+      if (isUniswapXRouting(quote2.routing)) {
+        throw impactErr instanceof Error
+          ? impactErr
+          : new Error(String(impactErr));
+      }
+      const out2 = quote2.quote?.output?.amount
+        ? BigInt(quote2.quote.output.amount)
+        : 0n;
+      await assertMaxPriceImpact({
+        chainId,
+        tokenIn,
+        tokenOut,
+        amountIn,
+        amountOut: out2,
+        maxImpactBps: MAX_PRICE_IMPACT_BPS,
+      });
+      quote = quote2;
+    }
+  }
+
+  const amountOutFinal = quote.quote?.output?.amount
+    ? BigInt(quote.quote.output.amount)
+    : amountOutEstimated;
+
   // Sign Permit2 if present (CLASSIC path)
   let signature: string | undefined;
   const permitData = quote.permitData;
@@ -343,7 +391,7 @@ export async function swapViaTradingApi(params: {
     hash,
     txLink: txUrl(chainId, hash),
     amountIn,
-    amountOutEstimated,
+    amountOutEstimated: amountOutFinal,
     routing: quote.routing,
     routeLabel: label,
   };
