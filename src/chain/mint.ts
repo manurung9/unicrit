@@ -143,7 +143,13 @@ export async function mintSingleSided(params: MintParamsWithProtocol): Promise<M
   const isToken0 = pool.token0.address.toLowerCase() === depositLower;
   const isToken1 = pool.token1.address.toLowerCase() === depositLower;
   if (!isToken0 && !isToken1) {
-    throw new Error('Deposit token is not in the selected pool');
+    const depMeta = await getTokenMeta(chainId, depositToken).catch(() => null);
+    const depSym = depMeta?.symbol ?? depositToken.slice(0, 10);
+    throw new Error(
+      `Deposit ${depSym} is not in pool ${pool.token0.symbol}/${pool.token1.symbol}. ` +
+        `Pick a ${pool.token0.symbol.includes('WETH') || pool.token0.symbol.includes('WBNB') || pool.token1.symbol.includes('WETH') || pool.token1.symbol.includes('WBNB') ? 'WETH' : 'stable'} deposit or change deposit mode in /settings. ` +
+        `(Auto-wrap only helps when deposit is WETH/WBNB and you hold native.)`,
+    );
   }
 
   const eff = await getEffectiveDepositBalance(chainId, depositToken);

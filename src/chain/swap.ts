@@ -1152,9 +1152,13 @@ export async function swapAfterClose(
 
     try {
       if (mode === 'eth') {
-        // Memes + stables from this position → native. Leave WETH as-is (already ETH-side).
+        // Memes + stables → native. WETH/WBNB from this position → unwrap to native.
         if (isWrapped) {
-          lines.push(`keep ${formatUnits(use, 18)} ${d.symbol} (already ETH-side)`);
+          const { unwrapNative } = await import('./wrap.js');
+          const r = await unwrapNative(chainId, use);
+          lines.push(
+            `unwrapped ${formatUnits(use, 18)} ${d.symbol} → ${nativeSym}: ${txUrl(chainId, r.hash)}`,
+          );
           continue;
         }
         if (isMeme || isStable) {

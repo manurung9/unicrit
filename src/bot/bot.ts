@@ -790,37 +790,49 @@ export function createBot(): Bot {
       return;
     }
     s.selectedPool = s.pools[idx];
+    // Drop stale deposit from a previous pool (was causing "not in pool" on mint)
+    s.depositToken = undefined;
+    s.depositSymbol = undefined;
+    s.depositUserPicked = false;
     await ctx.answerCallbackQuery({ text: 'Loading preview…' });
 
     try {
-      const { pickDepositAsset } = await import('./quickMint.js');
-      const dep = pickDepositAsset(s.chainId, s.selectedPool, s.depositMode ?? 'auto');
-      if (!dep) {
-        // Fallback: let user pick deposit asset
-        s.step = 'pick_asset';
-        const assets = depositAssets(s.chainId);
-        const kb = new InlineKeyboard();
-        for (const a of assets) {
-          kb.text(a.symbol, `asset:${a.address}`).row();
-        }
-        kb.text('⚙️ Change width first', 'pool:pickwidth').row();
-        await ctx.editMessageText(
-          `Pool: ${s.selectedPool.label}\n\n` +
-            `No WETH/stable in this pool for deposit mode *${s.depositMode}*.\n` +
-            `Pick deposit asset:`,
-          { reply_markup: kb, parse_mode: 'Markdown' },
-        );
-        return;
-      }
+      const { resolveDepositForPool } = await import('./quickMint.js');
+      const dep = await resolveDepositForPool(
+        s.chainId,
+        s.selectedPool,
+        s.depositMode ?? 'auto',
+        undefined,
+        false,
+      );
 
       s.depositToken = dep.address;
       s.depositSymbol = dep.symbol;
+      s.depositUserPicked = false;
       s.step = 'confirm_mint';
-      const text = await buildMintConfirmMessage(s);
+      let text = await buildMintConfirmMessage(s);
+      if (dep.note) text = `${text}\n\nℹ️ ${dep.note}`;
       await ctx.editMessageText(text, { reply_markup: mintConfirmKeyboard() });
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
-      await ctx.editMessageText(`Preview failed:\n${msg.slice(0, 400)}`);
+      // Offer manual pick if auto-resolve failed
+      s.step = 'pick_asset';
+      const assets = depositAssets(s.chainId);
+      const kb = new InlineKeyboard();
+      for (const a of assets) {
+        kb.text(a.symbol, `asset:${a.address}`).row();
+      }
+      kb.text('⚙️ Change width first', 'pool:pickwidth').row();
+      try {
+        await ctx.editMessageText(
+          `Pool: ${s.selectedPool.label}\n\n` +
+            `Auto deposit failed: ${msg.slice(0, 200)}\n` +
+            `Pick deposit asset:`,
+          { reply_markup: kb },
+        );
+      } catch {
+        await ctx.reply(`Preview failed:\n${msg.slice(0, 400)}`);
+      }
     }
   });
 
@@ -927,6 +939,7 @@ export function createBot(): Bot {
     s.depositToken = token;
     const meta = await getTokenMeta(s.chainId, token);
     s.depositSymbol = meta.symbol;
+    s.depositUserPicked = true;
     s.step = 'await_percent';
     const eff = await getEffectiveDepositBalance(s.chainId, token);
     await ctx.answerCallbackQuery();
@@ -963,6 +976,32 @@ export function createBot(): Bot {
     try {
       const selected = s.selectedPool;
       const prefs = getUserPrefs(ctx.from!.id);
+
+      // Dep Auto: always re-derive deposit from live pool legs (WETH vs USDG).
+      // Never mint with a token that isn't currency0/currency1.
+      {
+        const { resolveDepositForPool } = await import('./quickMint.js');
+        const mode = prefs.depositMode ?? s.depositMode ?? 'auto';
+        const resolved = await resolveDepositForPool(
+          s.chainId,
+          selected,
+          mode,
+          s.depositToken,
+          s.depositUserPicked === true && mode !== 'auto',
+        );
+        if (
+          !s.depositToken ||
+          s.depositToken.toLowerCase() !== resolved.address.toLowerCase()
+        ) {
+          console.log(
+            `[mint] deposit re-resolved ${s.depositSymbol ?? s.depositToken} → ${resolved.symbol}` +
+              (resolved.note ? ` (${resolved.note})` : ''),
+          );
+        }
+        if (resolved.note) prepLines.push(resolved.note);
+        s.depositToken = resolved.address;
+        s.depositSymbol = resolved.symbol;
+      }
 
       // Auto ETH/WETH → USDG/USDC when deposit is stable (hard-fail if short & can't fund)
       {
@@ -2190,6 +2229,8 @@ export function createBot(): Bot {
         s.pools = pools.slice(0, 20);
         s.selectedPool = undefined;
         s.depositToken = undefined;
+        s.depositSymbol = undefined;
+        s.depositUserPicked = false;
         s.step = 'pick_pool';
         const kb = new InlineKeyboard();
         s.pools.forEach((p, i) => {

@@ -45,6 +45,8 @@ export type UserSession = {
   selectedPool?: ListedPool;
   depositToken?: Address;
   depositSymbol?: string;
+  /** true when user tapped Asset… (keep choice); false for Dep Auto re-pick */
+  depositUserPicked?: boolean;
   closeTokenIds?: string[];
   /** /tokens list for swap buttons */
   walletTokens?: { address: Address; symbol: string }[];
@@ -150,6 +152,7 @@ export function resetFlow(userId: number): void {
   s.selectedPool = undefined;
   s.depositToken = undefined;
   s.depositSymbol = undefined;
+  s.depositUserPicked = undefined;
   s.closeTokenIds = undefined;
   clearBridgeSession(s);
   clearSwapSession(s);
