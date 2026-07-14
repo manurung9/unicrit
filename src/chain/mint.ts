@@ -90,13 +90,83 @@ export type MintParamsWithProtocol = MintParams & {
   poolId?: import('viem').Hex;
 };
 
+const ZERO = '0x0000000000000000000000000000000000000000';
+
+/** v4 poolId is bytes32 (66-char 0x…); v3 pool is 20-byte address (42-char). */
+function looksLikeV4PoolId(id: string | undefined): boolean {
+  return !!id && /^0x[a-fA-F0-9]{64}$/i.test(id);
+}
+
+/**
+ * Match deposit to pool tokens, treating native (0x0) ↔ WETH/WBNB as equivalent.
+ * Robinhood WETH often has symbol "ETH" — address match (or native pair) is what matters.
+ */
+function matchDepositSide(
+  chainId: SupportedChainId,
+  depositToken: Address,
+  token0: Address,
+  token1: Address,
+): { isToken0: boolean; isToken1: boolean; deposit: Address } {
+  const wrapped = CHAINS[chainId].wrapped.toLowerCase();
+  const d = depositToken.toLowerCase();
+  const t0 = token0.toLowerCase();
+  const t1 = token1.toLowerCase();
+
+  const eq = (a: string, b: string) => {
+    if (a === b) return true;
+    // native ↔ wrapped
+    if (a === ZERO && b === wrapped) return true;
+    if (b === ZERO && a === wrapped) return true;
+    return false;
+  };
+
+  const isToken0 = eq(d, t0);
+  const isToken1 = eq(d, t1);
+
+  return {
+    isToken0,
+    isToken1,
+    deposit: depositToken,
+  };
+}
+
 export async function mintSingleSided(params: MintParamsWithProtocol): Promise<MintResult> {
-  if (params.protocol === 'v4' && params.poolKey && params.poolId) {
+  // ── v4 path (native ETH/meow pools must never fall through to v3) ─────
+  const forceV4 =
+    params.protocol === 'v4' ||
+    looksLikeV4PoolId(params.poolId) ||
+    looksLikeV4PoolId(String(params.poolAddress));
+
+  if (forceV4) {
+    let poolKey = params.poolKey;
+    let poolId = params.poolId ?? (looksLikeV4PoolId(String(params.poolAddress))
+      ? (params.poolAddress as import('viem').Hex)
+      : undefined);
+
+    if ((!poolKey || !poolId) && poolId) {
+      // Attempt recover PoolKey from POSM if session lost it
+      try {
+        const { resolveV4PoolKeyFromId } = await import('./v4.js');
+        if (typeof resolveV4PoolKeyFromId === 'function') {
+          poolKey = (await resolveV4PoolKeyFromId(params.chainId, poolId)) ?? poolKey;
+        }
+      } catch {
+        /* optional helper */
+      }
+    }
+
+    if (!poolKey || !poolId) {
+      throw new Error(
+        `v4 pool missing PoolKey/poolId (protocol=${params.protocol}). ` +
+          `Paste the CA again and pick the [v4] pool — native ETH pairs need the v4 path.`,
+      );
+    }
+
     const { mintV4SingleSided } = await import('./v4.js');
     const r = await mintV4SingleSided({
       chainId: params.chainId,
-      poolId: params.poolId,
-      poolKey: params.poolKey,
+      poolId,
+      poolKey,
       depositToken: params.depositToken,
       balancePercent: params.balancePercent,
       sizeMode: params.sizeMode,
@@ -127,30 +197,112 @@ export async function mintSingleSided(params: MintParamsWithProtocol): Promise<M
   const {
     chainId,
     poolAddress,
-    depositToken,
     balancePercent,
     sizeMode = 'percent',
     fixedAmountHuman = 0.1,
     widthPercent,
     edgeBufferPercent = 0,
   } = params;
+  let { depositToken } = params;
 
   const v3PoolAddress = poolAddress as Address;
 
-  // Fresh pool state right before building ticks (avoid stale price → in-range mint)
+  // Fresh pool state — use raw token0/token1 from the contract (not meta cache)
+  const client = getPublicClient(chainId);
+  const { poolAbi } = await import('./abis.js');
+  const [rawToken0, rawToken1] = await Promise.all([
+    client.readContract({
+      address: v3PoolAddress,
+      abi: poolAbi,
+      functionName: 'token0',
+    }),
+    client.readContract({
+      address: v3PoolAddress,
+      abi: poolAbi,
+      functionName: 'token1',
+    }),
+  ]);
+  const t0Addr = rawToken0 as Address;
+  const t1Addr = rawToken1 as Address;
+
   let pool = await loadPool(chainId, v3PoolAddress);
-  const depositLower = depositToken.toLowerCase();
-  const isToken0 = pool.token0.address.toLowerCase() === depositLower;
-  const isToken1 = pool.token1.address.toLowerCase() === depositLower;
+  const wrapped = CHAINS[chainId].wrapped;
+
+  // Align deposit to exact pool token addresses before any check
+  {
+    const d = depositToken.toLowerCase();
+    const a0 = t0Addr.toLowerCase();
+    const a1 = t1Addr.toLowerCase();
+    const w = wrapped.toLowerCase();
+    if (d !== a0 && d !== a1) {
+      // Config WETH / eth-side symbol → map onto whichever pool token is ETH-side
+      if (d === w || d === ZERO) {
+        const m0 = pool.token0.symbol.toUpperCase();
+        const m1 = pool.token1.symbol.toUpperCase();
+        const eth0 =
+          a0 === w ||
+          a0 === ZERO ||
+          m0 === 'ETH' ||
+          m0 === 'WETH' ||
+          m0 === 'BNB' ||
+          m0 === 'WBNB';
+        const eth1 =
+          a1 === w ||
+          a1 === ZERO ||
+          m1 === 'ETH' ||
+          m1 === 'WETH' ||
+          m1 === 'BNB' ||
+          m1 === 'WBNB';
+        if (eth0 && !eth1) {
+          depositToken = a0 === ZERO ? wrapped : t0Addr;
+          console.warn(`[mint v3] deposit remapped → token0 ${depositToken}`);
+        } else if (eth1 && !eth0) {
+          depositToken = a1 === ZERO ? wrapped : t1Addr;
+          console.warn(`[mint v3] deposit remapped → token1 ${depositToken}`);
+        } else if (a0 === w) {
+          depositToken = t0Addr;
+        } else if (a1 === w) {
+          depositToken = t1Addr;
+        }
+      }
+    }
+  }
+
+  let matched = matchDepositSide(chainId, depositToken, t0Addr, t1Addr);
+  let isToken0 = matched.isToken0;
+  let isToken1 = matched.isToken1;
+  depositToken = matched.deposit;
+
+  if (!isToken0 && !isToken1) {
+    // Last resort: pick eth-side pool token as deposit
+    const m0 = pool.token0.symbol.toUpperCase();
+    const m1 = pool.token1.symbol.toUpperCase();
+    if (m0 === 'ETH' || m0 === 'WETH' || m0 === 'BNB' || m0 === 'WBNB') {
+      depositToken = t0Addr;
+      isToken0 = true;
+      isToken1 = false;
+    } else if (m1 === 'ETH' || m1 === 'WETH' || m1 === 'BNB' || m1 === 'WBNB') {
+      depositToken = t1Addr;
+      isToken0 = false;
+      isToken1 = true;
+    }
+  }
+
   if (!isToken0 && !isToken1) {
     const depMeta = await getTokenMeta(chainId, depositToken).catch(() => null);
     const depSym = depMeta?.symbol ?? depositToken.slice(0, 10);
     throw new Error(
-      `Deposit ${depSym} is not in pool ${pool.token0.symbol}/${pool.token1.symbol}. ` +
-        `Pick a ${pool.token0.symbol.includes('WETH') || pool.token0.symbol.includes('WBNB') || pool.token1.symbol.includes('WETH') || pool.token1.symbol.includes('WBNB') ? 'WETH' : 'stable'} deposit or change deposit mode in /settings. ` +
-        `(Auto-wrap only helps when deposit is WETH/WBNB and you hold native.)`,
+      `Deposit ${depSym} (${depositToken.slice(0, 10)}…) is not in pool ` +
+        `${pool.token0.symbol}/${pool.token1.symbol} ` +
+        `(${t0Addr.slice(0, 10)}…/${t1Addr.slice(0, 10)}…). ` +
+        `Pool address ${v3PoolAddress.slice(0, 12)}… — re-pick the pool from the list.`,
     );
   }
+
+  console.log(
+    `[mint v3] deposit=${depositToken} isToken0=${isToken0} pool=${v3PoolAddress} ` +
+      `t0=${t0Addr} t1=${t1Addr}`,
+  );
 
   const eff = await getEffectiveDepositBalance(chainId, depositToken);
   if (eff.effective <= 0n) {
@@ -246,11 +398,10 @@ export async function mintSingleSided(params: MintParamsWithProtocol): Promise<M
   const deadline = BigInt(Math.floor(Date.now() / 1000) + 1200);
   const recipient = getHotWalletAddress();
   const wallet = getWalletClient(chainId);
-  const client = getPublicClient(chainId);
 
   const mintArgs = {
-    token0: pool.token0.address,
-    token1: pool.token1.address,
+    token0: t0Addr,
+    token1: t1Addr,
     fee: pool.fee,
     tickLower: finalLower,
     tickUpper: finalUpper,

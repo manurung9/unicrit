@@ -142,19 +142,36 @@ export async function pickDepositAssetSmart(
   return { address: best.address, symbol: best.symbol };
 }
 
+function isStableAddr(chainId: SupportedChainId, addr: string): boolean {
+  const c = CHAINS[chainId];
+  const a = addr.toLowerCase();
+  if (c.usdg && c.usdg.toLowerCase() === a) return true;
+  if (c.usdt && c.usdt.toLowerCase() === a) return true;
+  if (c.usdc && c.usdc.toLowerCase() === a) return true;
+  return false;
+}
+
+function isEthSideSymbol(sym: string): boolean {
+  const s = sym.toUpperCase();
+  return s === 'ETH' || s === 'WETH' || s === 'BNB' || s === 'WBNB';
+}
+
 /**
- * Known deposit legs present in a pool (WETH/WBNB or stables).
- * Native (address zero) maps to wrapped for deposit.
+ * Deposit legs from live pool currencies.
+ * For v3 meme/ETH: the deposit MUST be the pool's exact non-meme token address
+ * (not a guessed config WETH if addresses differ).
+ * Native (0x0) → config wrapped for funding/wrap.
  */
-export function knownDepositLegsInPool(
+export async function knownDepositLegsInPool(
   chainId: SupportedChainId,
   currencyA: Address,
   currencyB: Address,
-): { address: Address; symbol: string }[] {
+  /** When set (pasted CA), only the other side is a deposit candidate */
+  memeToken?: Address,
+): Promise<{ address: Address; symbol: string }[]> {
   const c = CHAINS[chainId];
-  const wrapped = c.wrapped.toLowerCase();
-  const a = currencyA.toLowerCase();
-  const b = currencyB.toLowerCase();
+  const wrapped = c.wrapped;
+  const meme = memeToken?.toLowerCase();
   const out: { address: Address; symbol: string }[] = [];
   const seen = new Set<string>();
 
@@ -165,28 +182,42 @@ export function knownDepositLegsInPool(
     out.push({ address, symbol });
   };
 
-  // Native ETH/BNB in pool → deposit as WETH/WBNB (auto-wrap)
-  if (a === NATIVE || b === NATIVE) {
-    add(c.wrapped, c.wrappedSymbol);
+  for (const raw of [currencyA, currencyB]) {
+    const lower = raw.toLowerCase();
+    if (meme && lower === meme) continue; // never deposit the meme for single-sided
+
+    if (lower === NATIVE) {
+      add(wrapped, c.wrappedSymbol);
+      continue;
+    }
+
+    let symbol = '?';
+    try {
+      symbol = (await getTokenMeta(chainId, raw)).symbol;
+    } catch {
+      /* */
+    }
+
+    const isWrapped = lower === wrapped.toLowerCase();
+    const isStable = isStableAddr(chainId, lower);
+    const ethSide = isWrapped || isEthSideSymbol(symbol);
+
+    // Always accept wrapped / stable / eth-side; with memeToken any non-meme side is ok
+    if (isWrapped || isStable || ethSide || meme) {
+      // Prefer canonical config.wrapped address when this IS our WETH (same addr)
+      if (isWrapped) add(wrapped, c.wrappedSymbol);
+      else add(raw, symbol);
+    }
   }
-  if (a === wrapped || b === wrapped) {
-    add(c.wrapped, c.wrappedSymbol);
-  }
-  if (c.usdg && (a === c.usdg.toLowerCase() || b === c.usdg.toLowerCase())) {
-    add(c.usdg, 'USDG');
-  }
-  if (c.usdt && (a === c.usdt.toLowerCase() || b === c.usdt.toLowerCase())) {
-    add(c.usdt, 'USDT');
-  }
-  if (c.usdc && (a === c.usdc.toLowerCase() || b === c.usdc.toLowerCase())) {
-    add(c.usdc, 'USDC');
-  }
+
   return out;
 }
 
 /**
  * Resolve deposit from on-chain pool currencies (not stale session token).
  * Dep Auto always re-picks from the pool; manual asset pick only kept if still valid.
+ *
+ * @param memeToken optional pasted CA — deposit = the other pool token (exact address)
  */
 export async function resolveDepositForPool(
   chainId: SupportedChainId,
@@ -195,6 +226,7 @@ export async function resolveDepositForPool(
   current?: Address,
   /** true when user explicitly tapped Asset… — keep if still in pool */
   userPicked = false,
+  memeToken?: Address,
 ): Promise<{ address: Address; symbol: string; note?: string }> {
   // Prefer live currencies (v4 key / listed addresses)
   let c0 = pool.token0;
@@ -204,20 +236,55 @@ export async function resolveDepositForPool(
     c1 = pool.poolKey.currency1;
   } else if (pool.protocol === 'v3' || !pool.protocol) {
     try {
-      const { loadPool } = await import('../chain/pools.js');
-      const live = await loadPool(chainId, pool.poolAddress as Address);
-      c0 = live.token0.address;
-      c1 = live.token1.address;
+      // Read raw token0/token1 from the pool contract (authoritative)
+      const { getPublicClient } = await import('../chain/clients.js');
+      const { poolAbi } = await import('../chain/abis.js');
+      const client = getPublicClient(chainId);
+      const poolAddr = pool.poolAddress as Address;
+      const [t0, t1] = await Promise.all([
+        client.readContract({
+          address: poolAddr,
+          abi: poolAbi,
+          functionName: 'token0',
+        }),
+        client.readContract({
+          address: poolAddr,
+          abi: poolAbi,
+          functionName: 'token1',
+        }),
+      ]);
+      c0 = t0 as Address;
+      c1 = t1 as Address;
     } catch {
-      /* use listed */
+      try {
+        const { loadPool } = await import('../chain/pools.js');
+        const live = await loadPool(chainId, pool.poolAddress as Address);
+        c0 = live.token0.address;
+        c1 = live.token1.address;
+      } catch {
+        /* use listed */
+      }
     }
   }
 
-  const legs = knownDepositLegsInPool(chainId, c0, c1);
+  // Infer meme side: pasted CA if it is in the pool; else listed otherAddress is often the quote
+  let memeCa = memeToken;
+  if (memeCa) {
+    const m = memeCa.toLowerCase();
+    if (m !== c0.toLowerCase() && m !== c1.toLowerCase()) {
+      // CA not a pool currency (shouldn't happen) — ignore filter
+      memeCa = undefined;
+    }
+  }
+
+  let legs = await knownDepositLegsInPool(chainId, c0, c1, memeCa);
+  if (!legs.length) {
+    legs = await knownDepositLegsInPool(chainId, c0, c1, undefined);
+  }
   if (!legs.length) {
     throw new Error(
-      `No WETH/stable leg in this pool (${c0.slice(0, 8)}…/${c1.slice(0, 8)}…). ` +
-        `Can't single-side deposit — pick another pool.`,
+      `No deposit leg in pool (${c0.slice(0, 10)}…/${c1.slice(0, 10)}…). ` +
+        `Can't single-side — pick another pool.`,
     );
   }
 
@@ -229,7 +296,7 @@ export async function resolveDepositForPool(
     }
   }
 
-  // Score legs by effective balance (WETH includes wrappable native)
+  // Score legs by effective balance (config WETH includes wrappable native)
   type Scored = { address: Address; symbol: string; effective: bigint };
   const scored: Scored[] = [];
   for (const leg of legs) {
@@ -241,45 +308,37 @@ export async function resolveDepositForPool(
     }
   }
 
-  const bySym = (sym: string) =>
-    scored.find((s) => s.symbol.toUpperCase() === sym.toUpperCase());
-
+  const wrappedAddr = CHAINS[chainId].wrapped.toLowerCase();
   let pick: Scored | undefined;
 
   if (mode === 'wrapped') {
     pick =
-      bySym(CHAINS[chainId].wrappedSymbol) ??
-      scored.find((s) => s.address.toLowerCase() === CHAINS[chainId].wrapped.toLowerCase());
+      scored.find((s) => s.address.toLowerCase() === wrappedAddr) ??
+      scored.find((s) => isEthSideSymbol(s.symbol));
   } else if (mode === 'stable') {
-    pick =
-      bySym('USDG') ?? bySym('USDT') ?? bySym('USDC') ??
-      scored.find((s) => ['USDG', 'USDT', 'USDC'].includes(s.symbol.toUpperCase()));
+    pick = scored.find((s) => isStableAddr(chainId, s.address));
   }
 
-  // Dep Auto (or mode fallback): fundable leg first, prefer WETH when both funded
+  // Dep Auto / fallback: prefer eth-side if funded (native+WETH), else best funded
   if (!pick || mode === 'auto') {
     const funded = scored.filter((s) => s.effective > 0n);
     if (funded.length) {
-      // Prefer wrapped if funded (native→wrap path), else highest balance
-      const wrappedFunded = funded.find(
-        (s) => s.address.toLowerCase() === CHAINS[chainId].wrapped.toLowerCase(),
+      const ethFunded = funded.find(
+        (s) => s.address.toLowerCase() === wrappedAddr || isEthSideSymbol(s.symbol),
       );
-      if (mode === 'auto' && wrappedFunded) {
-        pick = wrappedFunded;
-      } else {
+      if (mode === 'auto' && ethFunded) pick = ethFunded;
+      else {
         funded.sort((a, b) => (a.effective < b.effective ? 1 : -1));
         pick = funded[0];
       }
     } else {
-      // Nothing funded yet — still choose a valid leg (wrap/auto-swap may fund)
       pick =
-        scored.find(
-          (s) => s.address.toLowerCase() === CHAINS[chainId].wrapped.toLowerCase(),
-        ) ?? scored[0];
+        scored.find((s) => s.address.toLowerCase() === wrappedAddr) ??
+        scored.find((s) => isEthSideSymbol(s.symbol)) ??
+        scored[0];
     }
   }
 
-  // Mode stable/wrapped requested a leg not in pool → fall back to any fundable/on-pool leg
   if (!pick) {
     const funded = scored.filter((s) => s.effective > 0n);
     funded.sort((a, b) => (a.effective < b.effective ? 1 : -1));
@@ -290,38 +349,95 @@ export async function resolveDepositForPool(
     throw new Error('Could not resolve deposit token for pool');
   }
 
+  // Critical: deposit address must be the exact on-chain pool token.
+  // If we resolved config.wrapped, map to whichever pool token is the eth-side.
+  let depositAddr = pick.address;
+  const c0l = c0.toLowerCase();
+  const c1l = c1.toLowerCase();
+  const pickL = pick.address.toLowerCase();
+  if (pickL === wrappedAddr) {
+    if (c0l === wrappedAddr || c0l === NATIVE) {
+      // deposit stays wrapped (native pool → WETH funding; v3 WETH pool → WETH)
+      depositAddr = c0l === NATIVE ? CHAINS[chainId].wrapped : c0;
+    } else if (c1l === wrappedAddr || c1l === NATIVE) {
+      depositAddr = c1l === NATIVE ? CHAINS[chainId].wrapped : c1;
+    } else {
+      // Pool eth-side is a different address (symbol ETH) — use that exact token
+      try {
+        const m0 = await getTokenMeta(chainId, c0);
+        const m1 = await getTokenMeta(chainId, c1);
+        if (isEthSideSymbol(m0.symbol) && (!memeCa || c0l !== memeCa.toLowerCase())) {
+          depositAddr = c0;
+        } else if (isEthSideSymbol(m1.symbol) && (!memeCa || c1l !== memeCa.toLowerCase())) {
+          depositAddr = c1;
+        }
+      } catch {
+        /* keep pick */
+      }
+    }
+  }
+
+  // Final: deposit must equal c0 or c1 (or wrapped when pool has native)
+  let d = depositAddr.toLowerCase();
+  const inPool =
+    d === c0l ||
+    d === c1l ||
+    (d === wrappedAddr && (c0l === NATIVE || c1l === NATIVE));
+  if (!inPool) {
+    // Force the non-meme pool currency (exact address)
+    if (memeCa) {
+      const m = memeCa.toLowerCase();
+      const other = c0l === m ? c1 : c1l === m ? c0 : c0;
+      depositAddr = other.toLowerCase() === NATIVE ? CHAINS[chainId].wrapped : other;
+    } else {
+      try {
+        const m0 = await getTokenMeta(chainId, c0);
+        const m1 = await getTokenMeta(chainId, c1);
+        if (isEthSideSymbol(m0.symbol) || isStableAddr(chainId, c0l)) {
+          depositAddr = c0l === NATIVE ? CHAINS[chainId].wrapped : c0;
+        } else if (isEthSideSymbol(m1.symbol) || isStableAddr(chainId, c1l)) {
+          depositAddr = c1l === NATIVE ? CHAINS[chainId].wrapped : c1;
+        } else {
+          depositAddr = c0l === NATIVE ? CHAINS[chainId].wrapped : c0;
+        }
+      } catch {
+        depositAddr = c0l === NATIVE ? CHAINS[chainId].wrapped : c0;
+      }
+    }
+    d = depositAddr.toLowerCase();
+  }
+
+  let symbol = pick.symbol;
+  try {
+    symbol = (await getTokenMeta(chainId, depositAddr)).symbol;
+  } catch {
+    /* */
+  }
+  // Normalize display for our WETH
+  if (depositAddr.toLowerCase() === wrappedAddr) {
+    symbol = CHAINS[chainId].wrappedSymbol;
+  }
+
+  let effective = 0n;
+  try {
+    effective = (await getEffectiveDepositBalance(chainId, depositAddr)).effective;
+  } catch {
+    /* */
+  }
+
   const notes: string[] = [];
   if (mode === 'auto') {
-    notes.push(`Dep Auto → ${pick.symbol}`);
-  } else if (
-    mode === 'stable' &&
-    !['USDG', 'USDT', 'USDC'].includes(pick.symbol.toUpperCase())
-  ) {
-    notes.push(`stable not in pool → using ${pick.symbol}`);
-  } else if (
-    mode === 'wrapped' &&
-    pick.address.toLowerCase() !== CHAINS[chainId].wrapped.toLowerCase()
-  ) {
-    notes.push(`${CHAINS[chainId].wrappedSymbol} not in pool → using ${pick.symbol}`);
+    notes.push(`Dep Auto → ${symbol}`);
   }
-  if (
-    current &&
-    current.toLowerCase() !== pick.address.toLowerCase()
-  ) {
-    notes.push(`was ${current.slice(0, 8)}…`);
-  }
-  if (
-    pick.address.toLowerCase() === CHAINS[chainId].wrapped.toLowerCase() &&
-    pick.effective > 0n
-  ) {
-    // effective includes native — mint will wrap shortfall
+  notes.push(`pool token ${depositAddr.slice(0, 10)}…`);
+  if (depositAddr.toLowerCase() === wrappedAddr && effective > 0n) {
     notes.push('native auto-wrap if WETH short');
   }
 
   return {
-    address: pick.address,
-    symbol: pick.symbol,
-    note: notes.length ? notes.join(' · ') : undefined,
+    address: depositAddr,
+    symbol,
+    note: notes.join(' · '),
   };
 }
 

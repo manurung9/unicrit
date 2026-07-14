@@ -41,6 +41,7 @@ import {
 import { fetchTopV4Pools } from '../price/uniswapExplore.js';
 import {
   getTokenMeta,
+  getTokenBalance,
   formatUnits,
   humanToFloat,
   resolveDepositAmount,
@@ -149,6 +150,37 @@ function sortCurrencies(a: Address, b: Address): [Address, Address] {
 }
 
 /**
+ * Recover PoolKey from PositionManager.poolKeys cache only (no token pair guess).
+ * Works after any POSM interaction / when session lost poolKey but poolId is known.
+ */
+export async function resolveV4PoolKeyFromId(
+  chainId: SupportedChainId,
+  poolId: Hex,
+): Promise<V4PoolKey | null> {
+  const client = getPublicClient(chainId);
+  const posm = CHAINS[chainId].v4PositionManager;
+  try {
+    const key = await client.readContract({
+      address: posm,
+      abi: v4PositionManagerAbi,
+      functionName: 'poolKeys',
+      args: [poolIdToBytes25(poolId)],
+    });
+    const tickSpacing = Number(key[3]);
+    if (tickSpacing === 0) return null;
+    return {
+      currency0: key[0] as Address,
+      currency1: key[1] as Address,
+      fee: Number(key[2]),
+      tickSpacing,
+      hooks: key[4] as Address,
+    };
+  } catch {
+    return null;
+  }
+}
+
+/**
  * Resolve full PoolKey for a known poolId.
  * Prefer PositionManager.poolKeys (works for any fee/spacing once a position was minted).
  * Fallback: match poolId by trying fee+spacing candidates with token currencies.
@@ -160,30 +192,8 @@ export async function resolveV4PoolKey(
   tokenB: Address,
   knownFee?: number,
 ): Promise<V4PoolKey | null> {
-  const client = getPublicClient(chainId);
-  const posm = CHAINS[chainId].v4PositionManager;
-
-  // 1) PositionManager cache (populated after first mint via POSM) — handles custom fees/spacings
-  try {
-    const key = await client.readContract({
-      address: posm,
-      abi: v4PositionManagerAbi,
-      functionName: 'poolKeys',
-      args: [poolIdToBytes25(poolId)],
-    });
-    const tickSpacing = Number(key[3]);
-    if (tickSpacing !== 0) {
-      return {
-        currency0: key[0] as Address,
-        currency1: key[1] as Address,
-        fee: Number(key[2]),
-        tickSpacing,
-        hooks: key[4] as Address,
-      };
-    }
-  } catch {
-    /* empty mapping or revert */
-  }
+  const fromCache = await resolveV4PoolKeyFromId(chainId, poolId);
+  if (fromCache) return fromCache;
 
   // Currency pair variants: ERC20 as given, and native (0x0) if one side is wrapped
   const wrapped = CHAINS[chainId].wrapped.toLowerCase();
@@ -853,17 +863,32 @@ export async function mintV4SingleSided(params: V4MintParams): Promise<V4MintRes
     (isToken0 && poolKey.currency0.toLowerCase() === ZERO) ||
     (isToken1 && poolKey.currency1.toLowerCase() === ZERO);
 
-  const effToken = depositIsNativeCurrency ? wrapped : depositToken;
-  const eff = await getEffectiveDepositBalance(chainId, effToken);
+  // Always fund via WETH+native effective balance; native pools spend msg.value
+  const effToken = wrapped;
+  const useWrappedErc20 = !depositIsNativeCurrency;
+  const balToken = useWrappedErc20
+    ? depositToken.toLowerCase() === wrapped.toLowerCase()
+      ? wrapped
+      : depositToken
+    : wrapped;
+
+  const eff = await getEffectiveDepositBalance(
+    chainId,
+    // WETH-side (incl. native) uses effective wrap balance; other ERC20 = raw balance
+    balToken.toLowerCase() === wrapped.toLowerCase() ? wrapped : balToken,
+  );
   if (eff.effective <= 0n) {
     throw new Error(
-      eff.isWrapped
+      balToken.toLowerCase() === wrapped.toLowerCase()
         ? 'Hot wallet has 0 WETH/WBNB and no native left to wrap (after gas reserve)'
         : 'Hot wallet balance is 0 for deposit token',
     );
   }
 
-  const depMetaEarly = await getTokenMeta(chainId, effToken);
+  const depMetaEarly = await getTokenMeta(
+    chainId,
+    balToken.toLowerCase() === wrapped.toLowerCase() ? wrapped : balToken,
+  );
   const depositAmount = resolveDepositAmount(eff.effective, {
     sizeMode,
     balancePercent,
@@ -873,10 +898,26 @@ export async function mintV4SingleSided(params: V4MintParams): Promise<V4MintRes
   });
 
   let wrap: WrapResult | undefined;
-  // If pool uses wrapped ERC20 currency, wrap native as needed.
-  // If pool uses native (address zero), we send value and skip wrap.
-  if (!depositIsNativeCurrency) {
-    const wrapResult = await ensureWrappedBalance(chainId, effToken, depositAmount);
+  if (depositIsNativeCurrency) {
+    // Need native ETH/BNB as msg.value — unwrap WETH if short on native
+    const { getNativeBalance, unwrapNative } = await import('./wrap.js');
+    const nativeBal = await getNativeBalance(chainId);
+    if (nativeBal < depositAmount) {
+      const need = depositAmount - nativeBal;
+      const wethBal = await getTokenBalance(chainId, wrapped);
+      if (wethBal < need) {
+        throw new Error(
+          `Need ${formatUnits(depositAmount, 18)} native for this v4 ETH pool; ` +
+            `have native ${formatUnits(nativeBal, 18)} + WETH ${formatUnits(wethBal, 18)}`,
+        );
+      }
+      const u = await unwrapNative(chainId, need);
+      wrap = u; // surface as wrap/unwrap activity
+      console.log(`[v4 mint] unwrapped ${need} WETH → native for ETH pool`);
+    }
+  } else if (balToken.toLowerCase() === wrapped.toLowerCase()) {
+    // ERC20 WETH currency: wrap native shortfall
+    const wrapResult = await ensureWrappedBalance(chainId, wrapped, depositAmount);
     if (wrapResult) wrap = wrapResult;
   }
 

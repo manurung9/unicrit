@@ -804,6 +804,7 @@ export function createBot(): Bot {
         s.depositMode ?? 'auto',
         undefined,
         false,
+        s.tokenCa,
       );
 
       s.depositToken = dep.address;
@@ -988,6 +989,7 @@ export function createBot(): Bot {
           mode,
           s.depositToken,
           s.depositUserPicked === true && mode !== 'auto',
+          s.tokenCa, // meme CA → deposit = exact other pool token (v3 ETH/meow)
         );
         if (
           !s.depositToken ||
@@ -1027,6 +1029,14 @@ export function createBot(): Bot {
         }
       }
 
+      // v4 native ETH pools: always pass protocol+key (bytes32 poolId must not hit v3 path)
+      const protocol =
+        selected.protocol === 'v4' ||
+        (typeof selected.poolId === 'string' && /^0x[a-fA-F0-9]{64}$/i.test(selected.poolId)) ||
+        /^0x[a-fA-F0-9]{64}$/i.test(String(selected.poolAddress))
+          ? 'v4'
+          : (selected.protocol ?? 'v3');
+
       const result = await mintSingleSided({
         chainId: s.chainId,
         poolAddress: selected.poolAddress,
@@ -1035,9 +1045,9 @@ export function createBot(): Bot {
         sizeMode: s.sizeMode,
         fixedAmountHuman: s.fixedAmountHuman,
         widthPercent: s.widthPercent,
-        protocol: selected.protocol ?? 'v3',
+        protocol,
         poolKey: selected.poolKey,
-        poolId: selected.poolId,
+        poolId: selected.poolId ?? (protocol === 'v4' ? (selected.poolAddress as `0x${string}`) : undefined),
       });
 
       const depMeta = await getTokenMeta(s.chainId, s.depositToken);
