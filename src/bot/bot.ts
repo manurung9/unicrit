@@ -1583,77 +1583,92 @@ export function createBot(): Bot {
         poolId: selected.poolId ?? (protocol === 'v4' ? (selected.poolAddress as `0x${string}`) : undefined),
       });
 
-      const depMeta = await getTokenMeta(s.chainId, s.depositToken);
-      const depHuman = humanToFloat(result.depositAmount, depMeta.decimals);
-      const depUsd =
-        (await getTokenPriceUsd(s.chainId, s.depositToken) ?? 0) * depHuman;
+      // On-chain mint succeeded — never report "Mint failed" for post-mint bookkeeping.
+      try {
+        const depMeta = await getTokenMeta(s.chainId, s.depositToken);
+        const depHuman = humanToFloat(result.depositAmount, depMeta.decimals);
+        const depUsd =
+          ((await getTokenPriceUsd(s.chainId, s.depositToken)) ?? 0) * depHuman;
 
-      recordOpenPosition({
-        chainId: s.chainId,
-        tokenId: result.tokenId.toString(),
-        poolAddress: String(result.poolAddress),
-        token0: result.token0,
-        token1: result.token1,
-        fee: result.fee,
-        tickLower: result.tickLower,
-        tickUpper: result.tickUpper,
-        protocol: result.protocol ?? selected.protocol ?? 'v3',
-      });
-      recordLedger({
-        chainId: s.chainId,
-        tokenId: result.tokenId.toString(),
-        kind: 'deposit',
-        tokenAddress: s.depositToken,
-        amountRaw: result.depositAmount.toString(),
-        amountHuman: depHuman,
-        usd: depUsd,
-        txHash: result.hash,
-      });
+        recordOpenPosition({
+          chainId: s.chainId,
+          tokenId: result.tokenId.toString(),
+          poolAddress: String(result.poolAddress),
+          token0: result.token0,
+          token1: result.token1,
+          fee: result.fee,
+          tickLower: result.tickLower,
+          tickUpper: result.tickUpper,
+          protocol: result.protocol ?? selected.protocol ?? 'v3',
+        });
+        recordLedger({
+          chainId: s.chainId,
+          tokenId: result.tokenId.toString(),
+          kind: 'deposit',
+          tokenAddress: s.depositToken,
+          amountRaw: result.depositAmount.toString(),
+          amountHuman: depHuman,
+          usd: depUsd,
+          txHash: result.hash,
+        });
 
-      resetFlow(ctx.from!.id);
-      getSession(ctx.from!.id).chainId = s.chainId;
+        resetFlow(ctx.from!.id);
+        getSession(ctx.from!.id).chainId = s.chainId;
 
-      const wrapLine = result.wrap
-        ? `Wrapped ${formatUnits(result.wrap.amount, 18)} native → ${depMeta.symbol}\n` +
-          `wrap: ${txUrl(s.chainId, result.wrap.hash)}\n`
-        : '';
+        const wrapLine = result.wrap
+          ? `Wrapped ${formatUnits(result.wrap.amount, 18)} native → ${depMeta.symbol}\n` +
+            `wrap: ${txUrl(s.chainId, result.wrap.hash)}\n`
+          : '';
 
-      const meta0 = await getTokenMeta(s.chainId, result.token0);
-      const meta1 = await getTokenMeta(s.chainId, result.token1);
-      const name =
-        !['WETH', 'WBNB', 'USDC', 'USDG', 'USDT'].includes(meta0.symbol.toUpperCase())
+        const meta0 = await getTokenMeta(s.chainId, result.token0);
+        const meta1 = await getTokenMeta(s.chainId, result.token1);
+        const core = new Set(['WETH', 'WBNB', 'USDC', 'USDG', 'USDT', 'ETH', 'BNB']);
+        const name = !core.has(meta0.symbol.toUpperCase())
           ? meta0.symbol
-          : !['WETH', 'WBNB', 'USDC', 'USDG', 'USDT'].includes(meta1.symbol.toUpperCase())
+          : !core.has(meta1.symbol.toUpperCase())
             ? meta1.symbol
             : `${meta0.symbol}/${meta1.symbol}`;
-      setPositionLabel(s.chainId, result.tokenId.toString(), name);
+        setPositionLabel(s.chainId, result.tokenId.toString(), name);
 
-      const compact = formatCompactRange({
-        chainId: s.chainId,
-        token0: result.token0,
-        token1: result.token1,
-        decimals0: meta0.decimals,
-        decimals1: meta1.decimals,
-        symbol0: meta0.symbol,
-        symbol1: meta1.symbol,
-        tickLower: result.tickLower,
-        tickUpper: result.tickUpper,
-        currentTick: result.currentTick,
-      });
-      const ver = result.protocol ?? selected.protocol ?? 'v3';
-      const uniLink = uniswapPositionUrl(s.chainId, result.tokenId, ver);
+        const compact = formatCompactRange({
+          chainId: s.chainId,
+          token0: result.token0,
+          token1: result.token1,
+          decimals0: meta0.decimals,
+          decimals1: meta1.decimals,
+          symbol0: meta0.symbol,
+          symbol1: meta1.symbol,
+          tickLower: result.tickLower,
+          tickUpper: result.tickUpper,
+          currentTick: result.currentTick,
+        });
+        const ver = result.protocol ?? selected.protocol ?? 'v3';
+        const uniLink = uniswapPositionUrl(s.chainId, result.tokenId, ver);
 
-      const prepBlock = prepLines.length ? prepLines.join('\n') + '\n' : '';
-      await ctx.reply(
-        `✅ ${name} #${result.tokenId} [${ver}]\n` +
-          prepBlock +
-          wrapLine +
-          `Range: ${compact}\n` +
-          `Deposited ~${formatUnits(result.depositAmount, depMeta.decimals)} ${depMeta.symbol} (${formatUsd(depUsd)})\n` +
-          `mint: ${result.txLink}\n` +
-          `${uniLink}`,
-        { link_preview_options: { is_disabled: true } },
-      );
+        const prepBlock = prepLines.length ? prepLines.join('\n') + '\n' : '';
+        await ctx.reply(
+          `✅ ${name} #${result.tokenId} [${ver}]\n` +
+            prepBlock +
+            wrapLine +
+            `Range: ${compact}\n` +
+            `Deposited ~${formatUnits(result.depositAmount, depMeta.decimals)} ${depMeta.symbol} (${formatUsd(depUsd)})\n` +
+            `mint: ${result.txLink}\n` +
+            `${uniLink}`,
+          { link_preview_options: { is_disabled: true } },
+        );
+      } catch (postErr) {
+        const msg = postErr instanceof Error ? postErr.message : String(postErr);
+        console.error('[mint post-success]', msg);
+        // Still confirm success — position is on-chain
+        await ctx.reply(
+          `✅ Minted #${result.tokenId} (on-chain OK)\n` +
+            `mint: ${result.txLink}\n` +
+            `Note: post-mint bookkeeping failed:\n${msg.slice(0, 300)}`,
+          { link_preview_options: { is_disabled: true } },
+        );
+        resetFlow(ctx.from!.id);
+        getSession(ctx.from!.id).chainId = s.chainId;
+      }
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
       console.error('[mint failed]', msg);

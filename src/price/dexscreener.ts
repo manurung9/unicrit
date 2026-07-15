@@ -124,12 +124,18 @@ export async function getTokenPriceUsd(
   chainId: SupportedChainId,
   tokenAddress: Address,
 ): Promise<number | null> {
-  const key = cacheKey(chainId, tokenAddress);
+  const c = CHAINS[chainId];
+  // Native (v4 0x0) prices the same as wrapped
+  const resolved: Address =
+    tokenAddress.toLowerCase() === '0x0000000000000000000000000000000000000000'
+      ? c.wrapped
+      : tokenAddress;
+
+  const key = cacheKey(chainId, resolved);
   const hit = priceCache.get(key);
   if (hit && Date.now() - hit.at < CACHE_MS) return hit.usd;
 
-  const c = CHAINS[chainId];
-  const lower = tokenAddress.toLowerCase();
+  const lower = resolved.toLowerCase();
 
   // Stables
   if (c.usdg && c.usdg.toLowerCase() === lower) {
@@ -146,7 +152,7 @@ export async function getTokenPriceUsd(
   }
 
   const slug = c.dexscreenerSlug;
-  const pairs = await fetchTokenPairs(tokenAddress);
+  const pairs = await fetchTokenPairs(resolved);
   const onChain = pairs.filter((p) => p.chainId?.toLowerCase() === slug);
   const candidates = (onChain.length ? onChain : pairs)
     .slice()

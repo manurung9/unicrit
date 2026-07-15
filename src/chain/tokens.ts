@@ -1,7 +1,7 @@
 import type { Address } from 'viem';
 import { erc20Abi } from './abis.js';
 import { getPublicClient, getHotWalletAddress } from './clients.js';
-import type { SupportedChainId } from '../config.js';
+import { CHAINS, type SupportedChainId } from '../config.js';
 
 export type TokenMeta = {
   address: Address;
@@ -10,8 +10,19 @@ export type TokenMeta = {
   decimals: number;
 };
 
+/** Uniswap v4 native currency sentinel (and Relay native). */
+export const NATIVE_TOKEN = '0x0000000000000000000000000000000000000000' as Address;
+
+export function isNativeTokenAddress(address: Address | string): boolean {
+  return address.toLowerCase() === NATIVE_TOKEN;
+}
+
 const metaCache = new Map<string, TokenMeta>();
 
+/**
+ * ERC-20 metadata. For native (address zero) returns chain native meta
+ * without calling a contract (v4 currencies use 0x0 for ETH/BNB).
+ */
 export async function getTokenMeta(
   chainId: SupportedChainId,
   address: Address,
@@ -19,6 +30,19 @@ export async function getTokenMeta(
   const key = `${chainId}:${address.toLowerCase()}`;
   const hit = metaCache.get(key);
   if (hit) return hit;
+
+  // Uniswap v4 / Relay native — not an ERC-20
+  if (isNativeTokenAddress(address)) {
+    const c = CHAINS[chainId];
+    const meta: TokenMeta = {
+      address: NATIVE_TOKEN,
+      symbol: c.nativeSymbol,
+      name: c.nativeSymbol,
+      decimals: 18,
+    };
+    metaCache.set(key, meta);
+    return meta;
+  }
 
   const client = getPublicClient(chainId);
   const [decimals, symbol, name] = await Promise.all([
@@ -43,11 +67,15 @@ export async function getTokenBalance(
   owner?: Address,
 ): Promise<bigint> {
   const client = getPublicClient(chainId);
+  const who = owner ?? getHotWalletAddress();
+  if (isNativeTokenAddress(token)) {
+    return client.getBalance({ address: who });
+  }
   return client.readContract({
     address: token,
     abi: erc20Abi,
     functionName: 'balanceOf',
-    args: [owner ?? getHotWalletAddress()],
+    args: [who],
   });
 }
 
