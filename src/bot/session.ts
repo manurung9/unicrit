@@ -27,7 +27,11 @@ export type FlowStep =
   | 'await_swap_from_ca'
   | 'revoke_list'
   | 'await_wrap_amount'
-  | 'await_unwrap_amount';
+  | 'await_unwrap_amount'
+  | 'await_import_pk'
+  | 'await_wallet_label'
+  | 'await_transfer_amount'
+  | 'await_wallet_rename';
 
 /** /swap: Relay listed pairs vs Uniswap custom CA */
 export type SwapKind = 'relay' | 'token';
@@ -75,6 +79,18 @@ export type UserSession = {
   revokeApprovals?: FoundApproval[];
   /** /wrap · /unwrap pending amount (wei) */
   wrapAmount?: bigint;
+  /** Multi-wallet: import / rename / transfer */
+  walletPendingLabel?: string;
+  walletRenameId?: string;
+  /** After import or generate, optional label prompt target id */
+  walletLabelTargetId?: string;
+  transferFromId?: string;
+  transferToId?: string;
+  transferChainId?: SupportedChainId;
+  /** 'native' or token address */
+  transferAsset?: 'native' | Address;
+  transferSymbol?: string;
+  transferAmount?: bigint;
 };
 
 const sessions = new Map<number, UserSession>();
@@ -142,7 +158,19 @@ export function clearWrapSession(s: UserSession): void {
   s.wrapAmount = undefined;
 }
 
-/** Reset mint/close/bridge/swap/revoke/wrap flow; keep persistent prefs. */
+export function clearWalletSession(s: UserSession): void {
+  s.walletPendingLabel = undefined;
+  s.walletRenameId = undefined;
+  s.walletLabelTargetId = undefined;
+  s.transferFromId = undefined;
+  s.transferToId = undefined;
+  s.transferChainId = undefined;
+  s.transferAsset = undefined;
+  s.transferSymbol = undefined;
+  s.transferAmount = undefined;
+}
+
+/** Reset mint/close/bridge/swap/revoke/wrap/wallet flow; keep persistent prefs. */
 export function resetFlow(userId: number): void {
   const s = getSession(userId);
   const { chainId, widthPercent, balancePercent, sizeMode, fixedAmountHuman, depositMode } = s;
@@ -158,6 +186,7 @@ export function resetFlow(userId: number): void {
   clearSwapSession(s);
   clearRevokeSession(s);
   clearWrapSession(s);
+  clearWalletSession(s);
   s.chainId = chainId;
   s.widthPercent = widthPercent;
   s.balancePercent = balancePercent;

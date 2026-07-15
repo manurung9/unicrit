@@ -1,22 +1,19 @@
-# Bridge/Swap: Across + Relay best-quote aggregation
+# Multi-wallet support
 
 ## Goal
-Integrate Across Swap API alongside Relay. Race both providers and execute the better expected output.
+Multiple hot wallets: generate, import PK, select active, transfer between wallets.
 
 ## Plan
-- [x] `src/chain/across.ts` — GET /swap/approval, execute approvalTxns + swapTx, poll /deposit/status
-- [x] `src/chain/aggregate.ts` — parallel quotes, pick max amountOut, unified format/execute
-- [x] Bot `/bridge` + listed `/swap` use aggregator (re-quote on confirm)
-- [x] Session types → AggregatedPreview
-- [x] Revoke known Across spender; env example + README
+- [x] `src/wallet/keys.ts` — multi-wallet JSON store + migrate legacy hot-wallet.json / PRIVATE_KEY
+- [x] `src/chain/clients.ts` — active-wallet dynamic account + per-wallet client cache
+- [x] `src/chain/transfer.ts` — native + deposit-token transfer between wallets
+- [x] Session steps for import PK / transfer amount / rename
+- [x] `/wallet` UI: list, select, generate, import, transfer, reveal, delete
+- [x] config/index boot logging + README + .env.example
 - [x] `npm run typecheck` clean
-- [x] Live quote race: BSC USDT→RH USDG (Relay vs Across both return quotes)
-
-## Notes
-- Across currently quotes **BSC → Robinhood** well; **Robinhood → BSC** often returns "No bridge routes" (falls back to Relay).
-- Same-chain swaps usually Relay-only (Across is crosschain-first).
-- Credentials: `ACROSS_API_KEY` + `ACROSS_INTEGRATOR_ID` in `.env` (never commit).
 
 ## Review
-- Smoke: 1 USDT BSC→USDG RH → Relay ~0.950631, Across ~0.947273 → winner Relay.
-- Typecheck clean.
+- Active wallet drives all mint/swap/bridge/close via `getHotWalletAddress()` / `getWalletClient()`.
+- Store: `data/wallets.json` (mode 0600). Legacy `hot-wallet.json` / `PRIVATE_KEY` migrated once.
+- Transfer: pick from → to → chain → asset → amount → confirm.
+- Import PK: best-effort delete of the key message.

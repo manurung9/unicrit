@@ -4,7 +4,6 @@ import {
   RANGE_PRESETS,
   assertAddress,
   config,
-  getConfig,
   depositAssets,
   isSupportedChainId,
   txUrl,
@@ -18,10 +17,29 @@ import {
   clearSwapSession,
   clearRevokeSession,
   clearWrapSession,
+  clearWalletSession,
   syncSessionFromPrefs,
   type UserSession,
 } from './session.js';
 import { getHotWalletAddress } from '../chain/clients.js';
+import {
+  transferBetweenWallets,
+  getTransferableNative,
+} from '../chain/transfer.js';
+import {
+  listWallets,
+  getActiveWallet,
+  getActiveWalletId,
+  setActiveWallet,
+  generateWallet,
+  importWallet,
+  removeWallet,
+  renameWallet,
+  getWalletById,
+  formatWalletLine,
+  shortAddress,
+  normalizePk,
+} from '../wallet/keys.js';
 import { listPoolsForToken, MIN_POOL_TVL_USD } from '../chain/pools.js';
 import { describeMintPreview, mintSingleSided } from '../chain/mint.js';
 import { formatPositionLine, listPositions } from '../chain/positions.js';
@@ -150,6 +168,10 @@ Wrap
 1. /wrap — native → WETH/WBNB (keeps gas reserve)
 2. /unwrap — WETH/WBNB → native
 3. Optional amount: /wrap 0.05 · /unwrap all
+
+Wallets
+1. /wallet — balances · select active · generate · import PK · transfer
+2. Active wallet is used for mint / swap / bridge / close
 
 Security
 1. /revoke — scan & zero unlimited approvals (Uniswap · Permit2 · Relay · Across)
@@ -435,26 +457,26 @@ export function createBot(): Bot {
     await replySettings(ctx, true);
   });
 
-  // Reveal private key (allowlisted users only — still dangerous)
+  // Reveal private key of active wallet (allowlisted users only — still dangerous)
   bot.callbackQuery('set:pk', async (ctx) => {
     if (!(await requireAuth(ctx))) return;
     await ctx.answerCallbackQuery();
-    const addr = getHotWalletAddress();
+    const w = getActiveWallet();
     const kb = new InlineKeyboard()
       .text('⚠️ Yes, show private key', 'set:pk:show')
       .row()
       .text('❌ Cancel', 'set:pk:cancel');
     try {
       await ctx.editMessageText(
-        `🔐 Reveal hot-wallet private key?\n\n` +
-          `Address: \`${addr}\`\n\n` +
+        `🔐 Reveal active wallet private key?\n\n` +
+          `${w.label}\nAddress: \`${w.address}\`\n\n` +
           `Anyone with this key can drain the wallet.\n` +
           `Only continue if you are alone / screen is private.`,
         { reply_markup: kb, parse_mode: 'Markdown' },
       );
     } catch {
       await ctx.reply(
-        `🔐 Reveal hot-wallet private key?\n\nAddress: ${addr}\n\nAnyone with this key can drain the wallet.`,
+        `🔐 Reveal active wallet private key?\n\n${w.label}\nAddress: ${w.address}\n\nAnyone with this key can drain the wallet.`,
         { reply_markup: kb },
       );
     }
@@ -469,20 +491,19 @@ export function createBot(): Bot {
   bot.callbackQuery('set:pk:show', async (ctx) => {
     if (!(await requireAuth(ctx))) return;
     await ctx.answerCallbackQuery({ text: 'Revealing…' });
-    const cfg = getConfig();
-    const addr = getHotWalletAddress();
-    // Send as new message (easier to copy); warn again
+    const w = getActiveWallet();
     await ctx.reply(
-      `🔐 Hot wallet private key\n\n` +
-        `Address:\n\`${addr}\`\n\n` +
-        `Private key:\n\`${cfg.privateKey}\`\n\n` +
-        `Source: ${cfg.walletSource}\n` +
+      `🔐 Active wallet private key\n\n` +
+        `${w.label}\n` +
+        `Address:\n\`${w.address}\`\n\n` +
+        `Private key:\n\`${w.privateKey}\`\n\n` +
+        `Source: ${w.source}\n` +
         `⚠️ Delete this message after copying. Do not forward.`,
       { parse_mode: 'Markdown' },
     );
     try {
       await ctx.editMessageText(
-        `Private key sent below.\nAddress: \`${addr}\`\n\nDelete that message after use.`,
+        `Private key sent below.\n${w.label}\nAddress: \`${w.address}\`\n\nDelete that message after use.`,
         { parse_mode: 'Markdown' },
       );
     } catch {
@@ -490,59 +511,571 @@ export function createBot(): Bot {
     }
   });
 
+  // ── Multi-wallet /wallet ─────────────────────────────────────────────
   bot.command('wallet', async (ctx) => {
     if (!(await requireAuth(ctx))) return;
-    const s = getSession(ctx.from!.id);
-    const chains: SupportedChainId[] = s.chainId ? [s.chainId] : [4663, 56];
-    const addr = getHotWalletAddress();
-    await ctx.reply(`Hot wallet:\n${addr}\n\nFetching balances…`);
+    clearWalletSession(getSession(ctx.from!.id));
+    await replyWalletMenu(ctx);
+  });
 
-    const lines: string[] = [`Hot wallet: ${addr}`];
+  bot.callbackQuery('wal:menu', async (ctx) => {
+    if (!(await requireAuth(ctx))) return;
+    clearWalletSession(getSession(ctx.from!.id));
+    await ctx.answerCallbackQuery();
+    await replyWalletMenu(ctx, true);
+  });
 
-    for (const chainId of chains) {
-      lines.push(`\n${CHAINS[chainId].name} (${chainId})`);
-      try {
-        const native = await withTimeout(getNativeBalance(chainId), 12_000, 'native');
-        const nativeHuman = humanToFloat(native, 18);
-        // Price native via wrapped (WETH/WBNB) — same USD rate
-        let usdStr = '';
-        try {
-          const usd = await withTimeout(
-            valueUsd(chainId, CHAINS[chainId].wrapped, nativeHuman),
-            8_000,
-            'native price',
-          );
-          if (usd > 0) usdStr = ` (~${formatUsd(usd)})`;
-        } catch {
-          /* price optional */
-        }
-        lines.push(
-          `  ${CHAINS[chainId].nativeSymbol} (native): ${formatUnits(native, 18)}${usdStr}`,
-        );
-      } catch (e) {
-        const msg = e instanceof Error ? e.message : 'error';
-        lines.push(`  ${CHAINS[chainId].nativeSymbol} (native): ${msg}`);
-      }
-      for (const asset of depositAssets(chainId)) {
-        try {
-          const bal = await withTimeout(getTokenBalance(chainId, asset.address), 12_000, asset.symbol);
-          const meta = await withTimeout(getTokenMeta(chainId, asset.address), 12_000, `${asset.symbol} meta`);
-          const human = humanToFloat(bal, meta.decimals);
-          let usdStr = '';
-          try {
-            const usd = await withTimeout(valueUsd(chainId, asset.address, human), 8_000, 'price');
-            if (usd > 0) usdStr = ` (~${formatUsd(usd)})`;
-          } catch {
-            /* price optional */
-          }
-          lines.push(`  ${asset.symbol}: ${formatUnits(bal, meta.decimals)}${usdStr}`);
-        } catch (e) {
-          const msg = e instanceof Error ? e.message : 'error';
-          lines.push(`  ${asset.symbol}: ${msg}`);
-        }
-      }
+  bot.callbackQuery('wal:balances', async (ctx) => {
+    if (!(await requireAuth(ctx))) return;
+    await ctx.answerCallbackQuery({ text: 'Loading…' });
+    await replyActiveBalances(ctx, true);
+  });
+
+  bot.callbackQuery('wal:select', async (ctx) => {
+    if (!(await requireAuth(ctx))) return;
+    await ctx.answerCallbackQuery();
+    await replyWalletSelect(ctx, true);
+  });
+
+  bot.callbackQuery(/^wal:use:(.+)$/, async (ctx) => {
+    if (!(await requireAuth(ctx))) return;
+    const id = ctx.match![1]!;
+    try {
+      const w = setActiveWallet(id);
+      const s = getSession(ctx.from!.id);
+      s.step = 'idle';
+      s.walletLabelTargetId = undefined;
+      await ctx.answerCallbackQuery({ text: `Active: ${w.label}` });
+      await replyWalletMenu(ctx, true);
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      await ctx.answerCallbackQuery({ text: msg.slice(0, 180) });
     }
-    await ctx.reply(lines.join('\n'));
+  });
+
+  bot.callbackQuery('wal:gen', async (ctx) => {
+    if (!(await requireAuth(ctx))) return;
+    try {
+      const w = generateWallet();
+      const s = getSession(ctx.from!.id);
+      clearWalletSession(s);
+      s.walletLabelTargetId = w.id;
+      s.step = 'await_wallet_label';
+      await ctx.answerCallbackQuery({ text: 'Generated' });
+      const kb = new InlineKeyboard()
+        .text('Use as active', `wal:use:${w.id}`)
+        .row()
+        .text('Skip label', 'wal:label:skip')
+        .text('← Menu', 'wal:menu');
+      await ctx.editMessageText(
+        `✅ New wallet generated\n\n` +
+          `Label: ${w.label}\n` +
+          `Address:\n\`${w.address}\`\n\n` +
+          `Send a custom label (or tap Skip).\n` +
+          `Fund this address before using it.`,
+        { parse_mode: 'Markdown', reply_markup: kb },
+      );
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      await ctx.answerCallbackQuery({ text: msg.slice(0, 180) });
+    }
+  });
+
+  bot.callbackQuery('wal:import', async (ctx) => {
+    if (!(await requireAuth(ctx))) return;
+    const s = getSession(ctx.from!.id);
+    clearWalletSession(s);
+    s.step = 'await_import_pk';
+    await ctx.answerCallbackQuery();
+    const kb = new InlineKeyboard().text('❌ Cancel', 'wal:menu');
+    try {
+      await ctx.editMessageText(
+        `📥 Import wallet\n\n` +
+          `Send the private key as a single message (64 hex chars, optional \`0x\` prefix).\n\n` +
+          `⚠️ Your message will be deleted when possible. Do not forward keys.`,
+        { parse_mode: 'Markdown', reply_markup: kb },
+      );
+    } catch {
+      await ctx.reply(
+        `📥 Import wallet\n\nSend the private key as a single message.\n/cancel to abort.`,
+        { reply_markup: kb },
+      );
+    }
+  });
+
+  bot.callbackQuery('wal:label:skip', async (ctx) => {
+    if (!(await requireAuth(ctx))) return;
+    const s = getSession(ctx.from!.id);
+    s.step = 'idle';
+    s.walletLabelTargetId = undefined;
+    await ctx.answerCallbackQuery({ text: 'OK' });
+    await replyWalletMenu(ctx, true);
+  });
+
+  bot.callbackQuery('wal:rename', async (ctx) => {
+    if (!(await requireAuth(ctx))) return;
+    await ctx.answerCallbackQuery();
+    const wallets = listWallets();
+    const kb = new InlineKeyboard();
+    for (const w of wallets) {
+      kb.text(w.label.slice(0, 28), `wal:rename:pick:${w.id}`).row();
+    }
+    kb.text('← Menu', 'wal:menu');
+    try {
+      await ctx.editMessageText('Rename which wallet?', { reply_markup: kb });
+    } catch {
+      await ctx.reply('Rename which wallet?', { reply_markup: kb });
+    }
+  });
+
+  bot.callbackQuery(/^wal:rename:pick:(.+)$/, async (ctx) => {
+    if (!(await requireAuth(ctx))) return;
+    const id = ctx.match![1]!;
+    const w = getWalletById(id);
+    if (!w) {
+      await ctx.answerCallbackQuery({ text: 'Not found' });
+      return;
+    }
+    const s = getSession(ctx.from!.id);
+    clearWalletSession(s);
+    s.walletRenameId = id;
+    s.step = 'await_wallet_rename';
+    await ctx.answerCallbackQuery();
+    const kb = new InlineKeyboard().text('❌ Cancel', 'wal:menu');
+    try {
+      await ctx.editMessageText(
+        `Rename **${w.label}**\n\`${shortAddress(w.address)}\`\n\nSend new label (max 48 chars).`,
+        { parse_mode: 'Markdown', reply_markup: kb },
+      );
+    } catch {
+      await ctx.reply(`Rename ${w.label}. Send new label.`, { reply_markup: kb });
+    }
+  });
+
+  bot.callbackQuery('wal:pk', async (ctx) => {
+    if (!(await requireAuth(ctx))) return;
+    await ctx.answerCallbackQuery();
+    const wallets = listWallets();
+    const kb = new InlineKeyboard();
+    for (const w of wallets) {
+      kb.text(`🔑 ${w.label.slice(0, 24)}`, `wal:pk:ask:${w.id}`).row();
+    }
+    kb.text('← Menu', 'wal:menu');
+    try {
+      await ctx.editMessageText('Reveal private key for which wallet?', { reply_markup: kb });
+    } catch {
+      await ctx.reply('Reveal private key for which wallet?', { reply_markup: kb });
+    }
+  });
+
+  bot.callbackQuery(/^wal:pk:ask:(.+)$/, async (ctx) => {
+    if (!(await requireAuth(ctx))) return;
+    const id = ctx.match![1]!;
+    const w = getWalletById(id);
+    if (!w) {
+      await ctx.answerCallbackQuery({ text: 'Not found' });
+      return;
+    }
+    await ctx.answerCallbackQuery();
+    const kb = new InlineKeyboard()
+      .text('⚠️ Yes, show key', `wal:pk:show:${w.id}`)
+      .row()
+      .text('❌ Cancel', 'wal:pk');
+    try {
+      await ctx.editMessageText(
+        `🔐 Reveal private key?\n\n${w.label}\n\`${w.address}\`\n\nAnyone with this key can drain the wallet.`,
+        { parse_mode: 'Markdown', reply_markup: kb },
+      );
+    } catch {
+      await ctx.reply(`Reveal key for ${w.label}?`, { reply_markup: kb });
+    }
+  });
+
+  bot.callbackQuery(/^wal:pk:show:(.+)$/, async (ctx) => {
+    if (!(await requireAuth(ctx))) return;
+    const id = ctx.match![1]!;
+    const w = getWalletById(id);
+    if (!w) {
+      await ctx.answerCallbackQuery({ text: 'Not found' });
+      return;
+    }
+    await ctx.answerCallbackQuery({ text: 'Revealing…' });
+    await ctx.reply(
+      `🔐 ${w.label}\n\n` +
+        `Address:\n\`${w.address}\`\n\n` +
+        `Private key:\n\`${w.privateKey}\`\n\n` +
+        `Source: ${w.source}\n` +
+        `⚠️ Delete this message after copying.`,
+      { parse_mode: 'Markdown' },
+    );
+  });
+
+  bot.callbackQuery('wal:del', async (ctx) => {
+    if (!(await requireAuth(ctx))) return;
+    await ctx.answerCallbackQuery();
+    const wallets = listWallets();
+    if (wallets.length <= 1) {
+      await ctx.answerCallbackQuery({ text: 'Need at least one wallet' }).catch(() => {});
+      try {
+        await ctx.editMessageText('Cannot delete the last wallet.', {
+          reply_markup: new InlineKeyboard().text('← Menu', 'wal:menu'),
+        });
+      } catch {
+        await ctx.reply('Cannot delete the last wallet.');
+      }
+      return;
+    }
+    const kb = new InlineKeyboard();
+    for (const w of wallets) {
+      kb.text(`🗑 ${w.label.slice(0, 24)}`, `wal:del:ask:${w.id}`).row();
+    }
+    kb.text('← Menu', 'wal:menu');
+    try {
+      await ctx.editMessageText(
+        'Delete which wallet?\n(Removes key from bot store only — funds stay on-chain.)',
+        { reply_markup: kb },
+      );
+    } catch {
+      await ctx.reply('Delete which wallet?', { reply_markup: kb });
+    }
+  });
+
+  bot.callbackQuery(/^wal:del:ask:(.+)$/, async (ctx) => {
+    if (!(await requireAuth(ctx))) return;
+    const id = ctx.match![1]!;
+    const w = getWalletById(id);
+    if (!w) {
+      await ctx.answerCallbackQuery({ text: 'Not found' });
+      return;
+    }
+    await ctx.answerCallbackQuery();
+    const kb = new InlineKeyboard()
+      .text('⚠️ Delete permanently', `wal:del:go:${w.id}`)
+      .row()
+      .text('❌ Cancel', 'wal:del');
+    try {
+      await ctx.editMessageText(
+        `Delete **${w.label}**?\n\`${w.address}\`\n\nThis removes the private key from the bot. Ensure you have a backup.`,
+        { parse_mode: 'Markdown', reply_markup: kb },
+      );
+    } catch {
+      await ctx.reply(`Delete ${w.label}?`, { reply_markup: kb });
+    }
+  });
+
+  bot.callbackQuery(/^wal:del:go:(.+)$/, async (ctx) => {
+    if (!(await requireAuth(ctx))) return;
+    const id = ctx.match![1]!;
+    try {
+      const { removed, newActive } = removeWallet(id);
+      await ctx.answerCallbackQuery({ text: 'Deleted' });
+      await ctx.editMessageText(
+        `Deleted **${removed.label}** (\`${shortAddress(removed.address)}\`)\n` +
+          `Active now: **${newActive.label}**`,
+        {
+          parse_mode: 'Markdown',
+          reply_markup: new InlineKeyboard().text('← Menu', 'wal:menu'),
+        },
+      );
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      await ctx.answerCallbackQuery({ text: msg.slice(0, 180) });
+    }
+  });
+
+  // Transfer between wallets
+  bot.callbackQuery('wal:xfer', async (ctx) => {
+    if (!(await requireAuth(ctx))) return;
+    const wallets = listWallets();
+    if (wallets.length < 2) {
+      await ctx.answerCallbackQuery({ text: 'Need 2+ wallets' });
+      return;
+    }
+    const s = getSession(ctx.from!.id);
+    clearWalletSession(s);
+    await ctx.answerCallbackQuery();
+    const kb = new InlineKeyboard();
+    for (const w of wallets) {
+      const star = w.id === getActiveWalletId() ? '★ ' : '';
+      kb.text(`${star}${w.label.slice(0, 26)}`, `wal:xfer:from:${w.id}`).row();
+    }
+    kb.text('← Menu', 'wal:menu');
+    try {
+      await ctx.editMessageText('Transfer · pick **source** wallet:', {
+        parse_mode: 'Markdown',
+        reply_markup: kb,
+      });
+    } catch {
+      await ctx.reply('Transfer · pick source wallet:', { reply_markup: kb });
+    }
+  });
+
+  bot.callbackQuery(/^wal:xfer:from:(.+)$/, async (ctx) => {
+    if (!(await requireAuth(ctx))) return;
+    const fromId = ctx.match![1]!;
+    const from = getWalletById(fromId);
+    if (!from) {
+      await ctx.answerCallbackQuery({ text: 'Not found' });
+      return;
+    }
+    const s = getSession(ctx.from!.id);
+    s.transferFromId = fromId;
+    await ctx.answerCallbackQuery();
+    const kb = new InlineKeyboard();
+    for (const w of listWallets()) {
+      if (w.id === fromId) continue;
+      kb.text(w.label.slice(0, 28), `wal:xfer:to:${w.id}`).row();
+    }
+    kb.text('← Back', 'wal:xfer').text('← Menu', 'wal:menu');
+    try {
+      await ctx.editMessageText(
+        `Transfer from **${from.label}**\nPick **destination**:`,
+        { parse_mode: 'Markdown', reply_markup: kb },
+      );
+    } catch {
+      await ctx.reply(`From ${from.label} · pick destination:`, { reply_markup: kb });
+    }
+  });
+
+  bot.callbackQuery(/^wal:xfer:to:(.+)$/, async (ctx) => {
+    if (!(await requireAuth(ctx))) return;
+    const toId = ctx.match![1]!;
+    const s = getSession(ctx.from!.id);
+    if (!s.transferFromId) {
+      await ctx.answerCallbackQuery({ text: 'Start over' });
+      return;
+    }
+    const to = getWalletById(toId);
+    if (!to) {
+      await ctx.answerCallbackQuery({ text: 'Not found' });
+      return;
+    }
+    s.transferToId = toId;
+    await ctx.answerCallbackQuery();
+    const kb = new InlineKeyboard()
+      .text('Robinhood', 'wal:xfer:chain:4663')
+      .text('BSC', 'wal:xfer:chain:56')
+      .row()
+      .text('← Menu', 'wal:menu');
+    try {
+      await ctx.editMessageText(
+        `To **${to.label}** (\`${shortAddress(to.address)}\`)\nPick chain:`,
+        { parse_mode: 'Markdown', reply_markup: kb },
+      );
+    } catch {
+      await ctx.reply(`To ${to.label} · pick chain:`, { reply_markup: kb });
+    }
+  });
+
+  bot.callbackQuery(/^wal:xfer:chain:(\d+)$/, async (ctx) => {
+    if (!(await requireAuth(ctx))) return;
+    const chainId = Number(ctx.match![1]);
+    if (!isSupportedChainId(chainId)) {
+      await ctx.answerCallbackQuery({ text: 'Bad chain' });
+      return;
+    }
+    const s = getSession(ctx.from!.id);
+    if (!s.transferFromId || !s.transferToId) {
+      await ctx.answerCallbackQuery({ text: 'Start over' });
+      return;
+    }
+    s.transferChainId = chainId;
+    await ctx.answerCallbackQuery();
+    const c = CHAINS[chainId];
+    const kb = new InlineKeyboard()
+      .text(c.nativeSymbol, 'wal:xfer:asset:native')
+      .text(c.wrappedSymbol, `wal:xfer:asset:${c.wrapped}`);
+    if (c.usdg) kb.text('USDG', `wal:xfer:asset:${c.usdg}`);
+    if (c.usdt) kb.text('USDT', `wal:xfer:asset:${c.usdt}`);
+    if (c.usdc) kb.text('USDC', `wal:xfer:asset:${c.usdc}`);
+    kb.row().text('← Menu', 'wal:menu');
+    try {
+      await ctx.editMessageText(`Chain: **${c.name}**\nPick asset:`, {
+        parse_mode: 'Markdown',
+        reply_markup: kb,
+      });
+    } catch {
+      await ctx.reply(`Chain ${c.name} · pick asset:`, { reply_markup: kb });
+    }
+  });
+
+  bot.callbackQuery(/^wal:xfer:asset:(native|0x[a-fA-F0-9]{40})$/, async (ctx) => {
+    if (!(await requireAuth(ctx))) return;
+    const raw = ctx.match![1]!;
+    const s = getSession(ctx.from!.id);
+    if (!s.transferFromId || !s.transferToId || !s.transferChainId) {
+      await ctx.answerCallbackQuery({ text: 'Start over' });
+      return;
+    }
+    const chainId = s.transferChainId;
+    s.transferAsset = raw === 'native' ? 'native' : (raw as Address);
+    s.transferSymbol =
+      raw === 'native'
+        ? CHAINS[chainId].nativeSymbol
+        : depositAssets(chainId).find((a) => a.address.toLowerCase() === raw.toLowerCase())
+            ?.symbol ?? 'token';
+    await ctx.answerCallbackQuery();
+
+    let maxHuman = '0';
+    let maxRaw = 0n;
+    try {
+      if (s.transferAsset === 'native') {
+        maxRaw = await getTransferableNative(chainId, s.transferFromId);
+        maxHuman = formatUnits(maxRaw, 18);
+      } else {
+        const meta = await getTokenMeta(chainId, s.transferAsset);
+        maxRaw = await getTokenBalance(
+          chainId,
+          s.transferAsset,
+          getHotWalletAddress(s.transferFromId),
+        );
+        maxHuman = formatUnits(maxRaw, meta.decimals);
+        s.transferSymbol = meta.symbol;
+      }
+    } catch {
+      /* show 0 */
+    }
+
+    const kb = new InlineKeyboard()
+      .text('25%', 'wal:xfer:pct:25')
+      .text('50%', 'wal:xfer:pct:50')
+      .text('All', 'wal:xfer:pct:100')
+      .row()
+      .text('Custom…', 'wal:xfer:custom')
+      .text('← Menu', 'wal:menu');
+    const from = getWalletById(s.transferFromId)!;
+    const to = getWalletById(s.transferToId)!;
+    try {
+      await ctx.editMessageText(
+        `Transfer **${s.transferSymbol}** on ${CHAINS[chainId].name}\n` +
+          `From: ${from.label} → To: ${to.label}\n` +
+          `Available: \`${maxHuman}\` ${s.transferSymbol}` +
+          (s.transferAsset === 'native' ? ' (after gas reserve)' : '') +
+          `\n\nPick amount:`,
+        { parse_mode: 'Markdown', reply_markup: kb },
+      );
+    } catch {
+      await ctx.reply(
+        `Transfer ${s.transferSymbol}: available ${maxHuman}. Pick amount:`,
+        { reply_markup: kb },
+      );
+    }
+  });
+
+  bot.callbackQuery(/^wal:xfer:pct:(25|50|100)$/, async (ctx) => {
+    if (!(await requireAuth(ctx))) return;
+    const pct = Number(ctx.match![1]);
+    const s = getSession(ctx.from!.id);
+    if (!s.transferFromId || !s.transferToId || !s.transferChainId || !s.transferAsset) {
+      await ctx.answerCallbackQuery({ text: 'Start over' });
+      return;
+    }
+    try {
+      let maxRaw = 0n;
+      if (s.transferAsset === 'native') {
+        maxRaw = await getTransferableNative(s.transferChainId, s.transferFromId);
+      } else {
+        maxRaw = await getTokenBalance(
+          s.transferChainId,
+          s.transferAsset,
+          getHotWalletAddress(s.transferFromId),
+        );
+      }
+      const amount = (maxRaw * BigInt(pct)) / 100n;
+      if (amount <= 0n) {
+        await ctx.answerCallbackQuery({ text: 'Balance too low' });
+        return;
+      }
+      s.transferAmount = amount;
+      await ctx.answerCallbackQuery();
+      await replyTransferConfirm(ctx, s, true);
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      await ctx.answerCallbackQuery({ text: msg.slice(0, 180) });
+    }
+  });
+
+  bot.callbackQuery('wal:xfer:custom', async (ctx) => {
+    if (!(await requireAuth(ctx))) return;
+    const s = getSession(ctx.from!.id);
+    if (!s.transferFromId || !s.transferAsset) {
+      await ctx.answerCallbackQuery({ text: 'Start over' });
+      return;
+    }
+    s.step = 'await_transfer_amount';
+    await ctx.answerCallbackQuery();
+    const kb = new InlineKeyboard().text('❌ Cancel', 'wal:menu');
+    try {
+      await ctx.editMessageText(
+        `Send amount of **${s.transferSymbol ?? 'token'}** (e.g. \`0.05\` or \`10\`).`,
+        { parse_mode: 'Markdown', reply_markup: kb },
+      );
+    } catch {
+      await ctx.reply(`Send amount of ${s.transferSymbol ?? 'token'}.`, { reply_markup: kb });
+    }
+  });
+
+  bot.callbackQuery('wal:xfer:confirm', async (ctx) => {
+    if (!(await requireAuth(ctx))) return;
+    const s = getSession(ctx.from!.id);
+    if (
+      !s.transferFromId ||
+      !s.transferToId ||
+      !s.transferChainId ||
+      !s.transferAsset ||
+      !s.transferAmount
+    ) {
+      await ctx.answerCallbackQuery({ text: 'Session expired' });
+      return;
+    }
+    await ctx.answerCallbackQuery({ text: 'Sending…' });
+    const from = getWalletById(s.transferFromId);
+    const to = getWalletById(s.transferToId);
+    if (!from || !to) {
+      await ctx.reply('Wallet missing — start /wallet again.');
+      return;
+    }
+    try {
+      await ctx.editMessageText('Broadcasting transfer…');
+    } catch {
+      /* ignore */
+    }
+    try {
+      const result = await transferBetweenWallets({
+        chainId: s.transferChainId,
+        fromWalletId: s.transferFromId,
+        toAddress: to.address,
+        amount: s.transferAmount,
+        asset: s.transferAsset,
+      });
+      clearWalletSession(s);
+      s.step = 'idle';
+      const link = txUrl(result.chainId, result.hash);
+      await ctx.reply(
+        `✅ Transfer complete\n\n` +
+          `${formatUnits(result.amount, result.decimals)} ${result.symbol}\n` +
+          `${from.label} → ${to.label}\n` +
+          `${CHAINS[result.chainId].name}\n` +
+          `[tx](${link})`,
+        {
+          parse_mode: 'Markdown',
+          link_preview_options: { is_disabled: true },
+          reply_markup: new InlineKeyboard().text('← Wallet menu', 'wal:menu'),
+        },
+      );
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      await ctx.reply(`Transfer failed: ${msg.slice(0, 400)}`, {
+        reply_markup: new InlineKeyboard().text('← Menu', 'wal:menu'),
+      });
+    }
+  });
+
+  bot.callbackQuery('wal:xfer:cancel', async (ctx) => {
+    if (!(await requireAuth(ctx))) return;
+    clearWalletSession(getSession(ctx.from!.id));
+    await ctx.answerCallbackQuery({ text: 'Cancelled' });
+    await replyWalletMenu(ctx, true);
   });
 
   // ── /wrap · /unwrap (native ↔ WETH/WBNB) ─────────────────────────────
@@ -2005,6 +2538,128 @@ export function createBot(): Bot {
       s.depositMode = prefs.depositMode;
     }
 
+    // Multi-wallet: import private key
+    if (s.step === 'await_import_pk') {
+      // Best-effort delete so key doesn't linger in chat history
+      try {
+        await ctx.deleteMessage();
+      } catch {
+        /* may lack delete rights */
+      }
+      try {
+        const pk = normalizePk(text.replace(/\s+/g, ''));
+        const w = importWallet(pk);
+        s.step = 'await_wallet_label';
+        s.walletLabelTargetId = w.id;
+        const kb = new InlineKeyboard()
+          .text('Use as active', `wal:use:${w.id}`)
+          .row()
+          .text('Skip label', 'wal:label:skip')
+          .text('← Menu', 'wal:menu');
+        await ctx.reply(
+          `✅ Imported wallet\n\n` +
+            `Label: ${w.label}\n` +
+            `Address:\n\`${w.address}\`\n\n` +
+            `Send a custom label (or tap Skip).`,
+          { parse_mode: 'Markdown', reply_markup: kb },
+        );
+      } catch (e) {
+        const msg = e instanceof Error ? e.message : String(e);
+        await ctx.reply(`Import failed: ${msg.slice(0, 300)}\n\nTry again or /cancel.`, {
+          reply_markup: new InlineKeyboard().text('← Menu', 'wal:menu'),
+        });
+      }
+      return;
+    }
+
+    // Multi-wallet: optional label after generate/import
+    if (s.step === 'await_wallet_label') {
+      const id = s.walletLabelTargetId;
+      if (!id) {
+        s.step = 'idle';
+        await replyWalletMenu(ctx);
+        return;
+      }
+      try {
+        const w = renameWallet(id, text);
+        s.step = 'idle';
+        s.walletLabelTargetId = undefined;
+        await ctx.reply(`Labeled **${w.label}**.`, {
+          parse_mode: 'Markdown',
+          reply_markup: new InlineKeyboard()
+            .text('Use as active', `wal:use:${w.id}`)
+            .text('← Menu', 'wal:menu'),
+        });
+      } catch (e) {
+        const msg = e instanceof Error ? e.message : String(e);
+        await ctx.reply(`Label failed: ${msg.slice(0, 200)}`);
+      }
+      return;
+    }
+
+    // Multi-wallet: rename
+    if (s.step === 'await_wallet_rename') {
+      const id = s.walletRenameId;
+      if (!id) {
+        s.step = 'idle';
+        await replyWalletMenu(ctx);
+        return;
+      }
+      try {
+        const w = renameWallet(id, text);
+        s.step = 'idle';
+        s.walletRenameId = undefined;
+        await ctx.reply(`Renamed to **${w.label}**.`, {
+          parse_mode: 'Markdown',
+          reply_markup: new InlineKeyboard().text('← Menu', 'wal:menu'),
+        });
+      } catch (e) {
+        const msg = e instanceof Error ? e.message : String(e);
+        await ctx.reply(`Rename failed: ${msg.slice(0, 200)}`);
+      }
+      return;
+    }
+
+    // Multi-wallet: transfer custom amount
+    if (s.step === 'await_transfer_amount') {
+      if (
+        !s.transferFromId ||
+        !s.transferToId ||
+        !s.transferChainId ||
+        !s.transferAsset
+      ) {
+        s.step = 'idle';
+        await ctx.reply('Transfer session expired. Start with /wallet.');
+        return;
+      }
+      const raw = text.replace(/,/g, '.').replace(/[^\d.eE+-]/g, '');
+      const human = Number(raw);
+      if (!Number.isFinite(human) || human <= 0 || human > 1_000_000_000) {
+        await ctx.reply('Enter a positive amount (e.g. 0.05). /cancel to abort.');
+        return;
+      }
+      try {
+        let decimals = 18;
+        if (s.transferAsset !== 'native') {
+          const meta = await getTokenMeta(s.transferChainId, s.transferAsset);
+          decimals = meta.decimals;
+          s.transferSymbol = meta.symbol;
+        }
+        const amount = humanToRaw(human, decimals);
+        if (amount <= 0n) {
+          await ctx.reply('Amount too small.');
+          return;
+        }
+        s.transferAmount = amount;
+        s.step = 'idle';
+        await replyTransferConfirm(ctx, s, false);
+      } catch (e) {
+        const msg = e instanceof Error ? e.message : String(e);
+        await ctx.reply(`Invalid amount: ${msg.slice(0, 200)}`);
+      }
+      return;
+    }
+
     // Custom range width from /settings
     if (s.step === 'await_settings_width') {
       const n = Number(text.replace(/%/g, '').replace(',', '.').trim());
@@ -3271,6 +3926,208 @@ async function formatSizeLineWithUsd(
   }
 }
 
+// ── Multi-wallet UI helpers ────────────────────────────────────────────
+
+async function replyWalletMenu(ctx: Context, edit = false): Promise<void> {
+  const wallets = listWallets();
+  const activeId = getActiveWalletId();
+  const active = getActiveWallet();
+  const lines = [
+    `👛 Wallets (${wallets.length})`,
+    ``,
+    ...wallets.map((w) => formatWalletLine(w, activeId)),
+    ``,
+    `Active: **${active.label}**`,
+    `\`${active.address}\``,
+    ``,
+    `Mint · swap · bridge · close use the ★ active wallet.`,
+  ];
+  const kb = new InlineKeyboard()
+    .text('💰 Balances', 'wal:balances')
+    .text('⭐ Select', 'wal:select')
+    .row()
+    .text('➕ Generate', 'wal:gen')
+    .text('📥 Import PK', 'wal:import')
+    .row()
+    .text('💸 Transfer', 'wal:xfer')
+    .text('✏️ Rename', 'wal:rename')
+    .row()
+    .text('🔑 Reveal PK', 'wal:pk')
+    .text('🗑 Delete', 'wal:del')
+    .row()
+    .text('🔄 Refresh', 'wal:menu');
+
+  const text = lines.join('\n');
+  if (edit && ctx.callbackQuery) {
+    try {
+      await ctx.editMessageText(text, { parse_mode: 'Markdown', reply_markup: kb });
+      return;
+    } catch {
+      /* fall through */
+    }
+  }
+  await ctx.reply(text, { parse_mode: 'Markdown', reply_markup: kb });
+}
+
+async function replyWalletSelect(ctx: Context, edit = false): Promise<void> {
+  const wallets = listWallets();
+  const activeId = getActiveWalletId();
+  const kb = new InlineKeyboard();
+  for (const w of wallets) {
+    const star = w.id === activeId ? '★ ' : '';
+    kb.text(`${star}${w.label.slice(0, 28)}`, `wal:use:${w.id}`).row();
+  }
+  kb.text('← Menu', 'wal:menu');
+  const text = 'Select **active** wallet (used for all trades):';
+  if (edit && ctx.callbackQuery) {
+    try {
+      await ctx.editMessageText(text, { parse_mode: 'Markdown', reply_markup: kb });
+      return;
+    } catch {
+      /* fall through */
+    }
+  }
+  await ctx.reply(text, { parse_mode: 'Markdown', reply_markup: kb });
+}
+
+async function replyActiveBalances(ctx: Context, edit = false): Promise<void> {
+  const s = getSession(ctx.from!.id);
+  const active = getActiveWallet();
+  const chains: SupportedChainId[] = [s.chainId, s.chainId === 4663 ? 56 : 4663];
+  const lines: string[] = [
+    `💰 Balances · **${active.label}**`,
+    `\`${active.address}\``,
+  ];
+
+  if (edit && ctx.callbackQuery) {
+    try {
+      await ctx.editMessageText(`Fetching balances for ${active.label}…`);
+    } catch {
+      /* ignore */
+    }
+  } else {
+    await ctx.reply(`Fetching balances for ${active.label}…`);
+  }
+
+  for (const chainId of chains) {
+    lines.push(`\n${CHAINS[chainId].name} (${chainId})`);
+    try {
+      const native = await withTimeout(getNativeBalance(chainId), 12_000, 'native');
+      const nativeHuman = humanToFloat(native, 18);
+      let usdStr = '';
+      try {
+        const usd = await withTimeout(
+          valueUsd(chainId, CHAINS[chainId].wrapped, nativeHuman),
+          8_000,
+          'native price',
+        );
+        if (usd > 0) usdStr = ` (~${formatUsd(usd)})`;
+      } catch {
+        /* price optional */
+      }
+      lines.push(
+        `  ${CHAINS[chainId].nativeSymbol} (native): ${formatUnits(native, 18)}${usdStr}`,
+      );
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : 'error';
+      lines.push(`  ${CHAINS[chainId].nativeSymbol} (native): ${msg}`);
+    }
+    for (const asset of depositAssets(chainId)) {
+      try {
+        const bal = await withTimeout(
+          getTokenBalance(chainId, asset.address),
+          12_000,
+          asset.symbol,
+        );
+        const meta = await withTimeout(
+          getTokenMeta(chainId, asset.address),
+          12_000,
+          `${asset.symbol} meta`,
+        );
+        const human = humanToFloat(bal, meta.decimals);
+        let usdStr = '';
+        try {
+          const usd = await withTimeout(valueUsd(chainId, asset.address, human), 8_000, 'price');
+          if (usd > 0) usdStr = ` (~${formatUsd(usd)})`;
+        } catch {
+          /* price optional */
+        }
+        lines.push(`  ${asset.symbol}: ${formatUnits(bal, meta.decimals)}${usdStr}`);
+      } catch (e) {
+        const msg = e instanceof Error ? e.message : 'error';
+        lines.push(`  ${asset.symbol}: ${msg}`);
+      }
+    }
+  }
+
+  const kb = new InlineKeyboard()
+    .text('🔄 Refresh', 'wal:balances')
+    .text('← Menu', 'wal:menu');
+  const text = lines.join('\n');
+  if (edit && ctx.callbackQuery) {
+    try {
+      await ctx.editMessageText(text, { parse_mode: 'Markdown', reply_markup: kb });
+      return;
+    } catch {
+      /* fall through */
+    }
+  }
+  await ctx.reply(text, { parse_mode: 'Markdown', reply_markup: kb });
+}
+
+async function replyTransferConfirm(
+  ctx: Context,
+  s: UserSession,
+  edit: boolean,
+): Promise<void> {
+  if (
+    !s.transferFromId ||
+    !s.transferToId ||
+    !s.transferChainId ||
+    !s.transferAsset ||
+    !s.transferAmount
+  ) {
+    await ctx.reply('Transfer session incomplete. Start with /wallet → Transfer.');
+    return;
+  }
+  const from = getWalletById(s.transferFromId);
+  const to = getWalletById(s.transferToId);
+  if (!from || !to) {
+    await ctx.reply('Wallet not found. Start with /wallet.');
+    return;
+  }
+  let decimals = 18;
+  let symbol = s.transferSymbol ?? CHAINS[s.transferChainId].nativeSymbol;
+  if (s.transferAsset !== 'native') {
+    try {
+      const meta = await getTokenMeta(s.transferChainId, s.transferAsset);
+      decimals = meta.decimals;
+      symbol = meta.symbol;
+    } catch {
+      /* keep defaults */
+    }
+  }
+  const text =
+    `Confirm transfer\n\n` +
+    `Amount: **${formatUnits(s.transferAmount, decimals)} ${symbol}**\n` +
+    `Chain: ${CHAINS[s.transferChainId].name}\n` +
+    `From: ${from.label} (\`${shortAddress(from.address)}\`)\n` +
+    `To: ${to.label} (\`${shortAddress(to.address)}\`)\n\n` +
+    `Gas paid by source wallet.`;
+  const kb = new InlineKeyboard()
+    .text('✅ Send', 'wal:xfer:confirm')
+    .text('❌ Cancel', 'wal:xfer:cancel');
+  if (edit && ctx.callbackQuery) {
+    try {
+      await ctx.editMessageText(text, { parse_mode: 'Markdown', reply_markup: kb });
+      return;
+    } catch {
+      /* fall through */
+    }
+  }
+  await ctx.reply(text, { parse_mode: 'Markdown', reply_markup: kb });
+}
+
 async function replySettings(ctx: Context, edit = false): Promise<void> {
   const prefs = getUserPrefs(ctx.from!.id);
   syncSessionFromPrefs(ctx.from!.id);
@@ -3410,7 +4267,8 @@ async function replySettings(ctx: Context, edit = false): Promise<void> {
     .text(`TP +${prefs.tpPercent}%`, 'set:tpsl:tp')
     .text(`SL -${prefs.slPercent}%`, 'set:tpsl:sl')
     .row()
-    .text('🔑 Reveal private key', 'set:pk')
+    .text('🔑 Reveal active PK', 'set:pk')
+    .text('👛 Wallets', 'wal:menu')
     .row()
     .text('🔄 Refresh', 'set:refresh')
     .text('✅ Done', 'set:done');

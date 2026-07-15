@@ -19,6 +19,7 @@ Paste a token CA → confirm → mint. Manage positions, close LP, and swap left
 | **Bridge** | Robinhood ↔ BSC — best quote from [Relay](https://relay.link) + [Across](https://across.to) (USDG/ETH/WETH ↔ USDT/BNB/WBNB) |
 | **Swap** | `/swap` same-chain native ↔ stable (Relay + Across) · custom CA via Uniswap |
 | **Revoke** | `/revoke` zeros unlimited ERC-20/Permit2 allowances (Uniswap · Permit2 · Relay · Across) |
+| **Multi-wallet** | Generate / import PK · select active · transfer native or deposit tokens between wallets |
 
 ## Stack
 
@@ -50,7 +51,7 @@ npm run dev
 |----------|-------------|
 | `RPC_4663` | Robinhood RPC (Alchemy/QuickNode recommended) |
 | `RPC_56` | BSC RPC |
-| `PRIVATE_KEY` | Optional; else auto-generated into `data/hot-wallet.json` |
+| `PRIVATE_KEY` | Optional seed for first wallet; else migrates `data/hot-wallet.json` or generates `data/wallets.json` |
 | `RELAY_API_KEY` | Optional; higher rate limits for `/bridge` ([get key](https://docs.relay.link/references/api/api-keys)) |
 | `ACROSS_API_KEY` | Optional; Across Swap API for best-quote aggregation with Relay ([docs](https://docs.across.to/api-reference)) |
 | `ACROSS_INTEGRATOR_ID` | Optional; Across integrator id (required with `ACROSS_API_KEY`) |
@@ -61,7 +62,7 @@ npm run dev
 **Do not commit:**
 
 - `.env`
-- `data/hot-wallet.json` (private key)
+- `data/wallets.json` / `data/hot-wallet.json` (private keys)
 - `data/bot.json` (ledger, Telegram ids, prefs)
 
 These are gitignored. Before publishing:
@@ -78,7 +79,7 @@ If you ever committed a key/token:
 2. **Rotate** Alchemy/RPC keys  
 3. **Move funds** off the exposed wallet and generate a new key  
 
-This bot is **custodial** (one hot wallet). Only add trusted Telegram user ids.
+This bot is **custodial** (hot wallet keys stored locally). Manage multiple wallets via `/wallet`. Only add trusted Telegram user ids.
 
 ## Commands
 
@@ -86,7 +87,7 @@ This bot is **custodial** (one hot wallet). Only add trusted Telegram user ids.
 |---------|--------|
 | `/start` | Help + settings menu |
 | `/settings` | Chain, width %, amount %, deposit mode (inline, persistent) |
-| `/wallet` | Hot wallet balances |
+| `/wallet` | Multi-wallet: balances · select · generate · import PK · transfer |
 | `/bridge` | Bridge Robinhood ↔ BSC (Relay) |
 | `/swap` | Same-chain native ↔ stable (Relay) |
 | `/revoke` | Scan & revoke unlimited token approvals |

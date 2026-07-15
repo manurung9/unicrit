@@ -1,15 +1,18 @@
 import { config } from './config.js';
 import { getDb } from './db/index.js';
 import { getHotWalletAddress } from './chain/clients.js';
+import { listWallets, getActiveWallet } from './wallet/keys.js';
 import { createBot } from './bot/bot.js';
 import { startTpslWatcher, stopTpslWatcher } from './bot/tpslWatcher.js';
 
 async function main() {
   getDb();
-  const address = getHotWalletAddress();
+  // Touch wallet store + clients (migrates legacy hot-wallet if needed)
+  const active = getActiveWallet();
+  const wallets = listWallets();
   console.log('LP Uniswap bot starting…');
-  console.log('Hot wallet:', address);
-  console.log('Wallet source:', config.walletSource, `(${config.walletPath})`);
+  console.log(`Wallets: ${wallets.length} · active: ${active.label} (${active.address})`);
+  console.log('Wallet store:', config.walletPath);
   console.log('Allowed users:', [...config.allowedUserIds].join(', '));
   console.log('Chains: 4663 (Robinhood), 56 (BSC)');
   console.log(
@@ -22,6 +25,8 @@ async function main() {
       ? 'configured (quote aggregation with Relay)'
       : 'off (Relay only)',
   );
+  // Ensure client account matches active
+  void getHotWalletAddress();
 
   const bot = createBot();
 
@@ -39,7 +44,7 @@ async function main() {
       { command: 'start', description: 'Help + settings' },
       { command: 'help', description: 'Show help' },
       { command: 'settings', description: 'Chain, width, amount, auto-swaps, TP/SL' },
-      { command: 'wallet', description: 'Hot wallet balances' },
+      { command: 'wallet', description: 'Multi-wallet · balances · transfer' },
       { command: 'bridge', description: 'Bridge RH ↔ BSC (best quote)' },
       { command: 'swap', description: 'Swap native↔stable or custom CA' },
       { command: 'wrap', description: 'Wrap native → WETH/WBNB' },

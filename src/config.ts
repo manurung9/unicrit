@@ -103,7 +103,9 @@ let _config: AppConfig | null = null;
 
 /**
  * Lazy secrets — only throws when first accessed (bot start / wallet ops).
- * Private key: PRIVATE_KEY env → else data/hot-wallet.json → else auto-generate.
+ * Active wallet from multi-wallet store (data/wallets.json):
+ * PRIVATE_KEY / legacy hot-wallet.json / auto-generate on first run.
+ * Switch wallets via /wallet in Telegram — use getActiveWallet() for live key.
  */
 export function getConfig(): AppConfig {
   if (_config) return _config;

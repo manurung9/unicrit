@@ -13,6 +13,12 @@ import {
 import { privateKeyToAccount } from 'viem/accounts';
 import { bsc } from 'viem/chains';
 import { config, type SupportedChainId, CHAINS } from '../config.js';
+import {
+  getActiveWallet,
+  getWalletById,
+  onActiveWalletChange,
+  type StoredWallet,
+} from '../wallet/keys.js';
 
 export const robinhood = {
   id: 4663,
@@ -31,15 +37,34 @@ const chainMap: Record<SupportedChainId, Chain> = {
   56: bsc,
 };
 
-const account = privateKeyToAccount(config.privateKey);
-
 type AppPublicClient = PublicClient<Transport, Chain>;
 type AppWalletClient = WalletClient<Transport, Chain, Account>;
 
 const publicClients = new Map<SupportedChainId, AppPublicClient>();
-const walletClients = new Map<SupportedChainId, AppWalletClient>();
+/** key = `${chainId}:${walletId}` */
+const walletClients = new Map<string, AppWalletClient>();
+const accountCache = new Map<string, Account>();
 
 const RPC_TIMEOUT_MS = 12_000;
+
+function accountForWallet(w: StoredWallet): Account {
+  let acc = accountCache.get(w.id);
+  if (!acc) {
+    acc = privateKeyToAccount(w.privateKey);
+    accountCache.set(w.id, acc);
+  }
+  return acc;
+}
+
+/** Drop cached wallet clients (call after active wallet switch). */
+export function invalidateWalletClients(): void {
+  walletClients.clear();
+  // Keep accountCache — keys unchanged; active id changes only.
+}
+
+onActiveWalletChange(() => {
+  invalidateWalletClients();
+});
 
 export function getPublicClient(chainId: SupportedChainId): AppPublicClient {
   let c = publicClients.get(chainId);
@@ -57,11 +82,21 @@ export function getPublicClient(chainId: SupportedChainId): AppPublicClient {
   return c;
 }
 
-export function getWalletClient(chainId: SupportedChainId): AppWalletClient {
-  let c = walletClients.get(chainId);
+/**
+ * Wallet client for a specific stored wallet, or the active wallet if omitted.
+ * Used for transfers from a non-active source wallet.
+ */
+export function getWalletClient(
+  chainId: SupportedChainId,
+  walletId?: string,
+): AppWalletClient {
+  const w = walletId ? getWalletById(walletId) : getActiveWallet();
+  if (!w) throw new Error(walletId ? `Wallet not found: ${walletId}` : 'No active wallet');
+  const key = `${chainId}:${w.id}`;
+  let c = walletClients.get(key);
   if (!c) {
     c = createWalletClient({
-      account,
+      account: accountForWallet(w),
       chain: chainMap[chainId],
       transport: http(config.rpc[chainId], {
         timeout: RPC_TIMEOUT_MS,
@@ -69,17 +104,24 @@ export function getWalletClient(chainId: SupportedChainId): AppWalletClient {
         retryDelay: 500,
       }),
     });
-    walletClients.set(chainId, c);
+    walletClients.set(key, c);
   }
   return c;
 }
 
-export function getHotWalletAddress(): Address {
-  return account.address;
+export function getHotWalletAddress(walletId?: string): Address {
+  if (walletId) {
+    const w = getWalletById(walletId);
+    if (!w) throw new Error(`Wallet not found: ${walletId}`);
+    return w.address;
+  }
+  return getActiveWallet().address;
 }
 
-export function getAccount(): Account {
-  return account;
+export function getAccount(walletId?: string): Account {
+  const w = walletId ? getWalletById(walletId) : getActiveWallet();
+  if (!w) throw new Error(walletId ? `Wallet not found: ${walletId}` : 'No active wallet');
+  return accountForWallet(w);
 }
 
 export type { Hex };

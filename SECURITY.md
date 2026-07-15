@@ -5,14 +5,16 @@
 | Path | Why |
 |------|-----|
 | `.env` | Bot token, Telegram ids, RPC keys, optional private key |
-| `data/hot-wallet.json` | Hot wallet private key |
+| `data/wallets.json` | Multi-wallet private keys (active + imports) |
+| `data/hot-wallet.json` | Legacy single hot wallet private key |
 | `data/bot.json` | User prefs, ledger, Telegram user ids |
 
-## Hot wallet
+## Hot wallets
 
-- Auto-generated on first run if `PRIVATE_KEY` is unset
-- Full control of funds on that address
-- Back up offline; do not paste into Telegram or Discord
+- Stored in `data/wallets.json` (multi-wallet: generate / import via `/wallet`)
+- Migrates legacy `PRIVATE_KEY` or `data/hot-wallet.json` on first multi-wallet boot
+- Active wallet has full control of funds for mint/swap/bridge
+- Back up offline; import/reveal PK only in private chats; delete key messages after use
 
 ## Allowlist
 
