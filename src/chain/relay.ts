@@ -14,6 +14,7 @@ import {
   type SupportedChainId,
   txUrl,
   isSupportedChainId,
+  primaryStableSymbol,
 } from '../config.js';
 import {
   getAccount,
@@ -80,6 +81,26 @@ export const BRIDGE_ASSETS: Record<SupportedChainId, BridgeAsset[]> = {
       isNative: false,
     },
   ],
+  8453: [
+    {
+      address: RELAY_NATIVE,
+      symbol: 'ETH',
+      decimals: 18,
+      isNative: true,
+    },
+    {
+      address: CHAINS[8453].wrapped,
+      symbol: 'WETH',
+      decimals: 18,
+      isNative: false,
+    },
+    {
+      address: CHAINS[8453].usdc!,
+      symbol: 'USDC',
+      decimals: 6,
+      isNative: false,
+    },
+  ],
 };
 
 /** Suggested destination when picking a same-kind pair. */
@@ -89,12 +110,13 @@ export function suggestedDestSymbol(
   toChain: SupportedChainId,
 ): string {
   const map: Record<string, Partial<Record<SupportedChainId, string>>> = {
-    USDG: { 56: 'USDT' },
-    USDT: { 4663: 'USDG' },
-    ETH: { 56: 'BNB' },
-    BNB: { 4663: 'ETH' },
-    WETH: { 56: 'WBNB' },
-    WBNB: { 4663: 'WETH' },
+    USDG: { 56: 'USDT', 8453: 'USDC' },
+    USDT: { 4663: 'USDG', 8453: 'USDC' },
+    USDC: { 4663: 'USDG', 56: 'USDT' },
+    ETH: { 56: 'BNB', 8453: 'ETH', 4663: 'ETH' },
+    BNB: { 4663: 'ETH', 8453: 'ETH' },
+    WETH: { 56: 'WBNB', 8453: 'WETH', 4663: 'WETH' },
+    WBNB: { 4663: 'WETH', 8453: 'WETH' },
   };
   return map[fromSymbol.toUpperCase()]?.[toChain] ?? BRIDGE_ASSETS[toChain][0]!.symbol;
 }
@@ -129,7 +151,7 @@ export function swapPairs(chainId: SupportedChainId): SwapPair[] {
   const native = c.nativeSymbol; // ETH | BNB
   const wrapped = c.wrappedSymbol; // WETH | WBNB
   // Primary stable per chain (matches depositAssets priority)
-  const stable = chainId === 4663 ? 'USDG' : 'USDT';
+  const stable = primaryStableSymbol(chainId);
   return [
     { fromSymbol: native, toSymbol: stable, label: `${native} → ${stable}` },
     { fromSymbol: stable, toSymbol: native, label: `${stable} → ${native}` },

@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { config, type SupportedChainId } from '../config.js';
+import { config, isSupportedChainId, type SupportedChainId } from '../config.js';
 
 export type LedgerKind = 'deposit' | 'withdrawal' | 'fee_claim';
 
@@ -177,7 +177,7 @@ export function getUserPrefs(telegramUserId: number): UserPrefs {
   const p = s.prefs[String(telegramUserId)] as Partial<UserPrefs> | undefined;
   if (!p) return { ...DEFAULT_PREFS };
   return {
-    chainId: (p.chainId === 56 || p.chainId === 4663 ? p.chainId : 4663) as SupportedChainId,
+    chainId: (isSupportedChainId(Number(p.chainId)) ? (p.chainId as SupportedChainId) : 4663),
     widthPercent: parseWidthPercent(p.widthPercent, 20),
     balancePercent:
       typeof p.balancePercent === 'number' && p.balancePercent > 0 && p.balancePercent <= 100

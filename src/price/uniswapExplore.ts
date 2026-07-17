@@ -11,6 +11,7 @@ const GQL = 'https://interface.gateway.uniswap.org/v1/graphql';
 const CHAIN_GQL: Record<SupportedChainId, string> = {
   4663: 'ROBINHOOD',
   56: 'BNB',
+  8453: 'BASE',
 };
 
 export type ExploreV4Pool = {

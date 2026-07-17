@@ -21,7 +21,7 @@ function parseUserIds(raw: string | undefined): Set<number> {
   return new Set(ids);
 }
 
-export const SUPPORTED_CHAIN_IDS = [4663, 56] as const;
+export const SUPPORTED_CHAIN_IDS = [4663, 56, 8453] as const;
 export type SupportedChainId = (typeof SUPPORTED_CHAIN_IDS)[number];
 
 export function isSupportedChainId(id: number): id is SupportedChainId {
@@ -79,6 +79,29 @@ export const CHAINS = {
     v4PositionManager: '0x7a4a5c919ae2541aed11041a1aeee68f1287f95b' as Address,
     v4StateView: '0xd13dd3d6e93f276fafc9db9e6bb47c1180aee0c4' as Address,
   },
+  8453: {
+    id: 8453 as const,
+    name: 'Base',
+    nativeSymbol: 'ETH',
+    wrappedSymbol: 'WETH',
+    dexscreenerSlug: 'base',
+    explorer: 'https://basescan.org',
+    rpcEnv: 'RPC_8453',
+    defaultRpc: 'https://mainnet.base.org',
+    // Uniswap v3 (official): https://developers.uniswap.org/docs/protocols/v3/deployments/v3-base-deployments
+    factory: '0x33128a8fC17869897dcE68Ed026d694621f6FDfD' as Address,
+    npm: '0x03a520b32C04BF3bEEf7BEb72E919cf822Ed34f1' as Address,
+    swapRouter02: '0x2626664c2603336E57B271c5C0b26F421741e481' as Address,
+    wrapped: '0x4200000000000000000000000000000000000006' as Address,
+    usdg: undefined as Address | undefined,
+    /** Circle native USDC on Base */
+    usdc: '0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913' as Address,
+    usdt: undefined as Address | undefined,
+    // Uniswap v4 (official): https://developers.uniswap.org/docs/protocols/v4/deployments
+    v4PoolManager: '0x498581ff718922c3f8e6a244956af099b2652b2b' as Address,
+    v4PositionManager: '0x7c5f5a4bbd8fd63184577525326123b519429bdc' as Address,
+    v4StateView: '0xa3c0c9b65bad0b08107aa264b0f3db444b867a71' as Address,
+  },
 } as const;
 
 export type ProtocolVersion = 'v3' | 'v4';
@@ -121,6 +144,7 @@ export function getConfig(): AppConfig {
     rpc: {
       4663: process.env.RPC_4663 ?? CHAINS[4663].defaultRpc,
       56: process.env.RPC_56 ?? CHAINS[56].defaultRpc,
+      8453: process.env.RPC_8453 ?? CHAINS[8453].defaultRpc,
     },
   };
   return _config;
@@ -150,11 +174,20 @@ export function depositAssets(chainId: SupportedChainId): { address: Address; sy
   return out;
 }
 
-/** Prefer USDG (Robinhood) → USDT (BSC) → USDC */
+/** Prefer USDG (Robinhood) → USDT (BSC) → USDC (Base) */
 export function primaryStableAddress(chainId: SupportedChainId): Address | undefined {
   const c = CHAINS[chainId];
   const list = [c.usdg, c.usdt, c.usdc].filter((a): a is Address => !!a);
   return list[0];
+}
+
+/** Human label for the primary stable on a chain */
+export function primaryStableSymbol(chainId: SupportedChainId): string {
+  const c = CHAINS[chainId];
+  if (c.usdg) return 'USDG';
+  if (c.usdt) return 'USDT';
+  if (c.usdc) return 'USDC';
+  return 'stable';
 }
 
 export function txUrl(chainId: SupportedChainId, hash: string): string {

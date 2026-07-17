@@ -141,7 +141,7 @@ function migrateFromLegacy(): WalletsFile {
   console.log('  NEW HOT WALLET GENERATED (first run)');
   console.log(`  Address: ${w.address}`);
   console.log(`  Multi-wallet store: ${walletsPath()}`);
-  console.log('  Fund this wallet on Robinhood (4663) and/or BSC (56).');
+  console.log('  Fund this wallet on Robinhood (4663), BSC (56), and/or Base (8453).');
   console.log('  NEVER commit this file. Back it up securely.');
   console.log('══════════════════════════════════════════════════');
   console.log('');

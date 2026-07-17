@@ -14,7 +14,7 @@ async function main() {
   console.log(`Wallets: ${wallets.length} · active: ${active.label} (${active.address})`);
   console.log('Wallet store:', config.walletPath);
   console.log('Allowed users:', [...config.allowedUserIds].join(', '));
-  console.log('Chains: 4663 (Robinhood), 56 (BSC)');
+  console.log('Chains: 4663 (Robinhood), 56 (BSC), 8453 (Base)');
   console.log(
     'Uniswap Trading API:',
     process.env.UNISWAP_API_KEY?.trim() ? 'configured' : 'off (local v3 multi-hop only)',
@@ -45,7 +45,7 @@ async function main() {
       { command: 'help', description: 'Show help' },
       { command: 'settings', description: 'Chain, width, amount, auto-swaps, TP/SL' },
       { command: 'wallet', description: 'Multi-wallet · balances · transfer' },
-      { command: 'bridge', description: 'Bridge RH ↔ BSC (best quote)' },
+      { command: 'bridge', description: 'Bridge RH ↔ BSC ↔ Base (best quote)' },
       { command: 'swap', description: 'Swap native↔stable or custom CA' },
       { command: 'wrap', description: 'Wrap native → WETH/WBNB' },
       { command: 'unwrap', description: 'Unwrap WETH/WBNB → native' },

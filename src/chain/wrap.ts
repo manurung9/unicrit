@@ -25,6 +25,7 @@ export const weth9Abi = [
 export const GAS_RESERVE_WEI: Record<SupportedChainId, bigint> = {
   4663: 500_000_000_000_000n, // 0.0005 ETH
   56: 1_000_000_000_000_000n, // 0.001 BNB
+  8453: 500_000_000_000_000n, // 0.0005 ETH
 };
 
 export function isWrappedNative(chainId: SupportedChainId, token: Address): boolean {

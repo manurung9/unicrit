@@ -11,7 +11,7 @@ import {
   type WalletClient,
 } from 'viem';
 import { privateKeyToAccount } from 'viem/accounts';
-import { bsc } from 'viem/chains';
+import { base, bsc } from 'viem/chains';
 import { config, type SupportedChainId, CHAINS } from '../config.js';
 import {
   getActiveWallet,
@@ -35,6 +35,7 @@ export const robinhood = {
 const chainMap: Record<SupportedChainId, Chain> = {
   4663: robinhood,
   56: bsc,
+  8453: base,
 };
 
 type AppPublicClient = PublicClient<Transport, Chain>;

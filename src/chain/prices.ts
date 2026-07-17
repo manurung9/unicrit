@@ -187,7 +187,9 @@ export function uniswapPositionUrl(
   tokenId: string | bigint,
   protocol: 'v3' | 'v4' = 'v3',
 ): string {
-  const appSlug = chainId === 56 ? 'bnb' : CHAINS[chainId].dexscreenerSlug;
+  // Uniswap app path slugs differ from DexScreener for some chains
+  const appSlug =
+    chainId === 56 ? 'bnb' : chainId === 8453 ? 'base' : CHAINS[chainId].dexscreenerSlug;
   const ver = protocol === 'v4' ? 'v4' : 'v3';
   return `https://app.uniswap.org/positions/${ver}/${appSlug}/${tokenId.toString()}`;
 }

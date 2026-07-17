@@ -6,7 +6,13 @@ import {
   type Hash,
   type Hex,
 } from 'viem';
-import { CHAINS, FEE_TIERS, type SupportedChainId, txUrl } from '../config.js';
+import {
+  CHAINS,
+  FEE_TIERS,
+  type SupportedChainId,
+  primaryStableSymbol,
+  txUrl,
+} from '../config.js';
 import { erc20Abi, factoryAbi, poolAbi } from './abis.js';
 import { getHotWalletAddress, getPublicClient, getWalletClient } from './clients.js';
 import { formatUnits, getTokenMeta, humanToFloat, humanToRaw } from './tokens.js';
@@ -1129,8 +1135,7 @@ export async function swapAfterClose(
   const stable = primaryStable(chainId);
   const wrapped = c.wrapped;
   const nativeSym = c.nativeSymbol;
-  const stableSym =
-    chainId === 4663 ? 'USDG' : c.usdt ? 'USDT' : c.usdc ? 'USDC' : 'stable';
+  const stableSym = primaryStableSymbol(chainId);
 
   // Merge duplicate tokens (token0/token1 same address edge case)
   const merged = new Map<string, RecoveredToken>();

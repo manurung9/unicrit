@@ -2,10 +2,12 @@ import { Bot, InlineKeyboard, InputFile, type Context } from 'grammy';
 import {
   CHAINS,
   RANGE_PRESETS,
+  SUPPORTED_CHAIN_IDS,
   assertAddress,
   config,
   depositAssets,
   isSupportedChainId,
+  primaryStableSymbol,
   txUrl,
   type SupportedChainId,
 } from '../config.js';
@@ -147,20 +149,20 @@ Mint flow
 1. /settings — chain · width · amount (% or fixed) · deposit · auto-swaps
    (presets + Custom% / Custom fix — type any value)
 2. Paste CA → pick pool → Confirm
-   (optional: ETH→USDG if pool needs stable)
+   (optional: native→stable if pool needs stable)
 
 Close flow
 1. /list → Close → Confirm (anti fat-finger)
-2. Auto-swap (settings): OFF · →ETH (meme+USDG) · →USDG (meme)
+2. Auto-swap (settings): OFF · →native (meme+stable) · →stable (meme)
 
 Bridge
-1. /bridge — Robinhood ↔ BSC (best of Relay + Across)
+1. /bridge — RH ↔ BSC ↔ Base (best of Relay + Across)
 2. Pick direction → from token → to token → amount
-3. Quote → Confirm (USDG/ETH/WETH ↔ USDT/BNB/WBNB)
+3. Quote → Confirm (USDG/ETH/WETH · USDT/BNB/WBNB · USDC/ETH/WETH)
 
 Swap
 1. /swap — same-chain native ↔ stable (best quote) or custom CA (Uniswap)
-2. ETH↔USDG (RH) · BNB↔USDT (BSC) · wrapped variants
+2. ETH↔USDG (RH) · BNB↔USDT (BSC) · ETH↔USDC (Base) · wrapped variants
 3. Buy/Sell custom token CA (Trading API multi-hop v2/v3/v4)
 4. Amount → Quote → Confirm
 
@@ -366,12 +368,13 @@ export function createBot(): Bot {
     const target = ctx.match![1] as 'off' | 'eth' | 'usdg';
     setUserPrefs(ctx.from!.id, { closeSwapTarget: target });
     syncSessionFromPrefs(ctx.from!.id);
+    const cid = getUserPrefs(ctx.from!.id).chainId;
     const label =
       target === 'off'
         ? 'OFF'
         : target === 'eth'
-          ? `→${CHAINS[getUserPrefs(ctx.from!.id).chainId].nativeSymbol}`
-          : `→${getUserPrefs(ctx.from!.id).chainId === 4663 ? 'USDG' : 'USDT'}`;
+          ? `→${CHAINS[cid].nativeSymbol}`
+          : `→${primaryStableSymbol(cid)}`;
     await ctx.answerCallbackQuery({ text: `Close auto-swap ${label}` });
     await replySettings(ctx, true);
   });
@@ -435,9 +438,7 @@ export function createBot(): Bot {
         ? 'OFF'
         : p.closeSwapTarget === 'eth'
           ? `→${CHAINS[p.chainId].nativeSymbol}`
-          : p.chainId === 4663
-            ? '→USDG'
-            : '→USDT';
+          : `→${primaryStableSymbol(p.chainId)}`;
     try {
       await ctx.editMessageText(
         `Settings saved.\n` +
@@ -855,6 +856,7 @@ export function createBot(): Bot {
     const kb = new InlineKeyboard()
       .text('Robinhood', 'wal:xfer:chain:4663')
       .text('BSC', 'wal:xfer:chain:56')
+      .text('Base', 'wal:xfer:chain:8453')
       .row()
       .text('← Menu', 'wal:menu');
     try {
@@ -2231,12 +2233,14 @@ export function createBot(): Bot {
     await replyRevokeMenu(ctx);
   });
 
-  bot.callbackQuery(/^revoke:scan:(all|4663|56)$/, async (ctx) => {
+  bot.callbackQuery(/^revoke:scan:(all|4663|56|8453)$/, async (ctx) => {
     if (!(await requireAuth(ctx))) return;
     const which = ctx.match![1]!;
     await ctx.answerCallbackQuery({ text: 'Scanning…' });
     const chainIds: SupportedChainId[] =
-      which === 'all' ? [4663, 56] : [Number(which) as SupportedChainId];
+      which === 'all'
+        ? [...SUPPORTED_CHAIN_IDS]
+        : [Number(which) as SupportedChainId];
     await runRevokeScan(ctx, chainIds);
   });
 
@@ -3164,11 +3168,7 @@ async function executeClosePosition(
       const dest =
         mode === 'eth'
           ? CHAINS[chainId].nativeSymbol
-          : chainId === 4663
-            ? 'USDG'
-            : CHAINS[chainId].usdt
-              ? 'USDT'
-              : 'USDC';
+          : primaryStableSymbol(chainId);
       try {
         await ctx.reply(
           `🔄 Auto-swapping position proceeds → ${dest}…\n_(only this close, not full wallet)_`,
@@ -3256,6 +3256,7 @@ async function replySwapPairs(
     // Chain switcher
     .text(mark(chainId === 4663, 'Robinhood'), 'rswap:chain:4663')
     .text(mark(chainId === 56, 'BSC'), 'rswap:chain:56')
+    .text(mark(chainId === 8453, 'Base'), 'rswap:chain:8453')
     .row()
     .text('❌ Cancel', 'rswap:cancel');
 
@@ -3281,7 +3282,7 @@ async function replySwapPickPayAsset(
 ): Promise<void> {
   const chainId = s.swapChainId!;
   const c = CHAINS[chainId];
-  const stable = chainId === 4663 ? 'USDG' : 'USDT';
+  const stable = primaryStableSymbol(chainId);
   const kb = new InlineKeyboard()
     .text(c.nativeSymbol, `rswap:pay:${c.nativeSymbol}`)
     .text(c.wrappedSymbol, `rswap:pay:${c.wrappedSymbol}`)
@@ -3303,7 +3304,7 @@ async function replySwapPickPayAsset(
 async function replySwapPickRecvAsset(ctx: Context, s: UserSession): Promise<void> {
   const chainId = s.swapChainId!;
   const c = CHAINS[chainId];
-  const stable = chainId === 4663 ? 'USDG' : 'USDT';
+  const stable = primaryStableSymbol(chainId);
   const kb = new InlineKeyboard()
     .text(c.nativeSymbol, `rswap:recv:${c.nativeSymbol}`)
     .text(c.wrappedSymbol, `rswap:recv:${c.wrappedSymbol}`)
@@ -3620,8 +3621,9 @@ async function replyRevokeMenu(ctx: Context): Promise<void> {
   const kb = new InlineKeyboard()
     .text('Robinhood', 'revoke:scan:4663')
     .text('BSC', 'revoke:scan:56')
+    .text('Base', 'revoke:scan:8453')
     .row()
-    .text('Both chains', 'revoke:scan:all')
+    .text('All chains', 'revoke:scan:all')
     .row()
     .text('❌ Cancel', 'revoke:cancel');
   await ctx.reply(text, { reply_markup: kb });
@@ -3659,7 +3661,10 @@ async function runRevokeScan(ctx: Context, chainIds: SupportedChainId[]): Promis
       if (maxBtns % 2 === 1) kb.row();
       kb.text(`🚫 Revoke all (${list.length})`, 'revoke:all').row();
     }
-    kb.text('🔄 Rescan', `revoke:scan:${chainIds.length === 2 ? 'all' : chainIds[0]}`)
+    kb.text(
+      '🔄 Rescan',
+      `revoke:scan:${chainIds.length === SUPPORTED_CHAIN_IDS.length ? 'all' : chainIds[0]}`,
+    )
       .text('❌ Cancel', 'revoke:cancel');
 
     if (statusMsg && ctx.chat) {
@@ -3704,13 +3709,20 @@ async function replyRevokeList(
 async function replyBridgeDirection(ctx: Context, edit = false): Promise<void> {
   const text =
     `🌉 Bridge (best of Relay + Across)\n\n` +
-    `Robinhood (USDG · ETH · WETH) ↔ BSC (USDT · BNB · WBNB)\n` +
+    `Robinhood (USDG · ETH · WETH)\n` +
+    `BSC (USDT · BNB · WBNB)\n` +
+    `Base (USDC · ETH · WETH)\n\n` +
     `Quotes race both providers — you get the best output.\n` +
     `Pick direction:`;
   const kb = new InlineKeyboard()
-    .text('Robinhood → BSC', 'bridge:dir:4663:56')
+    .text('RH → BSC', 'bridge:dir:4663:56')
+    .text('BSC → RH', 'bridge:dir:56:4663')
     .row()
-    .text('BSC → Robinhood', 'bridge:dir:56:4663')
+    .text('RH → Base', 'bridge:dir:4663:8453')
+    .text('Base → RH', 'bridge:dir:8453:4663')
+    .row()
+    .text('BSC → Base', 'bridge:dir:56:8453')
+    .text('Base → BSC', 'bridge:dir:8453:56')
     .row()
     .text('❌ Cancel', 'bridge:cancel');
   if (edit && ctx.callbackQuery?.message) {
@@ -3918,8 +3930,7 @@ async function formatSizeLineWithUsd(
   const chainId = prefs.chainId;
   const c = CHAINS[chainId];
   const amt = prefs.fixedAmountHuman;
-  const stableName =
-    chainId === 4663 ? 'USDG' : c.usdt ? 'USDT' : c.usdc ? 'USDC' : 'stable';
+  const stableName = primaryStableSymbol(chainId);
   const wrappedSym = c.wrappedSymbol;
 
   try {
@@ -4008,7 +4019,11 @@ async function replyWalletSelect(ctx: Context, edit = false): Promise<void> {
 async function replyActiveBalances(ctx: Context, edit = false): Promise<void> {
   const s = getSession(ctx.from!.id);
   const active = getActiveWallet();
-  const chains: SupportedChainId[] = [s.chainId, s.chainId === 4663 ? 56 : 4663];
+  // Active settings chain first, then the rest
+  const chains: SupportedChainId[] = [
+    s.chainId,
+    ...SUPPORTED_CHAIN_IDS.filter((id) => id !== s.chainId),
+  ];
   const lines: string[] = [
     `💰 Balances · **${active.label}**`,
     `\`${active.address}\``,
@@ -4151,18 +4166,11 @@ async function replySettings(ctx: Context, edit = false): Promise<void> {
     prefs.depositMode === 'wrapped'
       ? CHAINS[prefs.chainId].wrappedSymbol
       : prefs.depositMode === 'stable'
-        ? prefs.chainId === 4663
-          ? 'USDG'
-          : 'USDT/USDC'
+        ? primaryStableSymbol(prefs.chainId)
         : 'Auto';
 
   const native = CHAINS[prefs.chainId].nativeSymbol;
-  const stableName =
-    prefs.chainId === 4663
-      ? 'USDG'
-      : CHAINS[prefs.chainId].usdt
-        ? 'USDT'
-        : 'USDC';
+  const stableName = primaryStableSymbol(prefs.chainId);
   const closeLabel =
     prefs.closeSwapTarget === 'off'
       ? 'OFF'
@@ -4176,7 +4184,7 @@ async function replySettings(ctx: Context, edit = false): Promise<void> {
     `Range width: ${prefs.widthPercent}%\n` +
     `Size: ${sizeLine}\n` +
     `  (% of balance OR fixed deposit-token amount)\n` +
-    `  e.g. 0.1 WETH · ~$X  or  50 USDG/USDT · ~$50\n` +
+    `  e.g. 0.1 WETH · ~$X  or  50 USDG/USDT/USDC · ~$50\n` +
     `  Custom: tap Custom width / Custom% / Custom fix, then type a number\n` +
     `Deposit: ${depLabel}\n` +
     `Close auto-swap: ${closeLabel}\n` +
@@ -4203,6 +4211,7 @@ async function replySettings(ctx: Context, edit = false): Promise<void> {
     // Chain
     .text(mark(prefs.chainId === 4663, 'Robinhood'), 'set:chain:4663')
     .text(mark(prefs.chainId === 56, 'BSC'), 'set:chain:56')
+    .text(mark(prefs.chainId === 8453, 'Base'), 'set:chain:8453')
     .row()
     // Range width
     .text(mark(prefs.widthPercent === 20, 'Width 20%'), 'set:width:20')

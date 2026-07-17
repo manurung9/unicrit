@@ -27,6 +27,7 @@ export const TRADING_API_URL = 'https://trade-api.gateway.uniswap.org/v1';
 export const UNIVERSAL_ROUTER: Record<SupportedChainId, Address> = {
   4663: '0x8876789976decbfcbbbe364623c63652db8c0904',
   56: '0x1906c1d672b88cd1b9ac7593301ca990f94eae07',
+  8453: '0x6fF5693b99212Da76ad316178A184AB56D299b43',
 };
 
 const NATIVE = '0x0000000000000000000000000000000000000000';

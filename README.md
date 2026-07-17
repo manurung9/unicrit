@@ -1,6 +1,6 @@
 # Uniswap v3/v4 LP Telegram Bot
 
-Telegram bot for **single-sided Uniswap v3 & v4 LP** on **Robinhood Chain (4663)** and **BSC (56)**.
+Telegram bot for **single-sided Uniswap v3 & v4 LP** on **Robinhood Chain (4663)**, **BSC (56)**, and **Base (8453)**.
 
 Paste a token CA → confirm → mint. Manage positions, close LP, and swap leftover tokens to native.
 
@@ -16,7 +16,7 @@ Paste a token CA → confirm → mint. Manage positions, close LP, and swap left
 | **List / close** | Compact positions + close buttons (v3 NPM + v4 POSM) |
 | **PnL** | Deposit / withdrawal ledger + live mark (DexScreener) |
 | **Tokens** | List non-core ERC-20s (Alchemy) · swap → ETH via SwapRouter02 |
-| **Bridge** | Robinhood ↔ BSC — best quote from [Relay](https://relay.link) + [Across](https://across.to) (USDG/ETH/WETH ↔ USDT/BNB/WBNB) |
+| **Bridge** | Robinhood ↔ BSC ↔ Base — best quote from [Relay](https://relay.link) + [Across](https://across.to) (USDG/ETH/WETH · USDT/BNB/WBNB · USDC/ETH/WETH) |
 | **Swap** | `/swap` same-chain native ↔ stable (Relay + Across) · custom CA via Uniswap |
 | **Revoke** | `/revoke` zeros unlimited ERC-20/Permit2 allowances (Uniswap · Permit2 · Relay · Across) |
 | **Multi-wallet** | Generate / import PK · select active · transfer native or deposit tokens between wallets |
@@ -51,6 +51,7 @@ npm run dev
 |----------|-------------|
 | `RPC_4663` | Robinhood RPC (Alchemy/QuickNode recommended) |
 | `RPC_56` | BSC RPC |
+| `RPC_8453` | Base RPC (default `https://mainnet.base.org`) |
 | `PRIVATE_KEY` | Optional seed for first wallet; else migrates `data/hot-wallet.json` or generates `data/wallets.json` |
 | `RELAY_API_KEY` | Optional; higher rate limits for `/bridge` ([get key](https://docs.relay.link/references/api/api-keys)) |
 | `ACROSS_API_KEY` | Optional; Across Swap API for best-quote aggregation with Relay ([docs](https://docs.across.to/api-reference)) |
@@ -88,7 +89,7 @@ This bot is **custodial** (hot wallet keys stored locally). Manage multiple wall
 | `/start` | Help + settings menu |
 | `/settings` | Chain, width %, amount %, deposit mode (inline, persistent) |
 | `/wallet` | Multi-wallet: balances · select · generate · import PK · transfer |
-| `/bridge` | Bridge Robinhood ↔ BSC (Relay) |
+| `/bridge` | Bridge Robinhood ↔ BSC ↔ Base (Relay + Across) |
 | `/swap` | Same-chain native ↔ stable (Relay) |
 | `/revoke` | Scan & revoke unlimited token approvals |
 | `/list` | Positions + **Close** buttons |
@@ -106,16 +107,17 @@ Official Uniswap v3 addresses (factory, NPM, SwapRouter02, WETH) live in `src/co
 
 USDG on Robinhood: `0x5fc5360D0400a0Fd4f2af552ADD042D716F1d168` (chain public token list).
 
-### Bridge (Relay)
+### Bridge (Relay + Across)
 
-`/bridge` quotes and executes via `https://api.relay.link/quote/v2`:
+`/bridge` quotes both providers and picks the best output:
 
-| Direction | From | To |
-|-----------|------|-----|
-| RH → BSC | USDG · ETH · WETH | USDT · BNB · WBNB |
-| BSC → RH | USDT · BNB · WBNB | USDG · ETH · WETH |
+| Chain | Assets |
+|-------|--------|
+| Robinhood (4663) | USDG · ETH · WETH |
+| BSC (56) | USDT · BNB · WBNB |
+| Base (8453) | USDC · ETH · WETH |
 
-Same-kind pairs are suggested (USDG↔USDT, ETH↔BNB, WETH↔WBNB); cross pairs work too. Native deposits keep a small gas reserve.
+All pairwise directions are available. Same-kind pairs are suggested (USDG↔USDT↔USDC, ETH↔BNB, WETH↔WBNB); cross pairs work too. Native deposits keep a small gas reserve.
 
 ## Scripts
 

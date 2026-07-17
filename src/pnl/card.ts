@@ -78,7 +78,7 @@ export function cardPairTitle(chainId: SupportedChainId, pos: TrackedPosition): 
 
 function chainBrand(chainId: SupportedChainId): { name: string; showFeather: boolean } {
   if (chainId === 4663) return { name: 'Robinhood', showFeather: true };
-  // 56
+  if (chainId === 8453) return { name: 'Base', showFeather: false };
   return { name: 'BSC', showFeather: false };
 }
 

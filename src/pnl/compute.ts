@@ -1,5 +1,5 @@
 import type { Address } from 'viem';
-import { CHAINS, type SupportedChainId } from '../config.js';
+import { CHAINS, SUPPORTED_CHAIN_IDS, type SupportedChainId } from '../config.js';
 import {
   getLedgerEntries,
   listTrackedPositions,
@@ -48,9 +48,11 @@ async function repriceDepositsUsd(
 
 async function repriceAllDepositsUsd(chainId: SupportedChainId | null): Promise<number> {
   if (chainId != null) return repriceDepositsUsd(chainId);
-  const a = await repriceDepositsUsd(4663);
-  const b = await repriceDepositsUsd(56);
-  return a + b;
+  let total = 0;
+  for (const id of SUPPORTED_CHAIN_IDS) {
+    total += await repriceDepositsUsd(id);
+  }
+  return total;
 }
 
 export async function computePositionPnl(
