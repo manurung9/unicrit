@@ -30,6 +30,13 @@ export const robinhood = {
   blockExplorers: {
     default: { name: 'Blockscout', url: CHAINS[4663].explorer },
   },
+  // Present on-chain; required so viem client.multicall() works (speeds up /list)
+  contracts: {
+    multicall3: {
+      address: '0xcA11bde05977b3631167028862bE2a173976CA11',
+      blockCreated: 0,
+    },
+  },
 } as const satisfies Chain;
 
 const chainMap: Record<SupportedChainId, Chain> = {

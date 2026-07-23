@@ -56,6 +56,67 @@ export function feeGrowthInside(
   return feeGrowthGlobalX128 - feeGrowthBelow - feeGrowthAbove;
 }
 
+/** Pure fee calc when pool globals + tick outsides are already loaded (batch /list path). */
+export function computeV3UnclaimedFeesFromData(params: {
+  tickLower: number;
+  tickUpper: number;
+  liquidity: bigint;
+  feeGrowthInside0LastX128: bigint;
+  feeGrowthInside1LastX128: bigint;
+  tokensOwed0: bigint;
+  tokensOwed1: bigint;
+  currentTick: number;
+  feeGrowthGlobal0X128: bigint;
+  feeGrowthGlobal1X128: bigint;
+  feeGrowthOutside0LowerX128: bigint;
+  feeGrowthOutside1LowerX128: bigint;
+  feeGrowthOutside0UpperX128: bigint;
+  feeGrowthOutside1UpperX128: bigint;
+}): { fees0: bigint; fees1: bigint } {
+  const {
+    tickLower,
+    tickUpper,
+    liquidity,
+    feeGrowthInside0LastX128,
+    feeGrowthInside1LastX128,
+    tokensOwed0,
+    tokensOwed1,
+    currentTick,
+    feeGrowthGlobal0X128,
+    feeGrowthGlobal1X128,
+    feeGrowthOutside0LowerX128,
+    feeGrowthOutside1LowerX128,
+    feeGrowthOutside0UpperX128,
+    feeGrowthOutside1UpperX128,
+  } = params;
+
+  if (liquidity === 0n) {
+    return { fees0: tokensOwed0, fees1: tokensOwed1 };
+  }
+
+  const inside0 = feeGrowthInside(
+    feeGrowthGlobal0X128,
+    feeGrowthOutside0LowerX128,
+    feeGrowthOutside0UpperX128,
+    currentTick,
+    tickLower,
+    tickUpper,
+  );
+  const inside1 = feeGrowthInside(
+    feeGrowthGlobal1X128,
+    feeGrowthOutside1LowerX128,
+    feeGrowthOutside1UpperX128,
+    currentTick,
+    tickLower,
+    tickUpper,
+  );
+
+  return {
+    fees0: tokensOwed0 + feesFromGrowth(inside0, feeGrowthInside0LastX128, liquidity),
+    fees1: tokensOwed1 + feesFromGrowth(inside1, feeGrowthInside1LastX128, liquidity),
+  };
+}
+
 /**
  * Live unclaimed fees for a v3 NPM position (includes already-accounted tokensOwed).
  */
@@ -115,35 +176,22 @@ export async function computeV3UnclaimedFees(params: {
       }),
     ]);
 
-    const outside0L = tickL[2] as bigint;
-    const outside1L = tickL[3] as bigint;
-    const outside0U = tickU[2] as bigint;
-    const outside1U = tickU[3] as bigint;
-
-    const inside0 = feeGrowthInside(
-      g0 as bigint,
-      outside0L,
-      outside0U,
-      currentTick,
+    return computeV3UnclaimedFeesFromData({
       tickLower,
       tickUpper,
-    );
-    const inside1 = feeGrowthInside(
-      g1 as bigint,
-      outside1L,
-      outside1U,
+      liquidity,
+      feeGrowthInside0LastX128,
+      feeGrowthInside1LastX128,
+      tokensOwed0,
+      tokensOwed1,
       currentTick,
-      tickLower,
-      tickUpper,
-    );
-
-    const accrued0 = feesFromGrowth(inside0, feeGrowthInside0LastX128, liquidity);
-    const accrued1 = feesFromGrowth(inside1, feeGrowthInside1LastX128, liquidity);
-
-    return {
-      fees0: tokensOwed0 + accrued0,
-      fees1: tokensOwed1 + accrued1,
-    };
+      feeGrowthGlobal0X128: g0 as bigint,
+      feeGrowthGlobal1X128: g1 as bigint,
+      feeGrowthOutside0LowerX128: tickL[2] as bigint,
+      feeGrowthOutside1LowerX128: tickL[3] as bigint,
+      feeGrowthOutside0UpperX128: tickU[2] as bigint,
+      feeGrowthOutside1UpperX128: tickU[3] as bigint,
+    });
   } catch (e) {
     console.warn('[fees v3]', e instanceof Error ? e.message : e);
     return { fees0: tokensOwed0, fees1: tokensOwed1 };

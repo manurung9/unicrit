@@ -31,16 +31,32 @@ async function repriceDepositsUsd(
   tokenId?: string,
 ): Promise<number> {
   const entries = getLedgerEntries(chainId, tokenId, 'deposit');
+  if (entries.length === 0) return 0;
+
+  // Unique tokens → one price fetch each (parallel), then sum
+  const needPrice = entries.filter(
+    (e) => e.tokenAddress && e.amountHuman != null && e.amountHuman > 0,
+  );
+  const uniq = [
+    ...new Set(needPrice.map((e) => (e.tokenAddress as string).toLowerCase())),
+  ];
+  const priceEntries = await Promise.all(
+    uniq.map(async (addr) => {
+      const px = await getTokenPriceUsd(chainId, addr as Address);
+      return [addr, px] as const;
+    }),
+  );
+  const priceBy = new Map(priceEntries);
+
   let total = 0;
   for (const e of entries) {
     if (e.tokenAddress && e.amountHuman != null && e.amountHuman > 0) {
-      const px = await getTokenPriceUsd(chainId, e.tokenAddress as Address);
+      const px = priceBy.get(e.tokenAddress.toLowerCase());
       if (px != null && px > 0) {
         total += e.amountHuman * px;
         continue;
       }
     }
-    // fallback stored usd
     total += e.usd || 0;
   }
   return total;

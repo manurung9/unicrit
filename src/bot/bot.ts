@@ -4340,10 +4340,8 @@ async function handleList(ctx: Context, edit = false): Promise<void> {
       await ctx.reply(empty, { reply_markup: kbEmpty });
       return;
     }
-    const chunks: string[] = [];
-    for (const p of positions) {
-      chunks.push(await formatPositionLine(p));
-    }
+    // Format all lines in parallel (price cache is warm after listPositions)
+    const chunks = await Promise.all(positions.map((p) => formatPositionLine(p)));
     let live = 0;
     let unclaimed = 0;
     for (const p of positions) {

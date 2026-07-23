@@ -1262,7 +1262,7 @@ export function decodeV4PositionInfo(info: bigint): {
   };
 }
 
-/** Parallel ownerOf checks (batched) — filter to ids still owned by wallet. */
+/** Parallel ownerOf checks — prefer multicall (1 RTT), else chunked eth_calls. */
 async function filterOwnedTokenIds(
   chainId: SupportedChainId,
   posm: Address,
@@ -1271,8 +1271,32 @@ async function filterOwnedTokenIds(
 ): Promise<bigint[]> {
   const client = getPublicClient(chainId);
   const list = [...idStrs];
+  if (list.length === 0) return [];
   const owned: bigint[] = [];
-  const batch = 15;
+
+  try {
+    const results = await client.multicall({
+      contracts: list.map((idStr) => ({
+        address: posm,
+        abi: v4PositionManagerAbi,
+        functionName: 'ownerOf' as const,
+        args: [BigInt(idStr)] as const,
+      })),
+      allowFailure: true,
+    });
+    for (let i = 0; i < results.length; i++) {
+      const r = results[i]!;
+      if (r.status !== 'success') continue;
+      if ((r.result as string).toLowerCase() === ownerLc) {
+        owned.push(BigInt(list[i]!));
+      }
+    }
+    return owned;
+  } catch {
+    /* multicall unavailable */
+  }
+
+  const batch = 20;
   for (let i = 0; i < list.length; i += batch) {
     const slice = list.slice(i, i + batch);
     const results = await Promise.all(
@@ -1638,12 +1662,25 @@ export async function getV4Position(
 }
 
 export async function listV4Positions(chainId: SupportedChainId): Promise<OnChainPosition[]> {
+  const t0 = Date.now();
   const ids = await discoverV4TokenIds(chainId);
+  if (ids.length === 0) return [];
+
+  // Parallel detail loads (was sequential — 63 ownerOf hits made /list crawl)
+  const concurrency = 8;
   const out: OnChainPosition[] = [];
-  for (const id of ids) {
-    const p = await getV4Position(chainId, id);
-    if (p) out.push(p);
+  for (let i = 0; i < ids.length; i += concurrency) {
+    const slice = ids.slice(i, i + concurrency);
+    const batch = await Promise.all(
+      slice.map((id) => getV4Position(chainId, id).catch(() => null)),
+    );
+    for (const p of batch) {
+      if (p) out.push(p);
+    }
   }
+  console.log(
+    `[list v4] chain=${chainId} active=${out.length}/${ids.length} ${Date.now() - t0}ms`,
+  );
   return out;
 }
 
