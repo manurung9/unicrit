@@ -1,7 +1,7 @@
 {
   "name": "lp-uniswap",
   "version": "1.0.0",
-  "description": "Telegram bot for Uniswap v3/v4 single-sided LP on Robinhood Chain and BSC",
+  "description": "Telegram bot for Uniswap v3/v4 + PancakeSwap V3 single-sided LP on Robinhood, BSC, and Base",
   "type": "module",
   "main": "dist/index.js",
   "scripts": {
@@ -12,11 +12,13 @@
   },
   "keywords": [
     "uniswap",
+    "pancakeswap",
     "v3",
     "telegram",
     "lp",
     "robinhood",
-    "bsc"
+    "bsc",
+    "base"
   ],
   "license": "MIT",
   "dependencies": {

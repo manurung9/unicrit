@@ -482,7 +482,12 @@ export async function buildQuickMintConfirm(
       ? `$${(pool.tvlUsd / 1000).toFixed(1)}k`
       : `$${pool.tvlUsd.toFixed(0)}`;
 
-  const ver = pool.protocol === 'v4' ? 'v4' : 'v3';
+  const ver =
+    pool.protocol === 'v4'
+      ? 'v4'
+      : pool.dex === 'pancakeswap'
+        ? 'PCS v3'
+        : 'UNI v3';
   const text =
     `Confirm mint · ${CHAINS[s.chainId].name} · ${ver}\n` +
     `${pool.otherSymbol} · fee ${((pool.fee ?? 0) / 10000).toFixed(2)}% · TVL ${tvl}\n` +

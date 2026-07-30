@@ -4,7 +4,13 @@ import {
   type Hash,
   decodeEventLog,
 } from 'viem';
-import { CHAINS, type SupportedChainId, txUrl } from '../config.js';
+import {
+  CHAINS,
+  type DexId,
+  resolveV3Contracts,
+  type SupportedChainId,
+  txUrl,
+} from '../config.js';
 import { erc20Abi, npmAbi } from './abis.js';
 import { getHotWalletAddress, getPublicClient, getWalletClient } from './clients.js';
 import { loadPool } from './pools.js';
@@ -54,6 +60,7 @@ export type MintResult = {
   token1: Address;
   wrap?: WrapResult;
   protocol?: 'v3' | 'v4';
+  dex?: DexId;
 };
 
 async function ensureAllowance(
@@ -86,6 +93,8 @@ async function ensureAllowance(
 
 export type MintParamsWithProtocol = MintParams & {
   protocol?: 'v3' | 'v4';
+  /** v3 venue — default uniswap; pancakeswap on BSC */
+  dex?: DexId;
   poolKey?: import('./v4.js').V4PoolKey;
   poolId?: import('viem').Hex;
 };
@@ -202,10 +211,12 @@ export async function mintSingleSided(params: MintParamsWithProtocol): Promise<M
     fixedAmountHuman = 0.1,
     widthPercent,
     edgeBufferPercent = 0,
+    dex = 'uniswap',
   } = params;
   let { depositToken } = params;
 
   const v3PoolAddress = poolAddress as Address;
+  const { npm } = resolveV3Contracts(chainId, dex);
 
   // Fresh pool state — use raw token0/token1 from the contract (not meta cache)
   const client = getPublicClient(chainId);
@@ -360,7 +371,6 @@ export async function mintSingleSided(params: MintParamsWithProtocol): Promise<M
     throw new Error('Both desired amounts are 0');
   }
 
-  const npm = CHAINS[chainId].npm;
   await ensureAllowance(chainId, depositToken, npm, depositAmount);
 
   // Refresh tick once more right before submit (price may have moved)
@@ -507,6 +517,8 @@ export async function mintSingleSided(params: MintParamsWithProtocol): Promise<M
     token0: pool.token0.address,
     token1: pool.token1.address,
     wrap,
+    protocol: 'v3',
+    dex,
   };
 }
 

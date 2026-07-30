@@ -6,9 +6,13 @@ import {
   assertAddress,
   config,
   depositAssets,
+  dexCode,
+  dexLabel,
   isSupportedChainId,
+  parseDexCode,
   primaryStableSymbol,
   txUrl,
+  type DexId,
   type SupportedChainId,
 } from '../config.js';
 import { requireAuth } from './auth.js';
@@ -113,7 +117,12 @@ async function buildMintConfirmMessage(s: UserSession): Promise<string> {
     poolKey: pool.poolKey,
     poolId: pool.poolId,
   });
-  const ver = pool.protocol === 'v4' ? 'v4' : 'v3';
+  const ver =
+    pool.protocol === 'v4'
+      ? 'v4'
+      : pool.dex === 'pancakeswap'
+        ? 'PCS v3'
+        : 'UNI v3';
   const tvl =
     pool.tvlUsd >= 1000
       ? `$${(pool.tvlUsd / 1000).toFixed(1)}k`
@@ -1572,6 +1581,9 @@ export function createBot(): Bot {
           ? 'v4'
           : (selected.protocol ?? 'v3');
 
+      const mintDex: DexId =
+        protocol === 'v4' ? 'uniswap' : (selected.dex ?? 'uniswap');
+
       const result = await mintSingleSided({
         chainId: s.chainId,
         poolAddress: selected.poolAddress,
@@ -1581,6 +1593,7 @@ export function createBot(): Bot {
         fixedAmountHuman: s.fixedAmountHuman,
         widthPercent: s.widthPercent,
         protocol,
+        dex: mintDex,
         poolKey: selected.poolKey,
         poolId: selected.poolId ?? (protocol === 'v4' ? (selected.poolAddress as `0x${string}`) : undefined),
       });
@@ -1602,6 +1615,7 @@ export function createBot(): Bot {
           tickLower: result.tickLower,
           tickUpper: result.tickUpper,
           protocol: result.protocol ?? selected.protocol ?? 'v3',
+          dex: result.dex ?? mintDex,
         });
         recordLedger({
           chainId: s.chainId,
@@ -1645,11 +1659,14 @@ export function createBot(): Bot {
           currentTick: result.currentTick,
         });
         const ver = result.protocol ?? selected.protocol ?? 'v3';
-        const uniLink = uniswapPositionUrl(s.chainId, result.tokenId, ver);
+        const resultDex = result.dex ?? mintDex;
+        const venueTag =
+          ver === 'v4' ? 'v4' : resultDex === 'pancakeswap' ? 'PCS' : 'UNI';
+        const uniLink = uniswapPositionUrl(s.chainId, result.tokenId, ver, resultDex);
 
         const prepBlock = prepLines.length ? prepLines.join('\n') + '\n' : '';
         await ctx.reply(
-          `✅ ${name} #${result.tokenId} [${ver}]\n` +
+          `✅ ${name} #${result.tokenId} [${venueTag}]\n` +
             prepBlock +
             wrapLine +
             `Range: ${compact}\n` +
@@ -1723,36 +1740,42 @@ export function createBot(): Bot {
   });
 
   // Close step 1: confirmation (anti fat-finger) — skip if closeConfirm OFF
-  bot.callbackQuery(/^close:(?:(v3|v4):)?(\d+)$/, async (ctx) => {
+  // Formats: close:v3:123 | close:v3:pcs:123 | close:v4:123 | close:v4:uni:123
+  bot.callbackQuery(/^close:(?:(v3|v4):)?(?:(uni|pcs):)?(\d+)$/, async (ctx) => {
     if (!(await requireAuth(ctx))) return;
     const s = syncSessionFromPrefs(ctx.from!.id);
     const protocol = (ctx.match![1] as 'v3' | 'v4' | undefined) ?? 'v3';
-    const tokenId = BigInt(ctx.match![2]!);
+    const dex = parseDexCode(ctx.match![2]);
+    const tokenId = BigInt(ctx.match![3]!);
     const prefs = getUserPrefs(ctx.from!.id);
+    const venue = protocol === 'v4' ? 'v4' : dexLabel(dex);
 
     // Instant close — no second tap
     if (!prefs.closeConfirm) {
       await ctx.answerCallbackQuery({ text: 'Closing…' });
       try {
-        await ctx.editMessageText(`⏳ Closing #${tokenId} (${protocol})…`);
+        await ctx.editMessageText(`⏳ Closing #${tokenId} (${venue})…`);
       } catch {
-        await ctx.reply(`⏳ Closing #${tokenId} (${protocol})…`);
+        await ctx.reply(`⏳ Closing #${tokenId} (${venue})…`);
       }
-      await executeClosePosition(ctx, s.chainId, protocol, tokenId, prefs);
+      await executeClosePosition(ctx, s.chainId, protocol, tokenId, prefs, dex);
       return;
     }
 
     await ctx.answerCallbackQuery();
 
-    let detail = `#${tokenId} [${protocol}]`;
+    let detail = `#${tokenId} [${venue}]`;
     try {
       const positions = await listPositions(s.chainId);
       const p = positions.find(
-        (x) => x.tokenId === tokenId && (x.protocol ?? 'v3') === protocol,
+        (x) =>
+          x.tokenId === tokenId &&
+          (x.protocol ?? 'v3') === protocol &&
+          (protocol === 'v4' || (x.dex ?? 'uniswap') === dex),
       );
       if (p) {
         detail =
-          `#${tokenId} [${protocol}] ${p.symbol0}/${p.symbol1}\n` +
+          `#${tokenId} [${venue}] ${p.symbol0}/${p.symbol1}\n` +
           `Val ~${formatUsd(p.valueUsd)} · ${p.inRange ? '🟢 IN' : '🔴 OUT'}`;
       }
     } catch {
@@ -1767,7 +1790,7 @@ export function createBot(): Bot {
           : `\n⚡ After close: meme → stable`;
 
     const kb = new InlineKeyboard()
-      .text('✅ Confirm close', `closego:${protocol}:${tokenId}`)
+      .text('✅ Confirm close', `closego:${protocol}:${dexCode(dex)}:${tokenId}`)
       .row()
       .text('❌ Cancel', 'close:cancel');
     try {
@@ -1794,15 +1817,18 @@ export function createBot(): Bot {
   });
 
   // Claim fees only (position stays open)
-  bot.callbackQuery(/^claim:(v3|v4):(\d+)$/, async (ctx) => {
+  // Formats: claim:v3:123 | claim:v3:pcs:123 | claim:v4:123
+  bot.callbackQuery(/^claim:(v3|v4)(?::(uni|pcs))?:(\d+)$/, async (ctx) => {
     if (!(await requireAuth(ctx))) return;
     const s = syncSessionFromPrefs(ctx.from!.id);
     const protocol = ctx.match![1] as 'v3' | 'v4';
-    const tokenId = BigInt(ctx.match![2]!);
+    const dex = parseDexCode(ctx.match![2]);
+    const tokenId = BigInt(ctx.match![3]!);
+    const venue = protocol === 'v4' ? 'v4' : dexLabel(dex);
     await ctx.answerCallbackQuery({ text: 'Claiming fees…' });
     try {
-      await ctx.reply(`⏳ Claiming fees on #${tokenId} [${protocol}]…`);
-      const result = await claimFees(s.chainId, tokenId, protocol);
+      await ctx.reply(`⏳ Claiming fees on #${tokenId} [${venue}]…`);
+      const result = await claimFees(s.chainId, tokenId, protocol, dex);
       if (result.feesUsd > 0 || result.amount0Human > 0 || result.amount1Human > 0) {
         recordLedger({
           chainId: s.chainId,
@@ -1814,7 +1840,7 @@ export function createBot(): Bot {
         });
       }
       await ctx.reply(
-        `✅ Claimed fees #${tokenId} [${protocol}]\n` +
+        `✅ Claimed fees #${tokenId} [${venue}]\n` +
           `~${result.amount0Human.toFixed(6)} ${result.symbol0} + ` +
           `${result.amount1Human.toFixed(6)} ${result.symbol1}\n` +
           `~${formatUsd(result.feesUsd)}\n` +
@@ -1829,6 +1855,24 @@ export function createBot(): Bot {
   });
 
   // Close step 2: execute (after confirm)
+  bot.callbackQuery(/^closego:(v3|v4):(uni|pcs):(\d+)$/, async (ctx) => {
+    if (!(await requireAuth(ctx))) return;
+    const s = syncSessionFromPrefs(ctx.from!.id);
+    const protocol = ctx.match![1] as 'v3' | 'v4';
+    const dex = parseDexCode(ctx.match![2]);
+    const tokenId = BigInt(ctx.match![3]!);
+    const prefs = getUserPrefs(ctx.from!.id);
+    const venue = protocol === 'v4' ? 'v4' : dexLabel(dex);
+    await ctx.answerCallbackQuery({ text: 'Closing…' });
+    try {
+      await ctx.editMessageText(`⏳ Closing #${tokenId} (${venue})…`);
+    } catch {
+      await ctx.reply(`⏳ Closing #${tokenId} (${venue})…`);
+    }
+    await executeClosePosition(ctx, s.chainId, protocol, tokenId, prefs, dex);
+  });
+
+  // Legacy closego without dex (pre-PCS buttons)
   bot.callbackQuery(/^closego:(v3|v4):(\d+)$/, async (ctx) => {
     if (!(await requireAuth(ctx))) return;
     const s = syncSessionFromPrefs(ctx.from!.id);
@@ -1841,7 +1885,7 @@ export function createBot(): Bot {
     } catch {
       await ctx.reply(`⏳ Closing #${tokenId} (${protocol})…`);
     }
-    await executeClosePosition(ctx, s.chainId, protocol, tokenId, prefs);
+    await executeClosePosition(ctx, s.chainId, protocol, tokenId, prefs, 'uniswap');
   });
 
   // /tokens → swap to native
@@ -2897,14 +2941,14 @@ export function createBot(): Bot {
       }
 
       await ctx.reply(
-        `Fetching Uniswap v3/v4 pools on ${CHAINS[s.chainId].name}…\n` +
+        `Fetching Uniswap${s.chainId === 56 ? '/PancakeSwap' : ''} v3/v4 pools on ${CHAINS[s.chainId].name}…\n` +
           `(width ${s.widthPercent}% · size ${formatSizePref(s)} · deposit ${s.depositMode})`,
       );
       try {
         const pools = await listPoolsForToken(s.chainId, ca);
         if (!pools.length) {
           await ctx.reply(
-            `No Uniswap v3/v4 pools with TVL ≥ $${MIN_POOL_TVL_USD.toLocaleString()} ` +
+            `No Uniswap${s.chainId === 56 ? '/PancakeSwap' : ''} v3/v4 pools with TVL ≥ $${MIN_POOL_TVL_USD.toLocaleString()} ` +
               `on ${CHAINS[s.chainId].name} for this token.`,
           );
           return;
@@ -2920,7 +2964,12 @@ export function createBot(): Bot {
         s.pools.forEach((p, i) => {
           const tvl =
             p.tvlUsd >= 1000 ? `$${(p.tvlUsd / 1000).toFixed(1)}k` : `$${p.tvlUsd.toFixed(0)}`;
-          const ver = p.protocol === 'v4' ? 'v4' : 'v3';
+          const ver =
+            p.protocol === 'v4'
+              ? 'v4'
+              : p.dex === 'pancakeswap'
+                ? 'PCS'
+                : 'UNI';
           kb.text(
             `${i + 1}. [${ver}] ${p.otherSymbol} ${((p.fee ?? 0) / 10000).toFixed(2)}% · ${tvl}`,
             `pool:${i}`,
@@ -2981,6 +3030,7 @@ async function executeClosePosition(
   protocol: 'v3' | 'v4',
   tokenId: bigint,
   prefs: ReturnType<typeof getUserPrefs>,
+  dex: DexId = 'uniswap',
 ): Promise<void> {
   try {
     // Snapshot wallet balances of position tokens BEFORE close so auto-swap
@@ -3027,7 +3077,7 @@ async function executeClosePosition(
         }
       } else {
         const { getPosition } = await import('../chain/positions.js');
-        const live = await getPosition(chainId, tokenId);
+        const live = await getPosition(chainId, tokenId, dex);
         if (live) {
           await snapAddr(live.token0);
           await snapAddr(live.token1);
@@ -3037,7 +3087,10 @@ async function executeClosePosition(
       try {
         const opens = await listPositions(chainId);
         const live = opens.find(
-          (p) => p.tokenId === tokenId && (p.protocol ?? 'v3') === protocol,
+          (p) =>
+            p.tokenId === tokenId &&
+            (p.protocol ?? 'v3') === protocol &&
+            (protocol === 'v4' || (p.dex ?? 'uniswap') === dex),
         );
         if (live) {
           await snapAddr(live.token0);
@@ -3048,7 +3101,7 @@ async function executeClosePosition(
       }
     }
 
-    const result = await closePosition(chainId, tokenId, protocol);
+    const result = await closePosition(chainId, tokenId, protocol, dex);
 
     /**
      * Recovered amount for auto-swap = actual wallet increase from this close
@@ -4363,11 +4416,17 @@ async function handleList(ctx: Context, edit = false): Promise<void> {
             ? p.symbol1
             : `#${p.tokenId}`;
       const ver = p.protocol === 'v4' ? 'v4' : 'v3';
+      const dCode = dexCode(p.dex);
+      const venue =
+        p.protocol === 'v4' ? 'v4' : p.dex === 'pancakeswap' ? 'PCS' : 'UNI';
       const hasFees = p.unclaimedFeesUsd > 0.0001 || p.tokensOwed0 > 0n || p.tokensOwed1 > 0n;
       if (hasFees) {
-        kb.text(`💰 Claim ${name} #${p.tokenId}`, `claim:${ver}:${p.tokenId}`);
+        kb.text(`💰 Claim ${name} #${p.tokenId}`, `claim:${ver}:${dCode}:${p.tokenId}`);
       }
-      kb.text(`🗑 Close ${name} #${p.tokenId} [${ver}]`, `close:${ver}:${p.tokenId}`).row();
+      kb.text(
+        `🗑 Close ${name} #${p.tokenId} [${venue}]`,
+        `close:${ver}:${dCode}:${p.tokenId}`,
+      ).row();
     }
 
     const opts = {
@@ -4720,9 +4779,12 @@ async function handleCloseMenu(ctx: Context): Promise<void> {
     const kb = new InlineKeyboard();
     for (const p of positions.slice(0, 20)) {
       const ver = p.protocol === 'v4' ? 'v4' : 'v3';
+      const dCode = dexCode(p.dex);
+      const venue =
+        p.protocol === 'v4' ? 'v4' : p.dex === 'pancakeswap' ? 'PCS' : 'UNI';
       kb.text(
-        `#${p.tokenId} [${ver}] ${p.symbol0}/${p.symbol1} $${p.valueUsd.toFixed(0)}`,
-        `close:${ver}:${p.tokenId}`,
+        `#${p.tokenId} [${venue}] ${p.symbol0}/${p.symbol1} $${p.valueUsd.toFixed(0)}`,
+        `close:${ver}:${dCode}:${p.tokenId}`,
       ).row();
     }
     await ctx.reply('Select position to fully close:', { reply_markup: kb });

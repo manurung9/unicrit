@@ -1,6 +1,13 @@
 import type { Address, Hex } from 'viem';
 import { Token, Pool, Position } from './uniswap.js';
-import { CHAINS, type ProtocolVersion, type SupportedChainId } from '../config.js';
+import {
+  availableV3Dexes,
+  CHAINS,
+  type DexId,
+  type ProtocolVersion,
+  resolveV3Contracts,
+  type SupportedChainId,
+} from '../config.js';
 import { factoryAbi, npmAbi, poolAbi } from './abis.js';
 import { getHotWalletAddress, getPublicClient } from './clients.js';
 import { getTokenMeta, formatUnits, humanToFloat } from './tokens.js';
@@ -25,6 +32,8 @@ export type OnChainPosition = {
   tokenId: bigint;
   chainId: SupportedChainId;
   protocol: ProtocolVersion;
+  /** v3 venue; undefined/uniswap for legacy + v4 */
+  dex?: DexId;
   token0: Address;
   token1: Address;
   fee: number;
@@ -127,10 +136,13 @@ function amountsFromSdk(params: {
   }
 }
 
-/** Enumerate NPM NFTs — parallel index reads (was sequential N+1 RTTs). */
-export async function listNpmTokenIds(chainId: SupportedChainId): Promise<bigint[]> {
+/** Enumerate NPM NFTs for a v3 venue — parallel index reads. */
+export async function listNpmTokenIds(
+  chainId: SupportedChainId,
+  dex: DexId = 'uniswap',
+): Promise<bigint[]> {
   const client = getPublicClient(chainId);
-  const npm = CHAINS[chainId].npm;
+  const { npm } = resolveV3Contracts(chainId, dex);
   const owner = getHotWalletAddress();
   const bal = await client.readContract({
     address: npm,
@@ -180,12 +192,12 @@ export async function listNpmTokenIds(chainId: SupportedChainId): Promise<bigint
 async function loadV3PositionsBatched(
   chainId: SupportedChainId,
   tokenIds: bigint[],
+  dex: DexId = 'uniswap',
 ): Promise<OnChainPosition[]> {
   if (tokenIds.length === 0) return [];
   const t0 = Date.now();
   const client = getPublicClient(chainId);
-  const npm = CHAINS[chainId].npm;
-  const factory = CHAINS[chainId].factory;
+  const { npm, factory } = resolveV3Contracts(chainId, dex);
 
   // --- round 1: all positions() ---
   let raws: (RawNpmPosition | null)[] = [];
@@ -224,9 +236,9 @@ async function loadV3PositionsBatched(
     });
   } catch {
     // multicall failed entirely — fall back to per-id getPosition
-    console.warn('[list v3] multicall positions failed; falling back');
+    console.warn(`[list v3 ${dex}] multicall positions failed; falling back`);
     const fallback = await Promise.all(
-      tokenIds.map((id) => getPosition(chainId, id).catch(() => null)),
+      tokenIds.map((id) => getPosition(chainId, id, dex).catch(() => null)),
     );
     return fallback.filter((p): p is OnChainPosition => p != null);
   }
@@ -268,7 +280,7 @@ async function loadV3PositionsBatched(
   } catch {
     await Promise.all(
       poolQueryArgs.map(async (q, i) => {
-        const addr = await resolvePoolFromFactory(chainId, q.token0, q.token1, q.fee);
+        const addr = await resolvePoolFromFactory(chainId, q.token0, q.token1, q.fee, dex);
         if (addr) poolByQuery.set(poolQueryKeys[i]!, addr);
       }),
     );
@@ -474,6 +486,7 @@ async function loadV3PositionsBatched(
       tokenId: r.tokenId,
       chainId,
       protocol: 'v3',
+      dex,
       token0: r.token0,
       token1: r.token1,
       fee: r.fee,
@@ -499,7 +512,7 @@ async function loadV3PositionsBatched(
   }
 
   console.log(
-    `[list v3] batched n=${out.length} pools=${uniquePools.length} ticks=${tickJobs.length} ${Date.now() - t0}ms`,
+    `[list v3 ${dex}] batched n=${out.length} pools=${uniquePools.length} ticks=${tickJobs.length} ${Date.now() - t0}ms`,
   );
   return out;
 }
@@ -507,9 +520,10 @@ async function loadV3PositionsBatched(
 export async function getPosition(
   chainId: SupportedChainId,
   tokenId: bigint,
+  dex: DexId = 'uniswap',
 ): Promise<OnChainPosition | null> {
   const client = getPublicClient(chainId);
-  const npm = CHAINS[chainId].npm;
+  const { npm } = resolveV3Contracts(chainId, dex);
   const pos = await client.readContract({
     address: npm,
     abi: npmAbi,
@@ -537,7 +551,7 @@ export async function getPosition(
     getTokenMeta(chainId, token1),
   ]);
 
-  const poolAddress = await resolvePoolFromFactory(chainId, token0, token1, fee);
+  const poolAddress = await resolvePoolFromFactory(chainId, token0, token1, fee, dex);
   let currentTick = 0;
   let amount0 = 0n;
   let amount1 = 0n;
@@ -610,6 +624,7 @@ export async function getPosition(
     tokenId,
     chainId,
     protocol: 'v3',
+    dex,
     token0,
     token1,
     fee,
@@ -637,18 +652,36 @@ export async function getPosition(
 export async function listPositions(chainId: SupportedChainId): Promise<OnChainPosition[]> {
   const t0 = Date.now();
   const { listV4Positions } = await import('./v4.js');
-  const [v3Ids, v4] = await Promise.all([
-    listNpmTokenIds(chainId),
+  const dexes = availableV3Dexes(chainId);
+
+  const [v3ByDex, v4] = await Promise.all([
+    Promise.all(
+      dexes.map(async (dex) => {
+        try {
+          const ids = await listNpmTokenIds(chainId, dex);
+          const positions = await loadV3PositionsBatched(chainId, ids, dex);
+          return { dex, ids, positions };
+        } catch (e) {
+          console.warn(
+            `[list] v3 ${dex} failed`,
+            e instanceof Error ? e.message : e,
+          );
+          return { dex, ids: [] as bigint[], positions: [] as OnChainPosition[] };
+        }
+      }),
+    ),
     listV4Positions(chainId).catch((e) => {
       console.warn('[list] v4 failed', e instanceof Error ? e.message : e);
       return [] as OnChainPosition[];
     }),
   ]);
 
-  const v3 = await loadV3PositionsBatched(chainId, v3Ids);
+  const v3 = v3ByDex.flatMap((x) => x.positions);
+  const v3IdCount = v3ByDex.reduce((n, x) => n + x.ids.length, 0);
+  const dexSummary = v3ByDex.map((x) => `${x.dex}=${x.positions.length}`).join(' ');
 
   console.log(
-    `[list] chain=${chainId} v3=${v3.length}/${v3Ids.length} v4=${v4.length} ${Date.now() - t0}ms`,
+    `[list] chain=${chainId} v3=${v3.length}/${v3IdCount} (${dexSummary}) v4=${v4.length} ${Date.now() - t0}ms`,
   );
   return [...v3, ...v4];
 }
@@ -666,7 +699,13 @@ function displayName(p: OnChainPosition): string {
  * CashDog | Age: 2h | Val: E 0.0096 ($32) | Unclaimed: E 0.0001 ($0.34) | PnL: -12.50% | 🟢 IN | Range: …
  */
 export async function formatPositionLine(p: OnChainPosition): Promise<string> {
-  const name = `${displayName(p)}${p.protocol === 'v4' ? ' [v4]' : ''}`;
+  const venue =
+    p.protocol === 'v4'
+      ? 'v4'
+      : p.dex === 'pancakeswap'
+        ? 'PCS'
+        : 'v3';
+  const name = `${displayName(p)} [${venue}]`;
   const opened = getPositionOpenedAt(p.chainId, p.tokenId.toString());
   const age = formatAge(opened);
 
@@ -701,8 +740,8 @@ export async function formatPositionLine(p: OnChainPosition): Promise<string> {
     nPx > 0 && valNative > 0 ? valNative * nPx : p.valueUsd;
   const unclaimedUsd = nPx > 0 ? unclNative * nPx : p.unclaimedFeesUsd;
 
-  const valE = formatEthVal(valNative);
-  const unclE = formatEthVal(unclNative);
+  const valE = formatEthVal(valNative, p.chainId);
+  const unclE = formatEthVal(unclNative, p.chainId);
   const valStr = valueUsd > 0 ? `${valE} (${formatUsd(valueUsd)})` : valE;
   const unclStr =
     unclaimedUsd > 0 ? `${unclE} (${formatUsd(unclaimedUsd)})` : unclE;
@@ -726,7 +765,12 @@ export async function formatPositionLine(p: OnChainPosition): Promise<string> {
     currentTick: p.currentTick,
   });
 
-  const link = uniswapPositionUrl(p.chainId, p.tokenId, p.protocol);
+  const link = uniswapPositionUrl(
+    p.chainId,
+    p.tokenId,
+    p.protocol,
+    p.dex ?? 'uniswap',
+  );
 
   p.valueUsd = valueUsd;
   p.unclaimedFeesUsd = unclaimedUsd;

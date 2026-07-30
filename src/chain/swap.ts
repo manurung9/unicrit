@@ -7,8 +7,12 @@ import {
   type Hex,
 } from 'viem';
 import {
+  availableV3Dexes,
   CHAINS,
-  FEE_TIERS,
+  type DexId,
+  dexLabel,
+  feeTiersForDex,
+  resolveV3Contracts,
   type SupportedChainId,
   primaryStableSymbol,
   txUrl,
@@ -19,7 +23,7 @@ import { formatUnits, getTokenMeta, humanToFloat, humanToRaw } from './tokens.js
 import { weth9Abi } from './wrap.js';
 import { getTokenPriceUsd, formatUsd } from '../price/dexscreener.js';
 
-/** SwapRouter02 exactInputSingle / exactInput (no deadline field) */
+/** SwapRouter02 exactInputSingle / exactInput (no deadline field) — Uniswap */
 const swapRouter02Abi = [
   {
     type: 'function',
@@ -79,16 +83,89 @@ const swapRouter02Abi = [
   },
 ] as const;
 
+/**
+ * PancakeSwap V3 SwapRouter (deadline in exactInputSingle/exactInput).
+ * https://developer.pancakeswap.finance/contracts/v3/addresses
+ */
+const pcsSwapRouterAbi = [
+  {
+    type: 'function',
+    name: 'exactInputSingle',
+    stateMutability: 'payable',
+    inputs: [
+      {
+        name: 'params',
+        type: 'tuple',
+        components: [
+          { name: 'tokenIn', type: 'address' },
+          { name: 'tokenOut', type: 'address' },
+          { name: 'fee', type: 'uint24' },
+          { name: 'recipient', type: 'address' },
+          { name: 'deadline', type: 'uint256' },
+          { name: 'amountIn', type: 'uint256' },
+          { name: 'amountOutMinimum', type: 'uint256' },
+          { name: 'sqrtPriceLimitX96', type: 'uint160' },
+        ],
+      },
+    ],
+    outputs: [{ name: 'amountOut', type: 'uint256' }],
+  },
+  {
+    type: 'function',
+    name: 'exactInput',
+    stateMutability: 'payable',
+    inputs: [
+      {
+        name: 'params',
+        type: 'tuple',
+        components: [
+          { name: 'path', type: 'bytes' },
+          { name: 'recipient', type: 'address' },
+          { name: 'deadline', type: 'uint256' },
+          { name: 'amountIn', type: 'uint256' },
+          { name: 'amountOutMinimum', type: 'uint256' },
+        ],
+      },
+    ],
+    outputs: [{ name: 'amountOut', type: 'uint256' }],
+  },
+  {
+    type: 'function',
+    name: 'multicall',
+    stateMutability: 'payable',
+    inputs: [{ name: 'data', type: 'bytes[]' }],
+    outputs: [{ type: 'bytes[]' }],
+  },
+  {
+    type: 'function',
+    name: 'unwrapWETH9',
+    stateMutability: 'payable',
+    inputs: [
+      { name: 'amountMinimum', type: 'uint256' },
+      { name: 'recipient', type: 'address' },
+    ],
+    outputs: [],
+  },
+] as const;
+
 const ZERO = '0x0000000000000000000000000000000000000000';
 
 /** Default 15% — meme pools move a lot between preview and send */
 export const DEFAULT_SWAP_SLIPPAGE_BPS = 1500;
+
+export type PoolHit = {
+  pool: Address;
+  fee: number;
+  liquidity: bigint;
+  dex: DexId;
+};
 
 export type SwapRoute =
   | {
       kind: 'single';
       fee: number;
       poolAddress: Address;
+      dex: DexId;
     }
   | {
       kind: 'multi';
@@ -100,6 +177,7 @@ export type SwapRoute =
       poolIn: Address;
       poolOut: Address;
       path: Hex;
+      dex: DexId;
     };
 
 export type SwapPreview = {
@@ -117,53 +195,65 @@ export type SwapPreview = {
   slippageBps: number;
   route: SwapRoute;
   routeLabel: string;
+  dex: DexId;
 };
 
 /** Best direct token→WETH/WBNB, else multi-hop token→stable→wrapped (v3 only). */
 export async function findRouteToWrapped(
   chainId: SupportedChainId,
   token: Address,
+  preferredDex?: DexId,
 ): Promise<SwapRoute | null> {
   const wrapped = CHAINS[chainId].wrapped;
   if (token.toLowerCase() === wrapped.toLowerCase()) return null;
 
-  const direct = await findBestPoolToWrapped(chainId, token);
+  const direct = await findBestPoolToWrapped(chainId, token, preferredDex);
   if (direct) {
-    return { kind: 'single', fee: direct.fee, poolAddress: direct.pool };
+    return {
+      kind: 'single',
+      fee: direct.fee,
+      poolAddress: direct.pool,
+      dex: direct.dex,
+    };
   }
 
   // Multi-hop via primary stable (USDT on BSC, USDG on Robinhood, else USDC)
+  // Both legs must be on the same venue.
   const mids = [primaryStable(chainId), CHAINS[chainId].usdc, CHAINS[chainId].usdt, CHAINS[chainId].usdg]
     .filter((a): a is Address => !!a)
     .filter((a, i, arr) => arr.findIndex((x) => x.toLowerCase() === a.toLowerCase()) === i)
     .filter((a) => a.toLowerCase() !== token.toLowerCase());
 
+  const dexes = preferredDex ? [preferredDex] : availableV3Dexes(chainId);
   let best: SwapRoute | null = null;
   let bestScore = 0n;
 
-  for (const mid of mids) {
-    const legIn = await findBestPool(chainId, token, mid);
-    const legOut = await findBestPool(chainId, mid, wrapped);
-    if (!legIn || !legOut) continue;
-    // Score by min liquidity of the two legs (bottleneck)
-    const score = legIn.liquidity < legOut.liquidity ? legIn.liquidity : legOut.liquidity;
-    if (score > bestScore) {
-      bestScore = score;
-      const midMeta = await getTokenMeta(chainId, mid);
-      const path = encodePacked(
-        ['address', 'uint24', 'address', 'uint24', 'address'],
-        [token, legIn.fee, mid, legOut.fee, wrapped],
-      );
-      best = {
-        kind: 'multi',
-        feeIn: legIn.fee,
-        feeOut: legOut.fee,
-        mid,
-        midSymbol: midMeta.symbol,
-        poolIn: legIn.pool,
-        poolOut: legOut.pool,
-        path,
-      };
+  for (const dex of dexes) {
+    for (const mid of mids) {
+      const legIn = await findBestPool(chainId, token, mid, dex);
+      const legOut = await findBestPool(chainId, mid, wrapped, dex);
+      if (!legIn || !legOut) continue;
+      // Score by min liquidity of the two legs (bottleneck)
+      const score = legIn.liquidity < legOut.liquidity ? legIn.liquidity : legOut.liquidity;
+      if (score > bestScore) {
+        bestScore = score;
+        const midMeta = await getTokenMeta(chainId, mid);
+        const path = encodePacked(
+          ['address', 'uint24', 'address', 'uint24', 'address'],
+          [token, legIn.fee, mid, legOut.fee, wrapped],
+        );
+        best = {
+          kind: 'multi',
+          feeIn: legIn.fee,
+          feeOut: legOut.fee,
+          mid,
+          midSymbol: midMeta.symbol,
+          poolIn: legIn.pool,
+          poolOut: legOut.pool,
+          path,
+          dex,
+        };
+      }
     }
   }
   return best;
@@ -172,66 +262,44 @@ export async function findRouteToWrapped(
 export async function findBestPoolToWrapped(
   chainId: SupportedChainId,
   token: Address,
-): Promise<{ pool: Address; fee: number; liquidity: bigint } | null> {
-  const client = getPublicClient(chainId);
-  const factory = CHAINS[chainId].factory;
-  const wrapped = CHAINS[chainId].wrapped;
-  let best: { pool: Address; fee: number; liquidity: bigint } | null = null;
-
-  for (const fee of FEE_TIERS) {
-    try {
-      const pool = await client.readContract({
-        address: factory,
-        abi: factoryAbi,
-        functionName: 'getPool',
-        args: [token, wrapped, fee],
-      });
-      if (!pool || pool.toLowerCase() === ZERO) continue;
-      const liq = await client.readContract({
-        address: pool as Address,
-        abi: poolAbi,
-        functionName: 'liquidity',
-      });
-      if (liq === 0n) continue;
-      if (!best || liq > best.liquidity) {
-        best = { pool: pool as Address, fee, liquidity: liq as bigint };
-      }
-    } catch {
-      /* skip fee tier */
-    }
-  }
-  return best;
+  preferredDex?: DexId,
+): Promise<PoolHit | null> {
+  return findBestPool(chainId, token, CHAINS[chainId].wrapped, preferredDex);
 }
 
-/** All liquid pools token↔wrapped, deepest first */
+/** All liquid pools token↔wrapped across venues, deepest first */
 export async function listPoolsToWrapped(
   chainId: SupportedChainId,
   token: Address,
-): Promise<{ pool: Address; fee: number; liquidity: bigint }[]> {
+  preferredDex?: DexId,
+): Promise<PoolHit[]> {
   const client = getPublicClient(chainId);
-  const factory = CHAINS[chainId].factory;
   const wrapped = CHAINS[chainId].wrapped;
-  const out: { pool: Address; fee: number; liquidity: bigint }[] = [];
+  const dexes = preferredDex ? [preferredDex] : availableV3Dexes(chainId);
+  const out: PoolHit[] = [];
 
-  for (const fee of FEE_TIERS) {
-    try {
-      const pool = await client.readContract({
-        address: factory,
-        abi: factoryAbi,
-        functionName: 'getPool',
-        args: [token, wrapped, fee],
-      });
-      if (!pool || pool.toLowerCase() === ZERO) continue;
-      const liq = await client.readContract({
-        address: pool as Address,
-        abi: poolAbi,
-        functionName: 'liquidity',
-      });
-      if ((liq as bigint) > 0n) {
-        out.push({ pool: pool as Address, fee, liquidity: liq as bigint });
+  for (const dex of dexes) {
+    const { factory } = resolveV3Contracts(chainId, dex);
+    for (const fee of feeTiersForDex(dex)) {
+      try {
+        const pool = await client.readContract({
+          address: factory,
+          abi: factoryAbi,
+          functionName: 'getPool',
+          args: [token, wrapped, fee],
+        });
+        if (!pool || pool.toLowerCase() === ZERO) continue;
+        const liq = await client.readContract({
+          address: pool as Address,
+          abi: poolAbi,
+          functionName: 'liquidity',
+        });
+        if ((liq as bigint) > 0n) {
+          out.push({ pool: pool as Address, fee, liquidity: liq as bigint, dex });
+        }
+      } catch {
+        /* skip */
       }
-    } catch {
-      /* skip */
     }
   }
   out.sort((a, b) => (a.liquidity < b.liquidity ? 1 : -1));
@@ -329,8 +397,9 @@ export async function previewSwapToNative(
     const mid = primaryStable(chainId);
     const midSym = mid ? (await getTokenMeta(chainId, mid)).symbol : 'USDT/USDC';
     throw new Error(
-      `No Uniswap v3 route ${meta.symbol}→${CHAINS[chainId].wrappedSymbol} ` +
-        `(direct or via ${midSym}). v4-only pairs need a v3 hop (e.g. meme→${midSym}→WBNB).`,
+      `No v3 route ${meta.symbol}→${CHAINS[chainId].wrappedSymbol} ` +
+        `(Uniswap${availableV3Dexes(chainId).includes('pancakeswap') ? '/PancakeSwap' : ''} ` +
+        `direct or via ${midSym}).`,
     );
   }
 
@@ -338,11 +407,12 @@ export async function previewSwapToNative(
   let fee = 0;
   let poolAddress: Address = CHAINS[chainId].wrapped;
   let routeLabel = '';
+  const venue = dexLabel(route.dex);
 
   if (route.kind === 'single') {
     fee = route.fee;
     poolAddress = route.poolAddress;
-    routeLabel = `direct · fee ${(fee / 10000).toFixed(2)}%`;
+    routeLabel = `${venue} direct · fee ${(fee / 10000).toFixed(2)}%`;
     estimatedOut = await estimateAmountOut(
       chainId,
       route.poolAddress,
@@ -355,7 +425,7 @@ export async function previewSwapToNative(
     fee = route.feeIn;
     poolAddress = route.poolIn;
     routeLabel =
-      `via ${route.midSymbol} · ` +
+      `${venue} via ${route.midSymbol} · ` +
       `${(route.feeIn / 10000).toFixed(2)}% + ${(route.feeOut / 10000).toFixed(2)}%`;
     const midMeta = await getTokenMeta(chainId, route.mid);
     const midOut = await estimateAmountOut(
@@ -402,7 +472,12 @@ export async function previewSwapToNative(
     slippageBps,
     route,
     routeLabel,
+    dex: route.dex,
   };
+}
+
+function swapDeadline(): bigint {
+  return BigInt(Math.floor(Date.now() / 1000) + 1200);
 }
 
 async function tryExactInputSingle(params: {
@@ -412,29 +487,51 @@ async function tryExactInputSingle(params: {
   amountIn: bigint;
   amountOutMinimum: bigint;
   toRouter: boolean;
+  dex: DexId;
 }): Promise<{ ok: true } | { ok: false; error: string }> {
   const client = getPublicClient(params.chainId);
   const owner = getHotWalletAddress();
-  const router = CHAINS[params.chainId].swapRouter02;
+  const { swapRouter: router } = resolveV3Contracts(params.chainId, params.dex);
   const wrapped = CHAINS[params.chainId].wrapped;
   try {
-    await client.simulateContract({
-      address: router,
-      abi: swapRouter02Abi,
-      functionName: 'exactInputSingle',
-      args: [
-        {
-          tokenIn: params.tokenIn,
-          tokenOut: wrapped,
-          fee: params.fee,
-          recipient: params.toRouter ? router : owner,
-          amountIn: params.amountIn,
-          amountOutMinimum: params.amountOutMinimum,
-          sqrtPriceLimitX96: 0n,
-        },
-      ],
-      account: owner,
-    });
+    if (params.dex === 'pancakeswap') {
+      await client.simulateContract({
+        address: router,
+        abi: pcsSwapRouterAbi,
+        functionName: 'exactInputSingle',
+        args: [
+          {
+            tokenIn: params.tokenIn,
+            tokenOut: wrapped,
+            fee: params.fee,
+            recipient: params.toRouter ? router : owner,
+            deadline: swapDeadline(),
+            amountIn: params.amountIn,
+            amountOutMinimum: params.amountOutMinimum,
+            sqrtPriceLimitX96: 0n,
+          },
+        ],
+        account: owner,
+      });
+    } else {
+      await client.simulateContract({
+        address: router,
+        abi: swapRouter02Abi,
+        functionName: 'exactInputSingle',
+        args: [
+          {
+            tokenIn: params.tokenIn,
+            tokenOut: wrapped,
+            fee: params.fee,
+            recipient: params.toRouter ? router : owner,
+            amountIn: params.amountIn,
+            amountOutMinimum: params.amountOutMinimum,
+            sqrtPriceLimitX96: 0n,
+          },
+        ],
+        account: owner,
+      });
+    }
     return { ok: true };
   } catch (e) {
     const msg = e instanceof Error ? e.message : String(e);
@@ -464,6 +561,7 @@ export async function swapTokenToNative(
   const amt = amountIn != null && amountIn > 0n ? amountIn : bal;
   if (amt <= 0n) throw new Error(`No balance of ${meta.symbol}`);
 
+  // Trading API is Uniswap-only — try first when a UNI route exists / no PCS preference
   const { hasTradingApiKey, swapTokenToNativeViaApi } = await import('./tradingApi.js');
   if (hasTradingApiKey()) {
     try {
@@ -485,12 +583,15 @@ export async function swapTokenToNative(
   return withRetries(
     async (round) => {
       const preview = await previewSwapToNative(chainId, token, amountIn, slippageBps);
-      const router = CHAINS[chainId].swapRouter02;
+      const dex = preview.dex;
+      const { swapRouter: router } = resolveV3Contracts(chainId, dex);
       const wrapped = CHAINS[chainId].wrapped;
       const owner = getHotWalletAddress();
       const wallet = getWalletClient(chainId);
       const client = getPublicClient(chainId);
       const route = preview.route;
+      const isPcs = dex === 'pancakeswap';
+      const deadline = swapDeadline();
 
       await ensureAllowance(chainId, token, router, preview.amountIn);
 
@@ -502,30 +603,71 @@ export async function swapTokenToNative(
 
       let lastErr = '';
       console.log(
-        `[swap] round ${round} route=${preview.routeLabel} amt=${preview.amountIn} minOuts=${minOutLevels.join(',')}`,
+        `[swap] round ${round} dex=${dex} route=${preview.routeLabel} amt=${preview.amountIn} minOuts=${minOutLevels.join(',')}`,
       );
 
       // ── Multi-hop: exactInput(path) + unwrap ──────────────────────────
       if (route.kind === 'multi') {
         for (const minOut of minOutLevels) {
-          const swapData = encodeFunctionData({
-            abi: swapRouter02Abi,
-            functionName: 'exactInput',
-            args: [
-              {
-                path: route.path,
-                recipient: router,
-                amountIn: preview.amountIn,
-                amountOutMinimum: minOut,
-              },
-            ],
-          });
+          const swapData = isPcs
+            ? encodeFunctionData({
+                abi: pcsSwapRouterAbi,
+                functionName: 'exactInput',
+                args: [
+                  {
+                    path: route.path,
+                    recipient: router,
+                    deadline,
+                    amountIn: preview.amountIn,
+                    amountOutMinimum: minOut,
+                  },
+                ],
+              })
+            : encodeFunctionData({
+                abi: swapRouter02Abi,
+                functionName: 'exactInput',
+                args: [
+                  {
+                    path: route.path,
+                    recipient: router,
+                    amountIn: preview.amountIn,
+                    amountOutMinimum: minOut,
+                  },
+                ],
+              });
           const unwrapData = encodeFunctionData({
-            abi: swapRouter02Abi,
+            abi: isPcs ? pcsSwapRouterAbi : swapRouter02Abi,
             functionName: 'unwrapWETH9',
             args: [minOut, owner],
           });
           try {
+            if (isPcs) {
+              await client.simulateContract({
+                address: router,
+                abi: pcsSwapRouterAbi,
+                functionName: 'multicall',
+                args: [[swapData, unwrapData]],
+                account: owner,
+              });
+              const hash = await wallet.writeContract({
+                address: router,
+                abi: pcsSwapRouterAbi,
+                functionName: 'multicall',
+                args: [[swapData, unwrapData]],
+                account: wallet.account!,
+                chain: wallet.chain,
+                gas: 900_000n,
+              });
+              const receipt = await client.waitForTransactionReceipt({ hash });
+              if (receipt.status !== 'success') throw new Error(`Swap tx reverted: ${hash}`);
+              console.log(`[swap] ok multi PCS via ${route.midSymbol} minOut=${minOut} round=${round}`);
+              return {
+                hash,
+                txLink: txUrl(chainId, hash),
+                amountIn: preview.amountIn,
+                symbol: preview.symbol,
+              };
+            }
             await client.simulateContract({
               address: router,
               abi: swapRouter02Abi,
@@ -561,46 +703,102 @@ export async function swapTokenToNative(
         );
       }
 
-      // ── Direct: try all fee tiers ─────────────────────────────────────
-      const pools = await listPoolsToWrapped(chainId, token);
-      if (!pools.length) {
+      // ── Direct: try all fee tiers (prefer route's dex first) ──────────
+      const pools = await listPoolsToWrapped(chainId, token, dex);
+      const allPools =
+        pools.length > 0 ? pools : await listPoolsToWrapped(chainId, token);
+      if (!allPools.length) {
         throw new Error(
           `No liquid v3 pool for ${preview.symbol}→${CHAINS[chainId].wrappedSymbol}`,
         );
       }
 
-      for (const p of pools) {
+      for (const p of allPools) {
+        const pDex = p.dex;
+        const { swapRouter: pRouter } = resolveV3Contracts(chainId, pDex);
+        const pIsPcs = pDex === 'pancakeswap';
+        if (pRouter.toLowerCase() !== router.toLowerCase()) {
+          await ensureAllowance(chainId, token, pRouter, preview.amountIn);
+        }
         for (const minOut of minOutLevels) {
-          const swapData = encodeFunctionData({
-            abi: swapRouter02Abi,
-            functionName: 'exactInputSingle',
-            args: [
-              {
-                tokenIn: token,
-                tokenOut: wrapped,
-                fee: p.fee,
-                recipient: router,
-                amountIn: preview.amountIn,
-                amountOutMinimum: minOut,
-                sqrtPriceLimitX96: 0n,
-              },
-            ],
-          });
+          const swapData = pIsPcs
+            ? encodeFunctionData({
+                abi: pcsSwapRouterAbi,
+                functionName: 'exactInputSingle',
+                args: [
+                  {
+                    tokenIn: token,
+                    tokenOut: wrapped,
+                    fee: p.fee,
+                    recipient: pRouter,
+                    deadline,
+                    amountIn: preview.amountIn,
+                    amountOutMinimum: minOut,
+                    sqrtPriceLimitX96: 0n,
+                  },
+                ],
+              })
+            : encodeFunctionData({
+                abi: swapRouter02Abi,
+                functionName: 'exactInputSingle',
+                args: [
+                  {
+                    tokenIn: token,
+                    tokenOut: wrapped,
+                    fee: p.fee,
+                    recipient: pRouter,
+                    amountIn: preview.amountIn,
+                    amountOutMinimum: minOut,
+                    sqrtPriceLimitX96: 0n,
+                  },
+                ],
+              });
           const unwrapData = encodeFunctionData({
-            abi: swapRouter02Abi,
+            abi: pIsPcs ? pcsSwapRouterAbi : swapRouter02Abi,
             functionName: 'unwrapWETH9',
             args: [minOut, owner],
           });
           try {
+            if (pIsPcs) {
+              await client.simulateContract({
+                address: pRouter,
+                abi: pcsSwapRouterAbi,
+                functionName: 'multicall',
+                args: [[swapData, unwrapData]],
+                account: owner,
+              });
+              const hash = await wallet.writeContract({
+                address: pRouter,
+                abi: pcsSwapRouterAbi,
+                functionName: 'multicall',
+                args: [[swapData, unwrapData]],
+                account: wallet.account!,
+                chain: wallet.chain,
+                gas: 700_000n,
+              });
+              const receipt = await client.waitForTransactionReceipt({ hash });
+              if (receipt.status !== 'success') {
+                throw new Error(`Swap tx reverted: ${hash}`);
+              }
+              console.log(
+                `[swap] ok multicall PCS fee=${p.fee} minOut=${minOut} round=${round}`,
+              );
+              return {
+                hash,
+                txLink: txUrl(chainId, hash),
+                amountIn: preview.amountIn,
+                symbol: preview.symbol,
+              };
+            }
             await client.simulateContract({
-              address: router,
+              address: pRouter,
               abi: swapRouter02Abi,
               functionName: 'multicall',
               args: [[swapData, unwrapData]],
               account: owner,
             });
             const hash = await wallet.writeContract({
-              address: router,
+              address: pRouter,
               abi: swapRouter02Abi,
               functionName: 'multicall',
               args: [[swapData, unwrapData]],
@@ -630,31 +828,56 @@ export async function swapTokenToNative(
               amountIn: preview.amountIn,
               amountOutMinimum: minOut,
               toRouter: false,
+              dex: pDex,
             });
             if (!single.ok) {
               lastErr = single.error;
               continue;
             }
             try {
-              const hash1 = await wallet.writeContract({
-                address: router,
-                abi: swapRouter02Abi,
-                functionName: 'exactInputSingle',
-                args: [
-                  {
-                    tokenIn: token,
-                    tokenOut: wrapped,
-                    fee: p.fee,
-                    recipient: owner,
-                    amountIn: preview.amountIn,
-                    amountOutMinimum: minOut,
-                    sqrtPriceLimitX96: 0n,
-                  },
-                ],
-                account: wallet.account!,
-                chain: wallet.chain,
-                gas: 500_000n,
-              });
+              let hash1: Hash;
+              if (pIsPcs) {
+                hash1 = await wallet.writeContract({
+                  address: pRouter,
+                  abi: pcsSwapRouterAbi,
+                  functionName: 'exactInputSingle',
+                  args: [
+                    {
+                      tokenIn: token,
+                      tokenOut: wrapped,
+                      fee: p.fee,
+                      recipient: owner,
+                      deadline,
+                      amountIn: preview.amountIn,
+                      amountOutMinimum: minOut,
+                      sqrtPriceLimitX96: 0n,
+                    },
+                  ],
+                  account: wallet.account!,
+                  chain: wallet.chain,
+                  gas: 500_000n,
+                });
+              } else {
+                hash1 = await wallet.writeContract({
+                  address: pRouter,
+                  abi: swapRouter02Abi,
+                  functionName: 'exactInputSingle',
+                  args: [
+                    {
+                      tokenIn: token,
+                      tokenOut: wrapped,
+                      fee: p.fee,
+                      recipient: owner,
+                      amountIn: preview.amountIn,
+                      amountOutMinimum: minOut,
+                      sqrtPriceLimitX96: 0n,
+                    },
+                  ],
+                  account: wallet.account!,
+                  chain: wallet.chain,
+                  gas: 500_000n,
+                });
+              }
               const r1 = await client.waitForTransactionReceipt({ hash: hash1 });
               if (r1.status !== 'success') throw new Error(`single swap reverted ${hash1}`);
 
@@ -675,7 +898,7 @@ export async function swapTokenToNative(
                 });
                 await client.waitForTransactionReceipt({ hash: hash2 });
               }
-              console.log(`[swap] ok single fee=${p.fee} minOut=${minOut} round=${round}`);
+              console.log(`[swap] ok single ${pDex} fee=${p.fee} minOut=${minOut} round=${round}`);
               return {
                 hash: hash1,
                 txLink: txUrl(chainId, hash1),
@@ -690,7 +913,7 @@ export async function swapTokenToNative(
       }
 
       throw new Error(
-        `Swap failed round ${round}/${3} after ${pools.length} fee tier(s). ` +
+        `Swap failed round ${round}/${3} after ${allPools.length} fee tier(s). ` +
           `Last: ${lastErr.slice(0, 220)}`,
       );
     },
@@ -705,12 +928,13 @@ export function formatSwapPreview(p: SwapPreview, chainId: SupportedChainId): st
       ? `Est. out ~${formatUnits(p.estimatedOut, 18)} ${CHAINS[chainId].nativeSymbol}\n` +
         `Min out (${slip}% slip) ~${formatUnits(p.amountOutMinimum, 18)} ${CHAINS[chainId].nativeSymbol}\n`
       : `Est. out: n/a (will use open min if needed)\n`;
+  const routerName = p.dex === 'pancakeswap' ? 'PancakeSwap V3 Router' : 'SwapRouter02 (v3)';
   return (
     `Swap ${formatUnits(p.amountIn, p.decimals)} ${p.symbol} → ${CHAINS[chainId].nativeSymbol}\n` +
     `Value ~${formatUsd(p.valueUsd)}\n` +
     `Route: ${p.routeLabel}\n` +
     est +
-    `Router: SwapRouter02 (v3)`
+    `Router: ${routerName}`
   );
 }
 
@@ -720,30 +944,34 @@ export async function findBestPool(
   chainId: SupportedChainId,
   tokenA: Address,
   tokenB: Address,
-): Promise<{ pool: Address; fee: number; liquidity: bigint } | null> {
+  preferredDex?: DexId,
+): Promise<PoolHit | null> {
   const client = getPublicClient(chainId);
-  const factory = CHAINS[chainId].factory;
-  let best: { pool: Address; fee: number; liquidity: bigint } | null = null;
-  for (const fee of FEE_TIERS) {
-    try {
-      const pool = await client.readContract({
-        address: factory,
-        abi: factoryAbi,
-        functionName: 'getPool',
-        args: [tokenA, tokenB, fee],
-      });
-      if (!pool || pool.toLowerCase() === ZERO) continue;
-      const liq = await client.readContract({
-        address: pool as Address,
-        abi: poolAbi,
-        functionName: 'liquidity',
-      });
-      if ((liq as bigint) === 0n) continue;
-      if (!best || (liq as bigint) > best.liquidity) {
-        best = { pool: pool as Address, fee, liquidity: liq as bigint };
+  const dexes = preferredDex ? [preferredDex] : availableV3Dexes(chainId);
+  let best: PoolHit | null = null;
+  for (const dex of dexes) {
+    const { factory } = resolveV3Contracts(chainId, dex);
+    for (const fee of feeTiersForDex(dex)) {
+      try {
+        const pool = await client.readContract({
+          address: factory,
+          abi: factoryAbi,
+          functionName: 'getPool',
+          args: [tokenA, tokenB, fee],
+        });
+        if (!pool || pool.toLowerCase() === ZERO) continue;
+        const liq = await client.readContract({
+          address: pool as Address,
+          abi: poolAbi,
+          functionName: 'liquidity',
+        });
+        if ((liq as bigint) === 0n) continue;
+        if (!best || (liq as bigint) > best.liquidity) {
+          best = { pool: pool as Address, fee, liquidity: liq as bigint, dex };
+        }
+      } catch {
+        /* skip */
       }
-    } catch {
-      /* skip */
     }
   }
   return best;
@@ -754,6 +982,7 @@ export type TokenToTokenRoute =
       kind: 'single';
       fee: number;
       poolAddress: Address;
+      dex: DexId;
     }
   | {
       kind: 'multi';
@@ -764,22 +993,30 @@ export type TokenToTokenRoute =
       poolIn: Address;
       poolOut: Address;
       path: Hex;
+      dex: DexId;
     };
 
 /**
  * Best direct tokenIn→tokenOut v3 pool, else multi-hop via WETH / other stables.
  * Fixes meme→USDG when only meme/WETH exists (e.g. TRASH→WETH→USDG).
+ * Scans Uniswap + PancakeSwap on BSC.
  */
 export async function findRouteTokenToToken(
   chainId: SupportedChainId,
   tokenIn: Address,
   tokenOut: Address,
+  preferredDex?: DexId,
 ): Promise<TokenToTokenRoute | null> {
   if (tokenIn.toLowerCase() === tokenOut.toLowerCase()) return null;
 
-  const direct = await findBestPool(chainId, tokenIn, tokenOut);
+  const direct = await findBestPool(chainId, tokenIn, tokenOut, preferredDex);
   if (direct) {
-    return { kind: 'single', fee: direct.fee, poolAddress: direct.pool };
+    return {
+      kind: 'single',
+      fee: direct.fee,
+      poolAddress: direct.pool,
+      dex: direct.dex,
+    };
   }
 
   const wrapped = CHAINS[chainId].wrapped;
@@ -798,37 +1035,41 @@ export async function findRouteTokenToToken(
         a.toLowerCase() !== tokenOut.toLowerCase(),
     );
 
+  const dexes = preferredDex ? [preferredDex] : availableV3Dexes(chainId);
   let best: TokenToTokenRoute | null = null;
   let bestScore = 0n;
 
-  for (const mid of mids) {
-    const legIn = await findBestPool(chainId, tokenIn, mid);
-    const legOut = await findBestPool(chainId, mid, tokenOut);
-    if (!legIn || !legOut) continue;
-    const score = legIn.liquidity < legOut.liquidity ? legIn.liquidity : legOut.liquidity;
-    if (score > bestScore) {
-      bestScore = score;
-      const midMeta = await getTokenMeta(chainId, mid);
-      const path = encodePacked(
-        ['address', 'uint24', 'address', 'uint24', 'address'],
-        [tokenIn, legIn.fee, mid, legOut.fee, tokenOut],
-      );
-      best = {
-        kind: 'multi',
-        feeIn: legIn.fee,
-        feeOut: legOut.fee,
-        mid,
-        midSymbol: midMeta.symbol,
-        poolIn: legIn.pool,
-        poolOut: legOut.pool,
-        path,
-      };
+  for (const dex of dexes) {
+    for (const mid of mids) {
+      const legIn = await findBestPool(chainId, tokenIn, mid, dex);
+      const legOut = await findBestPool(chainId, mid, tokenOut, dex);
+      if (!legIn || !legOut) continue;
+      const score = legIn.liquidity < legOut.liquidity ? legIn.liquidity : legOut.liquidity;
+      if (score > bestScore) {
+        bestScore = score;
+        const midMeta = await getTokenMeta(chainId, mid);
+        const path = encodePacked(
+          ['address', 'uint24', 'address', 'uint24', 'address'],
+          [tokenIn, legIn.fee, mid, legOut.fee, tokenOut],
+        );
+        best = {
+          kind: 'multi',
+          feeIn: legIn.fee,
+          feeOut: legOut.fee,
+          mid,
+          midSymbol: midMeta.symbol,
+          poolIn: legIn.pool,
+          poolOut: legOut.pool,
+          path,
+          dex,
+        };
+      }
     }
   }
   return best;
 }
 
-/** Local SwapRouter02 exact-in (single or multi-hop v3). */
+/** Local v3 exact-in (Uniswap SwapRouter02 or PancakeSwap V3 router). */
 async function swapExactInLocal(
   chainId: SupportedChainId,
   tokenIn: Address,
@@ -849,7 +1090,10 @@ async function swapExactInLocal(
     );
   }
 
-  const router = CHAINS[chainId].swapRouter02;
+  const dex = route.dex;
+  const { swapRouter: router } = resolveV3Contracts(chainId, dex);
+  const isPcs = dex === 'pancakeswap';
+  const deadline = swapDeadline();
   const owner = getHotWalletAddress();
   const wallet = getWalletClient(chainId);
   const client = getPublicClient(chainId);
@@ -913,6 +1157,47 @@ async function swapExactInLocal(
       for (const minOut of minLevels) {
         try {
           if (route.kind === 'multi') {
+            if (isPcs) {
+              await client.simulateContract({
+                address: router,
+                abi: pcsSwapRouterAbi,
+                functionName: 'exactInput',
+                args: [
+                  {
+                    path: route.path,
+                    recipient: owner,
+                    deadline,
+                    amountIn,
+                    amountOutMinimum: minOut,
+                  },
+                ],
+                account: owner,
+              });
+              const hash = await wallet.writeContract({
+                address: router,
+                abi: pcsSwapRouterAbi,
+                functionName: 'exactInput',
+                args: [
+                  {
+                    path: route.path,
+                    recipient: owner,
+                    deadline,
+                    amountIn,
+                    amountOutMinimum: minOut,
+                  },
+                ],
+                account: wallet.account!,
+                chain: wallet.chain,
+                gas: 700_000n,
+              });
+              const receipt = await client.waitForTransactionReceipt({ hash });
+              if (receipt.status !== 'success') throw new Error(`swap reverted ${hash}`);
+              console.log(
+                `[swapExactIn] PCS multi ${metaIn.symbol}→${route.midSymbol}→${metaOut.symbol} ` +
+                  `min=${minOut} round=${round}`,
+              );
+              return { hash, txLink: txUrl(chainId, hash), amountIn };
+            }
             await client.simulateContract({
               address: router,
               abi: swapRouter02Abi,
@@ -948,6 +1233,53 @@ async function swapExactInLocal(
             console.log(
               `[swapExactIn] multi ${metaIn.symbol}→${route.midSymbol}→${metaOut.symbol} ` +
                 `min=${minOut} round=${round}`,
+            );
+            return { hash, txLink: txUrl(chainId, hash), amountIn };
+          }
+
+          if (isPcs) {
+            await client.simulateContract({
+              address: router,
+              abi: pcsSwapRouterAbi,
+              functionName: 'exactInputSingle',
+              args: [
+                {
+                  tokenIn,
+                  tokenOut,
+                  fee: route.fee,
+                  recipient: owner,
+                  deadline,
+                  amountIn,
+                  amountOutMinimum: minOut,
+                  sqrtPriceLimitX96: 0n,
+                },
+              ],
+              account: owner,
+            });
+            const hash = await wallet.writeContract({
+              address: router,
+              abi: pcsSwapRouterAbi,
+              functionName: 'exactInputSingle',
+              args: [
+                {
+                  tokenIn,
+                  tokenOut,
+                  fee: route.fee,
+                  recipient: owner,
+                  deadline,
+                  amountIn,
+                  amountOutMinimum: minOut,
+                  sqrtPriceLimitX96: 0n,
+                },
+              ],
+              account: wallet.account!,
+              chain: wallet.chain,
+              gas: 450_000n,
+            });
+            const receipt = await client.waitForTransactionReceipt({ hash });
+            if (receipt.status !== 'success') throw new Error(`swap reverted ${hash}`);
+            console.log(
+              `[swapExactIn] PCS ${metaIn.symbol}→${metaOut.symbol} fee=${route.fee} min=${minOut} round=${round}`,
             );
             return { hash, txLink: txUrl(chainId, hash), amountIn };
           }

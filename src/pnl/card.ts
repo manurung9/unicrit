@@ -93,7 +93,12 @@ export async function renderPnlCard(input: PnlCardInput): Promise<Buffer> {
   const { pos, pnl } = input;
   const chainId = pos.chainId as SupportedChainId;
   const brand = chainBrand(chainId);
-  const protocol = (pos.protocol ?? 'v3').toUpperCase();
+  const protocol =
+    pos.protocol === 'v4'
+      ? 'V4'
+      : pos.dex === 'pancakeswap'
+        ? 'PCS'
+        : 'V3';
   const title = cardPairTitle(chainId, pos);
   const profit = pnl.pnlUsd >= 0;
   const accent = profit ? '#3DFFB5' : '#FF6B7A';

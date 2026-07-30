@@ -67,6 +67,13 @@ export function knownSpenders(chainId: SupportedChainId): SpenderInfo[] {
     { address: RELAY_SPENDERS.approvalProxy, label: 'Relay ApprovalProxy' },
     { address: ACROSS_SPENDERS.swapEntry, label: 'Across Swap' },
   ];
+  // PancakeSwap V3 on BSC
+  if (c.pancakeswapV3) {
+    out.push(
+      { address: c.pancakeswapV3.npm, label: 'PCS NPM v3' },
+      { address: c.pancakeswapV3.swapRouter, label: 'PCS SwapRouter' },
+    );
+  }
   let i = 0;
   for (const s of RELAY_SPENDERS.solvers) {
     i += 1;

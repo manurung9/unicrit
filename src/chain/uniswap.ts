@@ -31,3 +31,13 @@ export const {
 } = v4Sdk;
 
 export const { Token, Percent, Ether } = sdkCore;
+
+/**
+ * PancakeSwap V3 medium fee = 2500 (0.25%), tick spacing 50.
+ * Uniswap SDK TICK_SPACINGS only knows Uniswap tiers; without this patch
+ * Pool/Position math fails for PCS 0.25% pools (tickSpacing undefined).
+ * https://developer.pancakeswap.finance/sdks/v3-sdk
+ */
+if (TICK_SPACINGS[2500 as keyof typeof TICK_SPACINGS] == null) {
+  (TICK_SPACINGS as Record<number, number>)[2500] = 50;
+}

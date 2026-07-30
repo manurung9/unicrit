@@ -1,6 +1,6 @@
-# Uniswap v3/v4 LP Telegram Bot
+# Uniswap v3/v4 + PancakeSwap V3 LP Telegram Bot
 
-Telegram bot for **single-sided Uniswap v3 & v4 LP** on **Robinhood Chain (4663)**, **BSC (56)**, and **Base (8453)**.
+Telegram bot for **single-sided Uniswap v3 & v4 LP** on **Robinhood Chain (4663)**, **BSC (56)**, and **Base (8453)** — plus **PancakeSwap V3** on BSC.
 
 Paste a token CA → confirm → mint. Manage positions, close LP, and swap leftover tokens to native.
 
@@ -9,6 +9,7 @@ Paste a token CA → confirm → mint. Manage positions, close LP, and swap left
 | Feature | Description |
 |---------|-------------|
 | **Quick mint** | Paste CA → auto top-TVL **v3 or v4** pool → confirm (uses saved settings) |
+| **PancakeSwap V3 (BSC)** | Auto-merged with Uniswap by TVL · mint / list / claim / close · leftover swaps via PCS router |
 | **v4 pools** | DexScreener discovery · PositionManager mint/burn · StateView reads |
 | **Settings** | Full inline menu: chain, range width, amount %, deposit mode |
 | **Single-sided LP** | Correct Uniswap orientation (token0 above market / token1 below) |
@@ -103,7 +104,9 @@ This bot is **custodial** (hot wallet keys stored locally). Manage multiple wall
 
 ## Config notes
 
-Official Uniswap v3 addresses (factory, NPM, SwapRouter02, WETH) live in `src/config.ts` — these are **public** deployment addresses, not secrets.
+Official Uniswap v3/v4 and PancakeSwap V3 addresses (factory, NPM, routers, WETH/WBNB) live in `src/config.ts` — these are **public** deployment addresses, not secrets.
+
+On **BSC**, pool discovery merges Uniswap + PancakeSwap V3 (sorted by TVL). Labels show `UNI` / `PCS`.
 
 USDG on Robinhood: `0x5fc5360D0400a0Fd4f2af552ADD042D716F1d168` (chain public token list).
 

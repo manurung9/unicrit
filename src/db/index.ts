@@ -1,6 +1,12 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { config, isSupportedChainId, type SupportedChainId } from '../config.js';
+import {
+  config,
+  type DexId,
+  isDexId,
+  isSupportedChainId,
+  type SupportedChainId,
+} from '../config.js';
 
 export type LedgerKind = 'deposit' | 'withdrawal' | 'fee_claim';
 
@@ -63,6 +69,8 @@ type PositionRow = {
   label?: string | null;
   /** uniswap version */
   protocol?: 'v3' | 'v4';
+  /** v3 venue (uniswap default; pancakeswap on BSC) */
+  dex?: DexId;
   /** Experimental TP/SL enrollment for this NFT */
   tp_sl_enabled?: boolean;
   /** Override defaults; null = use prefs */
@@ -252,13 +260,17 @@ export function recordOpenPosition(row: {
   tickLower: number;
   tickUpper: number;
   protocol?: 'v3' | 'v4';
+  dex?: DexId;
 }): void {
   const s = load();
+  const protocol = row.protocol ?? 'v3';
+  const dex: DexId = row.dex ?? 'uniswap';
   const existing = s.positions.find(
     (p) =>
       p.chain_id === row.chainId &&
       p.token_id === row.tokenId &&
-      (p.protocol ?? 'v3') === (row.protocol ?? 'v3'),
+      (p.protocol ?? 'v3') === protocol &&
+      (p.dex ?? 'uniswap') === dex,
   );
   if (existing) {
     existing.status = 'open';
@@ -266,7 +278,8 @@ export function recordOpenPosition(row: {
     existing.pool_address = row.poolAddress;
     existing.tick_lower = row.tickLower;
     existing.tick_upper = row.tickUpper;
-    existing.protocol = row.protocol ?? 'v3';
+    existing.protocol = protocol;
+    existing.dex = dex;
   } else {
     s.positions.push({
       token_id: row.tokenId,
@@ -280,7 +293,8 @@ export function recordOpenPosition(row: {
       status: 'open',
       opened_at: Date.now(),
       closed_at: null,
-      protocol: row.protocol ?? 'v3',
+      protocol,
+      dex,
     });
   }
   persist();
@@ -293,6 +307,21 @@ export function getPositionProtocol(
   const s = load();
   const row = s.positions.find((p) => p.chain_id === chainId && p.token_id === tokenId);
   return row?.protocol === 'v4' ? 'v4' : 'v3';
+}
+
+export function getPositionDex(
+  chainId: SupportedChainId,
+  tokenId: string,
+  protocol: 'v3' | 'v4' = 'v3',
+): DexId {
+  const s = load();
+  const row = s.positions.find(
+    (p) =>
+      p.chain_id === chainId &&
+      p.token_id === tokenId &&
+      (p.protocol ?? 'v3') === protocol,
+  );
+  return isDexId(row?.dex) ? row.dex : 'uniswap';
 }
 
 export function recordLedger(entry: {
@@ -336,6 +365,7 @@ export type PositionTpSl = {
   tokenId: string;
   chainId: number;
   protocol: 'v3' | 'v4';
+  dex: DexId;
   label: string | null;
   status: 'open' | 'closed';
   tpSlEnabled: boolean;
@@ -382,6 +412,7 @@ export function setPositionTpSl(
     tokenId: row.token_id,
     chainId: row.chain_id,
     protocol: row.protocol === 'v4' ? 'v4' : 'v3',
+    dex: isDexId(row.dex) ? row.dex : 'uniswap',
     label: row.label ?? null,
     status: row.status,
     tpSlEnabled: !!row.tp_sl_enabled,
@@ -400,6 +431,7 @@ export function getPositionTpSl(
     tokenId: row.token_id,
     chainId: row.chain_id,
     protocol: row.protocol === 'v4' ? 'v4' : 'v3',
+    dex: isDexId(row.dex) ? row.dex : 'uniswap',
     label: row.label ?? null,
     status: row.status,
     tpSlEnabled: !!row.tp_sl_enabled,
@@ -417,6 +449,7 @@ export function listTpSlEnrolledPositions(): PositionTpSl[] {
       tokenId: p.token_id,
       chainId: p.chain_id,
       protocol: (p.protocol === 'v4' ? 'v4' : 'v3') as 'v3' | 'v4',
+      dex: (isDexId(p.dex) ? p.dex : 'uniswap') as DexId,
       label: p.label ?? null,
       status: p.status,
       tpSlEnabled: true,
@@ -518,6 +551,7 @@ export type TrackedPosition = {
   closedAt: number | null;
   label: string | null;
   protocol: 'v3' | 'v4';
+  dex: DexId;
 };
 
 function mapPositionRow(p: PositionRow): TrackedPosition {
@@ -535,6 +569,7 @@ function mapPositionRow(p: PositionRow): TrackedPosition {
     closedAt: p.closed_at,
     label: p.label ?? null,
     protocol: (p.protocol === 'v4' ? 'v4' : 'v3') as 'v3' | 'v4',
+    dex: isDexId(p.dex) ? p.dex : 'uniswap',
   };
 }
 

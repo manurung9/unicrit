@@ -31,7 +31,38 @@ export function isSupportedChainId(id: number): id is SupportedChainId {
 /** Canonical Permit2 (same on most EVM chains Uniswap deploys to) */
 export const PERMIT2 = '0x000000000022D473030F116dDEE9F6B43aC78BA3' as Address;
 
-/** Official Uniswap v3 + v4 + known tokens per chain */
+/** AMM venue for v3 concentrated-liquidity positions */
+export type DexId = 'uniswap' | 'pancakeswap';
+
+export type V3Contracts = {
+  factory: Address;
+  npm: Address;
+  swapRouter: Address;
+};
+
+/** PancakeSwap V3 fee tiers (medium is 2500 = 0.25%, not Uniswap's 3000) */
+export const PCS_FEE_TIERS = [100, 500, 2500, 10000] as const;
+
+/** Short label for UI (pool picker, /list, PnL) */
+export function dexLabel(dex: DexId | undefined): string {
+  return dex === 'pancakeswap' ? 'PCS' : 'UNI';
+}
+
+/** Callback-safe short code */
+export function dexCode(dex: DexId | undefined): 'uni' | 'pcs' {
+  return dex === 'pancakeswap' ? 'pcs' : 'uni';
+}
+
+export function parseDexCode(code: string | undefined): DexId {
+  if (code === 'pcs' || code === 'pancakeswap') return 'pancakeswap';
+  return 'uniswap';
+}
+
+export function isDexId(v: unknown): v is DexId {
+  return v === 'uniswap' || v === 'pancakeswap';
+}
+
+/** Official Uniswap v3 + v4 + known tokens per chain (+ optional PancakeSwap V3) */
 export const CHAINS = {
   4663: {
     id: 4663 as const,
@@ -55,6 +86,7 @@ export const CHAINS = {
     v4PoolManager: '0x8366a39cc670b4001a1121b8f6a443a643e40951' as Address,
     v4PositionManager: '0x58daec3116aae6d93017baaea7749052e8a04fa7' as Address,
     v4StateView: '0xf3334192d15450cdd385c8b70e03f9a6bd9e673b' as Address,
+    pancakeswapV3: undefined as V3Contracts | undefined,
   },
   56: {
     id: 56 as const,
@@ -78,6 +110,12 @@ export const CHAINS = {
     v4PoolManager: '0x28e2ea090877bf75740558f6bfb36a5ffee9e9df' as Address,
     v4PositionManager: '0x7a4a5c919ae2541aed11041a1aeee68f1287f95b' as Address,
     v4StateView: '0xd13dd3d6e93f276fafc9db9e6bb47c1180aee0c4' as Address,
+    // PancakeSwap V3: https://developer.pancakeswap.finance/contracts/v3/addresses
+    pancakeswapV3: {
+      factory: '0x0BFbCF9fa4f9C56B0F40a671Ad40E0805A091865' as Address,
+      npm: '0x46A15B0b27311cedF172AB29E4f4766fbE7F4364' as Address,
+      swapRouter: '0x1b81D678ffb9C0263b24A97847620C99d213eB14' as Address,
+    } satisfies V3Contracts,
   },
   8453: {
     id: 8453 as const,
@@ -101,15 +139,44 @@ export const CHAINS = {
     v4PoolManager: '0x498581ff718922c3f8e6a244956af099b2652b2b' as Address,
     v4PositionManager: '0x7c5f5a4bbd8fd63184577525326123b519429bdc' as Address,
     v4StateView: '0xa3c0c9b65bad0b08107aa264b0f3db444b867a71' as Address,
+    pancakeswapV3: undefined as V3Contracts | undefined,
   },
 } as const;
 
 export type ProtocolVersion = 'v3' | 'v4';
 
+/** Which v3 venues are available on a chain */
+export function availableV3Dexes(chainId: SupportedChainId): DexId[] {
+  const out: DexId[] = ['uniswap'];
+  if (CHAINS[chainId].pancakeswapV3) out.push('pancakeswap');
+  return out;
+}
+
+/** Resolve factory / NPM / swap router for a v3 venue */
+export function resolveV3Contracts(chainId: SupportedChainId, dex: DexId = 'uniswap'): V3Contracts {
+  const c = CHAINS[chainId];
+  if (dex === 'pancakeswap') {
+    if (!c.pancakeswapV3) {
+      throw new Error(`PancakeSwap V3 not deployed on ${c.name}`);
+    }
+    return c.pancakeswapV3;
+  }
+  return {
+    factory: c.factory,
+    npm: c.npm,
+    swapRouter: c.swapRouter02,
+  };
+}
+
 export const RANGE_PRESETS = [20, 30, 50] as const;
 export type RangePreset = (typeof RANGE_PRESETS)[number];
 
 export const FEE_TIERS = [100, 500, 3000, 10000] as const;
+
+/** Fee tiers to probe for multi-hop routing on a venue */
+export function feeTiersForDex(dex: DexId): readonly number[] {
+  return dex === 'pancakeswap' ? PCS_FEE_TIERS : FEE_TIERS;
+}
 
 type AppConfig = {
   telegramToken: string;

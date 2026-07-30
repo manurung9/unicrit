@@ -84,6 +84,7 @@ async function measurePnl(
   chainId: SupportedChainId,
   tokenId: string,
   protocol: 'v3' | 'v4',
+  dex: import('../config.js').DexId = 'uniswap',
 ): Promise<{ pnlPct: number | null; pnlUsd: number; label: string } | null> {
   try {
     let live = null as Awaited<ReturnType<typeof getPosition>>;
@@ -91,7 +92,7 @@ async function measurePnl(
       const { getV4Position } = await import('../chain/v4.js');
       live = await getV4Position(chainId, BigInt(tokenId));
     } else {
-      live = await getPosition(chainId, BigInt(tokenId));
+      live = await getPosition(chainId, BigInt(tokenId), dex);
     }
     if (!live) return null;
     // Price-correct via format path
@@ -136,7 +137,12 @@ async function executeClose(
         `${kind.toUpperCase()} · PnL ${pnlPct >= 0 ? '+' : ''}${pnlPct.toFixed(2)}% (${formatUsd(pnlUsd)})`,
     );
 
-    const result = await closePosition(chainId, BigInt(p.tokenId), p.protocol);
+    const result = await closePosition(
+      chainId,
+      BigInt(p.tokenId),
+      p.protocol,
+      p.dex ?? 'uniswap',
+    );
     recordLedger({
       chainId,
       tokenId: p.tokenId,
@@ -210,7 +216,7 @@ async function tick(bot: Bot): Promise<void> {
         if (closing.has(key)) continue;
 
         const { tp, sl } = resolveLevels(p);
-        const m = await measurePnl(chainId, p.tokenId, p.protocol);
+        const m = await measurePnl(chainId, p.tokenId, p.protocol, p.dex ?? 'uniswap');
         if (!m) {
           // Position gone — unenroll
           setPositionTpSl(chainId, p.tokenId, { enabled: false });
@@ -299,7 +305,7 @@ async function recheckAndMaybeClose(
   }
 
   const chainId = p.chainId as SupportedChainId;
-  const m = await measurePnl(chainId, p.tokenId, p.protocol);
+  const m = await measurePnl(chainId, p.tokenId, p.protocol, p.dex ?? 'uniswap');
   if (!m) {
     pending.delete(key);
     setPositionTpSl(chainId, p.tokenId, { enabled: false });

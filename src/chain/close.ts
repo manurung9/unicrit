@@ -1,5 +1,10 @@
 import { encodeFunctionData, type Address, type Hash } from 'viem';
-import { CHAINS, type SupportedChainId, txUrl } from '../config.js';
+import {
+  type DexId,
+  resolveV3Contracts,
+  type SupportedChainId,
+  txUrl,
+} from '../config.js';
 import { npmAbi } from './abis.js';
 import { getHotWalletAddress, getPublicClient, getWalletClient } from './clients.js';
 import { getPosition } from './positions.js';
@@ -20,6 +25,7 @@ export type CloseResult = {
   token1: Address;
   symbol0: string;
   symbol1: string;
+  dex?: DexId;
 };
 
 const MAX_UINT128 = (1n << 128n) - 1n;
@@ -35,6 +41,7 @@ export async function closePosition(
   chainId: SupportedChainId,
   tokenId: bigint,
   protocol: 'v3' | 'v4' = 'v3',
+  dex: DexId = 'uniswap',
 ): Promise<CloseResult> {
   if (protocol === 'v4') {
     const { closeV4Position } = await import('./v4.js');
@@ -53,14 +60,15 @@ export async function closePosition(
       token1: r.token1,
       symbol0: r.symbol0,
       symbol1: r.symbol1,
+      dex: 'uniswap',
     };
   }
 
   // Re-read live position (liquidity can change; stale liq is a common close fail — not slippage)
-  const pos = await getPosition(chainId, tokenId);
-  if (!pos) throw new Error(`Position #${tokenId} not found or already empty`);
+  const pos = await getPosition(chainId, tokenId, dex);
+  if (!pos) throw new Error(`Position #${tokenId} not found or already empty (${dex})`);
 
-  const npm = CHAINS[chainId].npm;
+  const { npm } = resolveV3Contracts(chainId, dex);
   const recipient = getHotWalletAddress();
   const deadline = BigInt(Math.floor(Date.now() / 1000) + 1800);
   const client = getPublicClient(chainId);
@@ -292,11 +300,13 @@ export async function closePosition(
     token1: pos.token1,
     symbol0: pos.symbol0,
     symbol1: pos.symbol1,
+    dex,
   };
 }
 
 export type ClaimFeesResult = {
   protocol: 'v3' | 'v4';
+  dex?: DexId;
   hash: Hash;
   tokenId: bigint;
   feesUsd: number;
@@ -315,12 +325,14 @@ export async function claimFees(
   chainId: SupportedChainId,
   tokenId: bigint,
   protocol: 'v3' | 'v4' = 'v3',
+  dex: DexId = 'uniswap',
 ): Promise<ClaimFeesResult> {
   if (protocol === 'v4') {
     const { claimV4Fees } = await import('./v4.js');
     const r = await claimV4Fees(chainId, tokenId);
     return {
       protocol: 'v4',
+      dex: 'uniswap',
       hash: r.hash,
       tokenId: r.tokenId,
       feesUsd: r.feesUsd,
@@ -332,13 +344,13 @@ export async function claimFees(
     };
   }
 
-  const pos = await getPosition(chainId, tokenId);
-  if (!pos) throw new Error(`Position #${tokenId} not found or empty`);
+  const pos = await getPosition(chainId, tokenId, dex);
+  if (!pos) throw new Error(`Position #${tokenId} not found or empty (${dex})`);
   if (pos.tokensOwed0 === 0n && pos.tokensOwed1 === 0n) {
     throw new Error(`No unclaimed fees on #${tokenId}`);
   }
 
-  const npm = CHAINS[chainId].npm;
+  const { npm } = resolveV3Contracts(chainId, dex);
   const recipient = getHotWalletAddress();
   const client = getPublicClient(chainId);
   const wallet = getWalletClient(chainId);
@@ -367,6 +379,7 @@ export async function claimFees(
 
   return {
     protocol: 'v3',
+    dex,
     hash,
     tokenId,
     feesUsd: pos.unclaimedFeesUsd,

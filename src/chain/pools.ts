@@ -1,8 +1,19 @@
 import type { Address, Hex } from 'viem';
-import { CHAINS, type ProtocolVersion, type SupportedChainId } from '../config.js';
+import {
+  CHAINS,
+  dexLabel,
+  type DexId,
+  type ProtocolVersion,
+  resolveV3Contracts,
+  type SupportedChainId,
+} from '../config.js';
 import { factoryAbi, poolAbi } from './abis.js';
 import { getPublicClient } from './clients.js';
-import { fetchUniswapV3PoolsForToken, type DexPair } from '../price/dexscreener.js';
+import {
+  fetchV3PoolsForToken,
+  pairDexId,
+  type DexPair,
+} from '../price/dexscreener.js';
 import { getTokenMeta, type TokenMeta } from './tokens.js';
 import { listV4PoolsForToken, type ListedV4Pool, type V4PoolKey } from './v4.js';
 
@@ -27,6 +38,8 @@ export type PoolInfo = {
 
 export type ListedPool = {
   protocol: ProtocolVersion;
+  /** Venue for v3 (uniswap default); v4 is always uniswap */
+  dex?: DexId;
   pair: DexPair;
   /** v3: pool contract address; v4: poolId (bytes32 hex) */
   poolAddress: string;
@@ -94,12 +107,14 @@ async function listV3PoolsForToken(
   chainId: SupportedChainId,
   tokenCa: Address,
 ): Promise<ListedPool[]> {
-  const pairs = await fetchUniswapV3PoolsForToken(chainId, tokenCa);
+  // BSC: Uniswap + PancakeSwap; other chains: Uniswap only
+  const pairs = await fetchV3PoolsForToken(chainId, tokenCa);
   const client = getPublicClient(chainId);
   const out: ListedPool[] = [];
 
   for (const pair of pairs) {
     const poolAddress = pair.pairAddress as Address;
+    const dex: DexId = pairDexId(pair) ?? 'uniswap';
     try {
       const [token0, token1, fee] = await Promise.all([
         client.readContract({ address: poolAddress, abi: poolAbi, functionName: 'token0' }),
@@ -115,7 +130,6 @@ async function listV3PoolsForToken(
       const otherIs0 = t0 !== ca;
       const otherAddress = (otherIs0 ? token0 : token1) as Address;
 
-      let sym = otherAddress;
       let symbol = '?';
       if (pair.baseToken.address.toLowerCase() === otherAddress.toLowerCase()) {
         symbol = pair.baseToken.symbol;
@@ -124,13 +138,14 @@ async function listV3PoolsForToken(
       } else {
         symbol = otherIs0 ? pair.baseToken.symbol : pair.quoteToken.symbol;
       }
-      void sym;
 
       const feeNum = Number(fee);
       const tvlUsd = pair.liquidity?.usd ?? 0;
       const feeLabel = feeNum ? `${(feeNum / 10000).toFixed(2)}%` : '?';
+      const venue = dexLabel(dex);
       out.push({
         protocol: 'v3',
+        dex,
         pair,
         poolAddress,
         fee: feeNum,
@@ -139,7 +154,7 @@ async function listV3PoolsForToken(
         token1: token1 as Address,
         otherSymbol: symbol,
         otherAddress,
-        label: `v3 · ${symbol} · fee ${feeLabel} · TVL $${tvlUsd.toFixed(0)}`,
+        label: `${venue} v3 · ${symbol} · fee ${feeLabel} · TVL $${tvlUsd.toFixed(0)}`,
       });
     } catch {
       // skip non-v3 or broken
@@ -148,7 +163,8 @@ async function listV3PoolsForToken(
 
   const seen = new Set<string>();
   const unique = out.filter((p) => {
-    const k = p.poolAddress.toLowerCase();
+    // Same pool address is unique; also key by dex in case of weird collisions
+    const k = `${p.dex ?? 'uniswap'}:${p.poolAddress.toLowerCase()}`;
     if (seen.has(k)) return false;
     seen.add(k);
     return true;
@@ -196,10 +212,12 @@ export async function resolvePoolFromFactory(
   tokenA: Address,
   tokenB: Address,
   fee: number,
+  dex: DexId = 'uniswap',
 ): Promise<Address | null> {
   const client = getPublicClient(chainId);
+  const { factory } = resolveV3Contracts(chainId, dex);
   const pool = await client.readContract({
-    address: CHAINS[chainId].factory,
+    address: factory,
     abi: factoryAbi,
     functionName: 'getPool',
     args: [tokenA, tokenB, fee],

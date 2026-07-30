@@ -186,7 +186,12 @@ export function uniswapPositionUrl(
   chainId: SupportedChainId,
   tokenId: string | bigint,
   protocol: 'v3' | 'v4' = 'v3',
+  dex: import('../config.js').DexId = 'uniswap',
 ): string {
+  if (dex === 'pancakeswap' && protocol === 'v3') {
+    // Official PCS liquidity page for the position NFT
+    return `https://pancakeswap.finance/liquidity/${tokenId.toString()}?chain=bsc`;
+  }
   // Uniswap app path slugs differ from DexScreener for some chains
   const appSlug =
     chainId === 56 ? 'bnb' : chainId === 8453 ? 'base' : CHAINS[chainId].dexscreenerSlug;
@@ -202,10 +207,20 @@ export function formatAge(openedAtMs: number | null | undefined): string {
   return `${(h / 24).toFixed(1)}d`;
 }
 
-/** ETH-style value: E 0.0123 */
-export function formatEthVal(ethAmount: number): string {
-  if (!Number.isFinite(ethAmount) || ethAmount === 0) return 'E 0.0000';
-  if (Math.abs(ethAmount) >= 1) return `E ${ethAmount.toFixed(4)}`;
-  if (Math.abs(ethAmount) >= 0.0001) return `E ${ethAmount.toFixed(4)}`;
-  return `E ${ethAmount.toFixed(6)}`;
+/**
+ * Compact native-denominated value prefix:
+ * - ETH chains → `E 0.0123`
+ * - BSC (BNB) → `B 0.0123`
+ */
+export function nativeValPrefix(chainId?: SupportedChainId | number): 'E' | 'B' {
+  return chainId === 56 ? 'B' : 'E';
+}
+
+/** Native-style value: E 0.0123 (ETH) or B 0.0123 (BNB on BSC) */
+export function formatEthVal(amount: number, chainId?: SupportedChainId | number): string {
+  const unit = nativeValPrefix(chainId);
+  if (!Number.isFinite(amount) || amount === 0) return `${unit} 0.0000`;
+  if (Math.abs(amount) >= 1) return `${unit} ${amount.toFixed(4)}`;
+  if (Math.abs(amount) >= 0.0001) return `${unit} ${amount.toFixed(4)}`;
+  return `${unit} ${amount.toFixed(6)}`;
 }
