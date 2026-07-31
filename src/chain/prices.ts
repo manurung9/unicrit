@@ -359,31 +359,54 @@ export function evaluatePriceMismatch(params: {
     }
   }
 
-  // Range mid/edges far from market (e.g. range 0.1–0.2 vs market 0.001)
+  // Single-sided stable only: range must sit BELOW DexScreener market.
+  // 1) min (rangeLow) >> market → entire band ABOVE market → instant fill / arb risk
+  // 2) max (rangeHigh) far below market → entry too distant (optional distance guard)
+  // Never use geometric mid (far edge false-alarms on wide %).
   if (marketPrice != null && marketPrice > 0 && rangeLow > 0 && rangeHigh > 0) {
-    const mid = Math.sqrt(rangeLow * rangeHigh); // geometric mid
-    const rMid = ratioOf(mid, marketPrice);
-    // Entire band clear of market by threshold
-    const entirelyAbove = rangeLow > marketPrice * threshold;
-    const entirelyBelow = rangeHigh < marketPrice / threshold;
-    if (rMid > worst) worst = rMid;
-    if (entirelyAbove || entirelyBelow || rMid >= threshold) {
-      mismatch = true;
-      if (!lines.some((l) => l.includes('Pool tick') || l.includes('Range'))) {
+    const minP = rangeLow;
+    const maxP = rangeHigh;
+
+    // Arb: min above market (range wholly above real price)
+    if (minP > marketPrice) {
+      const rMin = ratioOf(minP, marketPrice);
+      if (rMin > worst) worst = rMin;
+      // Any min > market is wrong for buy-dip; hard-warn if ≥ threshold, still warn if smaller
+      if (rMin >= threshold || minP > marketPrice) {
+        mismatch = true;
         lines.push(
-          `⚠️ Range ${pctOff(rMid)} off DexScreener market (~${rMid.toFixed(2)}×)`,
+          `⚠️ Range MIN is ABOVE DexScreener — arb / wrong side (~${rMin.toFixed(2)}×)`,
+        );
+        lines.push(
+          `  Range min: ${formatSubscriptPrice(minP)} ${unitLabel}`,
+        );
+        lines.push(
+          `  Market:    ${formatSubscriptPrice(marketPrice)} ${unitLabel}`,
+        );
+        lines.push(
+          `  Pool tick may be juiced; real market already below your band → you get filled bad.`,
         );
       }
-      lines.push(
-        `  Range:  ${formatSubscriptPrice(rangeLow)}–${formatSubscriptPrice(rangeHigh)} ${unitLabel}`,
-      );
-      lines.push(
-        `  Market: ${formatSubscriptPrice(marketPrice)} ${unitLabel}`,
-      );
-      if (entirelyAbove) {
-        lines.push(`  Range is ABOVE market — needs a big pump to fill; bad for single-sided.`);
-      } else if (entirelyBelow) {
-        lines.push(`  Range is BELOW market — needs a big dump to fill; bad for single-sided.`);
+    } else if (maxP > 0 && maxP < marketPrice) {
+      // Healthy side (max below market): only flag if near edge is too far from market
+      const rMax = ratioOf(maxP, marketPrice);
+      if (rMax > worst) worst = rMax;
+      if (rMax >= threshold) {
+        mismatch = true;
+        if (!lines.some((l) => l.startsWith('⚠️'))) {
+          lines.push(
+            `⚠️ Range max ${pctOff(rMax)} below DexScreener (~${rMax.toFixed(2)}×)`,
+          );
+        }
+        lines.push(
+          `  Range max: ${formatSubscriptPrice(maxP)} ${unitLabel}`,
+        );
+        lines.push(
+          `  Market:    ${formatSubscriptPrice(marketPrice)} ${unitLabel}`,
+        );
+        lines.push(
+          `  Needs a deep dump to fill — check pool vs market.`,
+        );
       }
     }
   }
