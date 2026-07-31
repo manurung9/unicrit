@@ -27,8 +27,18 @@ import {
   getEffectiveDepositBalance,
   type WrapResult,
 } from './wrap.js';
-import { formatCompactRange, formatSpotPrice } from './prices.js';
+import {
+  evaluatePriceMismatch,
+  formatCompactRange,
+  formatSpotPrice,
+  formatSubscriptPrice,
+  orientedPriceAtTick,
+  resolvePriceOrientation,
+  type MintPreviewResult,
+} from './prices.js';
 import { getTokenPriceUsd, formatUsd } from '../price/dexscreener.js';
+
+export type { MintPreviewResult };
 
 export type MintParams = {
   chainId: SupportedChainId;
@@ -523,7 +533,39 @@ export async function mintSingleSided(params: MintParamsWithProtocol): Promise<M
 }
 
 /**
- * Confirmation detail for mint: value deposited, range, current price.
+ * DexScreener market price in the same oriented units as the pool display
+ * (quote per 1 base, e.g. USDG per meme).
+ */
+async function marketPriceOriented(params: {
+  chainId: SupportedChainId;
+  token0: Address;
+  token1: Address;
+  symbol0: string;
+  symbol1: string;
+}): Promise<{ marketPrice: number | null; orientation: ReturnType<typeof resolvePriceOrientation> }> {
+  const orientation = resolvePriceOrientation({
+    symbol0: params.symbol0,
+    symbol1: params.symbol1,
+  });
+  // base = meme/alt, quote = stable/native in orientation
+  const baseIs0 =
+    params.symbol0.toUpperCase() === orientation.baseSymbol.toUpperCase();
+  const baseAddr = baseIs0 ? params.token0 : params.token1;
+  const quoteAddr = baseIs0 ? params.token1 : params.token0;
+
+  const [baseUsd, quoteUsd] = await Promise.all([
+    getTokenPriceUsd(params.chainId, baseAddr),
+    getTokenPriceUsd(params.chainId, quoteAddr),
+  ]);
+  if (baseUsd == null || baseUsd <= 0 || quoteUsd == null || quoteUsd <= 0) {
+    return { marketPrice: null, orientation };
+  }
+  // quote units per 1 base
+  return { marketPrice: baseUsd / quoteUsd, orientation };
+}
+
+/**
+ * Confirmation detail for mint: value deposited, range, pool now, DexScreener market.
  */
 export async function describeMintPreview(params: {
   chainId: SupportedChainId;
@@ -537,7 +579,7 @@ export async function describeMintPreview(params: {
   protocol?: 'v3' | 'v4';
   poolKey?: import('./v4.js').V4PoolKey;
   poolId?: import('viem').Hex;
-}): Promise<string> {
+}): Promise<MintPreviewResult> {
   if (params.protocol === 'v4' && params.poolKey && params.poolId) {
     const { describeV4MintPreview } = await import('./v4.js');
     return describeV4MintPreview({
@@ -580,7 +622,7 @@ export async function describeMintPreview(params: {
     edgeBufferPercent: params.edgeBufferPercent ?? 0,
   });
 
-  const range = formatCompactRange({
+  const tickParams = {
     chainId: params.chainId,
     token0: pool.token0.address,
     token1: pool.token1.address,
@@ -588,34 +630,69 @@ export async function describeMintPreview(params: {
     decimals1: pool.token1.decimals,
     symbol0: pool.token0.symbol,
     symbol1: pool.token1.symbol,
+  };
+
+  const range = formatCompactRange({
+    ...tickParams,
     tickLower,
     tickUpper,
     currentTick: pool.tick,
   });
 
   const currentPriceStr = formatSpotPrice({
-    chainId: params.chainId,
-    token0: pool.token0.address,
-    token1: pool.token1.address,
-    decimals0: pool.token0.decimals,
-    decimals1: pool.token1.decimals,
-    symbol0: pool.token0.symbol,
-    symbol1: pool.token1.symbol,
+    ...tickParams,
     tick: pool.tick,
   });
 
-  const sideNote = side === 'above' ? 'range ABOVE market' : 'range BELOW market';
+  const orientation = resolvePriceOrientation(tickParams);
+  const poolSpot = orientedPriceAtTick({ ...tickParams, tick: pool.tick, orientation });
+  const loO = orientedPriceAtTick({ ...tickParams, tick: tickLower, orientation });
+  const hiO = orientedPriceAtTick({ ...tickParams, tick: tickUpper, orientation });
+  const rangeLow = Math.min(loO.value, hiO.value);
+  const rangeHigh = Math.max(loO.value, hiO.value);
+
+  const { marketPrice } = await marketPriceOriented({
+    chainId: params.chainId,
+    token0: pool.token0.address,
+    token1: pool.token1.address,
+    symbol0: pool.token0.symbol,
+    symbol1: pool.token1.symbol,
+  });
+
+  const mismatch = evaluatePriceMismatch({
+    poolPrice: poolSpot.value,
+    marketPrice,
+    rangeLow,
+    rangeHigh,
+    unitLabel: orientation.unitLabel,
+  });
+
+  const sideNote = side === 'above' ? 'range ABOVE pool tick' : 'range BELOW pool tick';
   const wrapNote =
     eff.isWrapped && amount > eff.erc20
       ? `\nAuto-wrap: ${formatUnits(amount - eff.erc20, 18)} native → ${depMeta.symbol}`
       : '';
 
-  return (
+  const marketLine =
+    marketPrice != null && marketPrice > 0
+      ? `Market (DexScreener): ${formatSubscriptPrice(marketPrice)} ${orientation.unitLabel}\n`
+      : `Market (DexScreener): n/a\n`;
+
+  const warnBlock = mismatch.mismatch ? `\n${mismatch.lines.join('\n')}\n` : '';
+
+  const text =
     `Value deposited: ${formatUnits(amount, depMeta.decimals)} ${depMeta.symbol}` +
     ` (${sizeLabel} · ${formatUsd(valueUsd)})\n` +
     `Range: ${range}\n` +
-    `Current price: ${currentPriceStr}\n` +
+    `Pool now (on-chain tick): ${currentPriceStr}\n` +
+    marketLine +
     `Pool: ${pool.token0.symbol}/${pool.token1.symbol} ${(pool.fee / 10000).toFixed(2)}% · ${sideNote}` +
-    wrapNote
-  );
+    wrapNote +
+    warnBlock;
+
+  return {
+    text,
+    priceMismatch: mismatch.mismatch,
+    mismatch,
+  };
 }

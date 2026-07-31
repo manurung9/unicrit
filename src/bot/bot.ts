@@ -86,10 +86,17 @@ import { renderPnlCard } from '../pnl/card.js';
 import type { Address } from 'viem';
 
 /** Confirm-mint keyboard: refresh recomputes range + spot from live pool tick. */
-function mintConfirmKeyboard(opts?: { extras?: boolean }): InlineKeyboard {
+function mintConfirmKeyboard(opts?: {
+  extras?: boolean;
+  /** Show mismatch-aware primary button */
+  priceMismatch?: boolean;
+}): InlineKeyboard {
   const extras = opts?.extras !== false;
+  const primary = opts?.priceMismatch
+    ? { label: '⚠️ Review price risk', cb: 'mint:confirm' }
+    : { label: '✅ Confirm mint', cb: 'mint:confirm' };
   const kb = new InlineKeyboard()
-    .text('✅ Confirm mint', 'mint:confirm')
+    .text(primary.label, primary.cb)
     .text('🔄 Refresh', 'mint:refresh')
     .row()
     .text('❌ Cancel', 'mint:cancel');
@@ -99,8 +106,19 @@ function mintConfirmKeyboard(opts?: { extras?: boolean }): InlineKeyboard {
   return kb;
 }
 
-/** Live mint preview text (range + current price) for confirm / refresh. */
-async function buildMintConfirmMessage(s: UserSession): Promise<string> {
+/** Second-step keyboard when pool/range ≠ DexScreener market */
+function mintMismatchKeyboard(): InlineKeyboard {
+  return new InlineKeyboard()
+    .text('⚠️ Confirm anyway — mint', 'mint:confirm:force')
+    .row()
+    .text('🔄 Refresh prices', 'mint:refresh')
+    .text('❌ Cancel', 'mint:cancel');
+}
+
+/** Live mint preview text (range + pool now + DexScreener market) for confirm / refresh. */
+async function buildMintConfirmMessage(
+  s: UserSession,
+): Promise<{ text: string; priceMismatch: boolean }> {
   if (!s.chainId || !s.selectedPool || !s.depositToken) {
     throw new Error('Session incomplete — pick pool and deposit asset again');
   }
@@ -117,6 +135,7 @@ async function buildMintConfirmMessage(s: UserSession): Promise<string> {
     poolKey: pool.poolKey,
     poolId: pool.poolId,
   });
+  s.mintPriceMismatch = preview.priceMismatch;
   const ver =
     pool.protocol === 'v4'
       ? 'v4'
@@ -129,13 +148,14 @@ async function buildMintConfirmMessage(s: UserSession): Promise<string> {
       : `$${pool.tvlUsd.toFixed(0)}`;
   const dep = s.depositSymbol ?? 'token';
   const now = new Date().toISOString().slice(11, 19); // HH:MM:SS UTC
-  return (
+  const text =
     `Confirm mint · ${CHAINS[s.chainId].name} · ${ver}\n` +
-      `${pool.otherSymbol} · fee ${((pool.fee ?? 0) / 10000).toFixed(2)}% · TVL ${tvl}\n` +
-      `width ${s.widthPercent}% · size ${formatSizePref(s)} · ${dep}\n\n` +
-      `${preview}\n\n` +
-      `⏱ Live @ ${now} UTC — tap Refresh if price moved`
-  );
+    `${pool.otherSymbol} · fee ${((pool.fee ?? 0) / 10000).toFixed(2)}% · TVL ${tvl}\n` +
+    `width ${s.widthPercent}% · size ${formatSizePref(s)} · ${dep}\n\n` +
+    `${preview.text}\n\n` +
+    `⏱ Live @ ${now} UTC — tap Refresh if price moved\n` +
+    `_Pool now = on-chain tick · Market = DexScreener_`;
+  return { text, priceMismatch: preview.priceMismatch };
 }
 
 async function withTimeout<T>(p: Promise<T>, ms: number, label: string): Promise<T> {
@@ -1355,9 +1375,12 @@ export function createBot(): Bot {
       s.depositSymbol = dep.symbol;
       s.depositUserPicked = false;
       s.step = 'confirm_mint';
-      let text = await buildMintConfirmMessage(s);
+      const built = await buildMintConfirmMessage(s);
+      let text = built.text;
       if (dep.note) text = `${text}\n\nℹ️ ${dep.note}`;
-      await ctx.editMessageText(text, { reply_markup: mintConfirmKeyboard() });
+      await ctx.editMessageText(text, {
+        reply_markup: mintConfirmKeyboard({ priceMismatch: built.priceMismatch }),
+      });
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
       // Offer manual pick if auto-resolve failed
@@ -1436,8 +1459,10 @@ export function createBot(): Bot {
     if (s.depositToken) {
       try {
         s.step = 'confirm_mint';
-        const text = await buildMintConfirmMessage(s);
-        await ctx.editMessageText(text, { reply_markup: mintConfirmKeyboard() });
+        const built = await buildMintConfirmMessage(s);
+        await ctx.editMessageText(built.text, {
+          reply_markup: mintConfirmKeyboard({ priceMismatch: built.priceMismatch }),
+        });
       } catch (e) {
         const msg = e instanceof Error ? e.message : String(e);
         await ctx.editMessageText(`Preview failed: ${msg.slice(0, 300)}`);
@@ -1512,6 +1537,42 @@ export function createBot(): Bot {
       await ctx.answerCallbackQuery({ text: 'Session expired — paste CA again' });
       return;
     }
+
+    // Re-check live mismatch before mint (pool tick can move)
+    try {
+      const built = await buildMintConfirmMessage(s);
+      if (built.priceMismatch) {
+        await ctx.answerCallbackQuery({ text: 'Price mismatch — confirm risk' });
+        await ctx.editMessageText(
+          built.text +
+            `\n\n⚠️ **Second confirmation required**\n` +
+            `Pool now is the **on-chain tick**, not DexScreener.\n` +
+            `Only proceed if you accept a possibly off-market range.`,
+          { reply_markup: mintMismatchKeyboard(), parse_mode: 'Markdown' },
+        );
+        return;
+      }
+    } catch (e) {
+      // If re-preview fails, still allow force path via mint attempt
+      console.warn('[mint:confirm recheck]', e instanceof Error ? e.message : e);
+    }
+
+    await executeMintFromConfirm(ctx, s);
+  });
+
+  /** User accepted pool/market mismatch — mint anyway */
+  bot.callbackQuery('mint:confirm:force', async (ctx) => {
+    if (!(await requireAuth(ctx))) return;
+    const s = getSession(ctx.from!.id);
+    if (!s.selectedPool || !s.depositToken) {
+      await ctx.answerCallbackQuery({ text: 'Session expired — paste CA again' });
+      return;
+    }
+    await executeMintFromConfirm(ctx, s);
+  });
+
+  async function executeMintFromConfirm(ctx: Context, s: UserSession): Promise<void> {
+    if (!s.selectedPool || !s.depositToken) return;
     await ctx.answerCallbackQuery({ text: 'Minting…' });
     await ctx.editMessageText(
       '⏳ Minting position…\n_(wrap / ETH→stable auto if enabled)_',
@@ -1696,7 +1757,7 @@ export function createBot(): Bot {
         prepLines.length > 0 ? `\n\nPrep:\n${prepLines.join('\n').slice(0, 300)}` : '';
       await ctx.reply(`Mint failed:\n${msg.slice(0, 450)}${prepHint}`);
     }
-  });
+  }
 
   bot.callbackQuery('mint:refresh', async (ctx) => {
     if (!(await requireAuth(ctx))) return;
@@ -1709,9 +1770,11 @@ export function createBot(): Bot {
     await ctx.answerCallbackQuery({ text: 'Refreshing price & range…' });
     try {
       s.step = 'confirm_mint';
-      const text = await buildMintConfirmMessage(s);
+      const built = await buildMintConfirmMessage(s);
       try {
-        await ctx.editMessageText(text, { reply_markup: mintConfirmKeyboard() });
+        await ctx.editMessageText(built.text, {
+          reply_markup: mintConfirmKeyboard({ priceMismatch: built.priceMismatch }),
+        });
       } catch (editErr) {
         const em = editErr instanceof Error ? editErr.message : String(editErr);
         // Same content (price unchanged within the second) — ignore
@@ -1722,7 +1785,7 @@ export function createBot(): Bot {
       try {
         await ctx.editMessageText(
           `Refresh failed:\n${msg.slice(0, 400)}\n\nTap Refresh again or Cancel.`,
-          { reply_markup: mintConfirmKeyboard() },
+          { reply_markup: mintConfirmKeyboard({ priceMismatch: s.mintPriceMismatch }) },
         );
       } catch {
         await ctx.reply(`Refresh failed:\n${msg.slice(0, 400)}`);
@@ -3002,8 +3065,10 @@ export function createBot(): Bot {
       setUserPrefs(ctx.from!.id, { sizeMode: 'percent', balancePercent: pct });
       s.step = 'confirm_mint';
       try {
-        const text = await buildMintConfirmMessage(s);
-        await ctx.reply(text, { reply_markup: mintConfirmKeyboard() });
+        const built = await buildMintConfirmMessage(s);
+        await ctx.reply(built.text, {
+          reply_markup: mintConfirmKeyboard({ priceMismatch: built.priceMismatch }),
+        });
       } catch (e) {
         const msg = e instanceof Error ? e.message : String(e);
         await ctx.reply(`Preview failed: ${msg}`);

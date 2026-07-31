@@ -49,6 +49,11 @@ export type UserSession = {
   selectedPool?: ListedPool;
   depositToken?: Address;
   depositSymbol?: string;
+  /**
+   * Mint confirm: pool/range far from DexScreener market.
+   * First ✅ shows risk confirm; second (mint:confirm:force) actually mints.
+   */
+  mintPriceMismatch?: boolean;
   /** true when user tapped Asset… (keep choice); false for Dep Auto re-pick */
   depositUserPicked?: boolean;
   closeTokenIds?: string[];

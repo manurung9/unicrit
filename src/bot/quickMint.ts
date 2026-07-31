@@ -449,6 +449,7 @@ export async function buildQuickMintConfirm(
   pool: ListedPool;
   depositToken: Address;
   depositSymbol: string;
+  priceMismatch: boolean;
 }> {
   if (!s.chainId) throw new Error('No chain set — /settings or /chain first');
 
@@ -476,6 +477,7 @@ export async function buildQuickMintConfirm(
     poolKey: pool.poolKey,
     poolId: pool.poolId,
   });
+  s.mintPriceMismatch = detail.priceMismatch;
 
   const tvl =
     pool.tvlUsd >= 1000
@@ -492,12 +494,14 @@ export async function buildQuickMintConfirm(
     `Confirm mint · ${CHAINS[s.chainId].name} · ${ver}\n` +
     `${pool.otherSymbol} · fee ${((pool.fee ?? 0) / 10000).toFixed(2)}% · TVL ${tvl}\n` +
     `width ${s.widthPercent}% · ${meta.symbol}\n\n` +
-    `${detail}`;
+    `${detail.text}\n\n` +
+    `_Pool now = on-chain tick · Market = DexScreener_`;
 
   return {
     text,
     pool,
     depositToken: dep.address,
     depositSymbol: meta.symbol,
+    priceMismatch: detail.priceMismatch,
   };
 }

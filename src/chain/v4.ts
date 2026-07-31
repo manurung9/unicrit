@@ -53,18 +53,24 @@ import {
   type WrapResult,
 } from './wrap.js';
 import { assertOutOfRange, computeSingleSidedRange } from './ticks.js';
-import { formatCompactRange, formatSpotPrice } from './prices.js';
+import {
+  evaluatePriceMismatch,
+  formatAge,
+  formatCompactRange,
+  formatEthVal,
+  formatSpotPrice,
+  formatSubscriptPrice,
+  orientedPriceAtTick,
+  resolvePriceOrientation,
+  uniswapPositionUrl,
+  type MintPreviewResult,
+} from './prices.js';
 import type { OnChainPosition } from './positions.js';
 import {
   getPositionOpenedAt,
   listTrackedTokenIds,
 } from '../db/index.js';
 import { computePositionPnl } from '../pnl/compute.js';
-import {
-  formatAge,
-  formatEthVal,
-  uniswapPositionUrl,
-} from './prices.js';
 import { config } from '../config.js';
 
 export type V4PoolKey = {
@@ -1174,7 +1180,7 @@ export async function describeV4MintPreview(params: {
   fixedAmountHuman?: number;
   widthPercent: number;
   edgeBufferPercent?: number;
-}): Promise<string> {
+}): Promise<MintPreviewResult> {
   const pool = await loadV4Pool(params.chainId, params.poolKey);
   const wrapped = CHAINS[params.chainId].wrapped;
   const isToken0 = currencyIsDeposit(params.poolKey.currency0, params.depositToken, wrapped);
@@ -1207,39 +1213,89 @@ export async function describeV4MintPreview(params: {
     edgeBufferPercent: params.edgeBufferPercent ?? 0,
   });
 
-  const range = formatCompactRange({
+  const t0Addr = (pool.token0.address === ZERO ? wrapped : pool.token0.address) as Address;
+  const t1Addr = (pool.token1.address === ZERO ? wrapped : pool.token1.address) as Address;
+  // Display symbols: native side as chain native (ETH/BNB), not WETH
+  const sym0 =
+    pool.token0.address.toLowerCase() === ZERO
+      ? CHAINS[params.chainId].nativeSymbol
+      : pool.token0.symbol;
+  const sym1 =
+    pool.token1.address.toLowerCase() === ZERO
+      ? CHAINS[params.chainId].nativeSymbol
+      : pool.token1.symbol;
+
+  const tickParams = {
     chainId: params.chainId,
-    token0: pool.token0.address === ZERO ? wrapped : pool.token0.address,
-    token1: pool.token1.address === ZERO ? wrapped : pool.token1.address,
+    token0: t0Addr,
+    token1: t1Addr,
     decimals0: pool.token0.decimals,
     decimals1: pool.token1.decimals,
-    symbol0: pool.token0.symbol,
-    symbol1: pool.token1.symbol,
+    symbol0: sym0,
+    symbol1: sym1,
+  };
+
+  const range = formatCompactRange({
+    ...tickParams,
     tickLower,
     tickUpper,
     currentTick: pool.tick,
   });
 
   const currentPriceStr = formatSpotPrice({
-    chainId: params.chainId,
-    token0: pool.token0.address === ZERO ? wrapped : pool.token0.address,
-    token1: pool.token1.address === ZERO ? wrapped : pool.token1.address,
-    decimals0: pool.token0.decimals,
-    decimals1: pool.token1.decimals,
-    symbol0: pool.token0.symbol,
-    symbol1: pool.token1.symbol,
+    ...tickParams,
     tick: pool.tick,
   });
 
-  const sideNote = side === 'above' ? 'range ABOVE market' : 'range BELOW market';
+  const orientation = resolvePriceOrientation(tickParams);
+  const poolSpot = orientedPriceAtTick({ ...tickParams, tick: pool.tick, orientation });
+  const loO = orientedPriceAtTick({ ...tickParams, tick: tickLower, orientation });
+  const hiO = orientedPriceAtTick({ ...tickParams, tick: tickUpper, orientation });
+  const rangeLow = Math.min(loO.value, hiO.value);
+  const rangeHigh = Math.max(loO.value, hiO.value);
 
-  return (
+  // Market: quote-per-base from USD prices
+  const baseIs0 = sym0.toUpperCase() === orientation.baseSymbol.toUpperCase();
+  const baseAddr = baseIs0 ? t0Addr : t1Addr;
+  const quoteAddr = baseIs0 ? t1Addr : t0Addr;
+  const [baseUsd, quoteUsd] = await Promise.all([
+    getTokenPriceUsd(params.chainId, baseAddr),
+    getTokenPriceUsd(params.chainId, quoteAddr),
+  ]);
+  const marketPrice =
+    baseUsd != null && baseUsd > 0 && quoteUsd != null && quoteUsd > 0
+      ? baseUsd / quoteUsd
+      : null;
+
+  const mismatch = evaluatePriceMismatch({
+    poolPrice: poolSpot.value,
+    marketPrice,
+    rangeLow,
+    rangeHigh,
+    unitLabel: orientation.unitLabel,
+  });
+
+  const sideNote = side === 'above' ? 'range ABOVE pool tick' : 'range BELOW pool tick';
+  const marketLine =
+    marketPrice != null && marketPrice > 0
+      ? `Market (DexScreener): ${formatSubscriptPrice(marketPrice)} ${orientation.unitLabel}\n`
+      : `Market (DexScreener): n/a\n`;
+  const warnBlock = mismatch.mismatch ? `\n${mismatch.lines.join('\n')}\n` : '';
+
+  const text =
     `Value deposited: ${formatUnits(amount, depMeta.decimals)} ${depMeta.symbol}` +
     ` (${sizeLabel} · ${formatUsd(valueUsd)})\n` +
     `Range: ${range}\n` +
-    `Current price: ${currentPriceStr}\n` +
-    `Pool: v4 ${pool.token0.symbol}/${pool.token1.symbol} ${(pool.fee / 10000).toFixed(2)}% · ${sideNote}`
-  );
+    `Pool now (on-chain tick): ${currentPriceStr}\n` +
+    marketLine +
+    `Pool: v4 ${sym0}/${sym1} ${(pool.fee / 10000).toFixed(2)}% · ${sideNote}` +
+    warnBlock;
+
+  return {
+    text,
+    priceMismatch: mismatch.mismatch,
+    mismatch,
+  };
 }
 
 // ── Positions ────────────────────────────────────────────────────────

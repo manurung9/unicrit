@@ -2,6 +2,20 @@ import { Token, tickToPrice } from './uniswap.js';
 import type { SupportedChainId } from '../config.js';
 import { CHAINS } from '../config.js';
 
+/** Stablecoin symbols we orient prices against (quote = stable). */
+const STABLE_SYMBOLS = new Set(['USDG', 'USDC', 'USDT', 'DAI', 'BUSD', 'USD1']);
+
+export function isStableSymbol(symbol: string): boolean {
+  return STABLE_SYMBOLS.has(symbol.toUpperCase());
+}
+
+/**
+ * How many multiples pool/range can diverge from DexScreener before we warn.
+ * 1.5 = 50% off market (e.g. pool 0.0015 vs market 0.001).
+ * Even ~50% can wreck single-sided LP — keep this tight.
+ */
+export const PRICE_MISMATCH_RATIO = 1.5;
+
 const SUB: Record<string, string> = {
   '0': '₀',
   '1': '₁',
@@ -86,10 +100,111 @@ function nativeUnit(symbol: string): 'ETH' | 'BNB' | null {
 }
 
 /**
+ * Display orientation for a pool:
+ * - stable/meme → always **stable per 1 meme** (DexScreener-style meme priced in USDG/USDC/USDT)
+ * - native/meme → **native per 1 meme** (ETH/BNB per alt)
+ * - else → token1 per token0
+ *
+ * Uniswap raw price = token1 per token0; inverse = token0 per token1.
+ */
+export type PriceOrientation = {
+  /** Multiply raw token1/token0 price by this to get display units */
+  useInverse: boolean;
+  /** Label like MEME/USDG or MEME/ETH (base/quote convention users expect) */
+  unitLabel: string;
+  /** Quote symbol only (USDG, ETH) for short "now X USDG" lines */
+  quoteSymbol: string;
+  /** Base (meme/alt) symbol */
+  baseSymbol: string;
+  kind: 'stable' | 'native' | 'raw';
+};
+
+export function resolvePriceOrientation(params: {
+  symbol0: string;
+  symbol1: string;
+}): PriceOrientation {
+  const s0 = params.symbol0;
+  const s1 = params.symbol1;
+  const st0 = isStableSymbol(s0);
+  const st1 = isStableSymbol(s1);
+  const n0 = nativeUnit(s0);
+  const n1 = nativeUnit(s1);
+
+  // Stable + non-stable → force stable-per-meme (meme/USDG label)
+  if (st0 && !st1) {
+    // token0=stable, token1=meme → need inverse (stable per meme)
+    return {
+      useInverse: true,
+      unitLabel: `${s1}/${s0}`,
+      quoteSymbol: s0,
+      baseSymbol: s1,
+      kind: 'stable',
+    };
+  }
+  if (st1 && !st0) {
+    // token1=stable, token0=meme → price is already stable per meme
+    return {
+      useInverse: false,
+      unitLabel: `${s0}/${s1}`,
+      quoteSymbol: s1,
+      baseSymbol: s0,
+      kind: 'stable',
+    };
+  }
+
+  // Native + non-native → native per alt (meme priced in ETH/BNB)
+  if (n0 && !n1) {
+    return {
+      useInverse: true,
+      unitLabel: `${s1}/${n0}`,
+      quoteSymbol: n0,
+      baseSymbol: s1,
+      kind: 'native',
+    };
+  }
+  if (n1 && !n0) {
+    return {
+      useInverse: false,
+      unitLabel: `${s0}/${n1}`,
+      quoteSymbol: n1,
+      baseSymbol: s0,
+      kind: 'native',
+    };
+  }
+
+  return {
+    useInverse: false,
+    unitLabel: `${s1}/${s0}`,
+    quoteSymbol: s1,
+    baseSymbol: s0,
+    kind: 'raw',
+  };
+}
+
+/** Display price at a tick in oriented units (quote per 1 base). */
+export function orientedPriceAtTick(params: {
+  chainId: number;
+  token0: string;
+  token1: string;
+  decimals0: number;
+  decimals1: number;
+  symbol0: string;
+  symbol1: string;
+  tick: number;
+  orientation?: PriceOrientation;
+}): { value: number; orientation: PriceOrientation } {
+  const orientation =
+    params.orientation ??
+    resolvePriceOrientation({ symbol0: params.symbol0, symbol1: params.symbol1 });
+  const raw = priceAtTick(params);
+  const value = orientation.useInverse ? raw.inverse : raw.price;
+  return { value, orientation };
+}
+
+/**
  * Compact range for list / mint confirm.
- * When pair includes WETH/WBNB, always show **native per alt token** (price in ETH/BNB),
- * regardless of token0/token1 order (handles inverted pairs).
- * Example: `0.0₅185–0.0₅210 (now 0.0₅190) ETH`
+ * Stable/meme pairs always show **stable per meme** (meme/USDG), matching DexScreener.
+ * Native pairs show native per alt. Example: `0.0₅185–0.0₅210 (now 0.0₅190) MEME/USDG`
  */
 export function formatCompactRange(params: {
   chainId: number;
@@ -105,36 +220,23 @@ export function formatCompactRange(params: {
   /** Prefer showing this token as the quote (denominator). Default: WETH/WBNB if present. */
   preferQuoteSymbol?: string;
 }): string {
-  const lo = priceAtTick({ ...params, tick: params.tickLower });
-  const hi = priceAtTick({ ...params, tick: params.tickUpper });
-  const cur = priceAtTick({ ...params, tick: params.currentTick });
+  const orientation = resolvePriceOrientation(params);
+  const lo = orientedPriceAtTick({ ...params, tick: params.tickLower, orientation });
+  const hi = orientedPriceAtTick({ ...params, tick: params.tickUpper, orientation });
+  const cur = orientedPriceAtTick({ ...params, tick: params.currentTick, orientation });
 
-  // Uniswap price = token1 per token0; inverse = token0 per token1
-  const n0 = nativeUnit(params.symbol0);
-  const n1 = nativeUnit(params.symbol1);
-
-  // Prefer "ETH (or BNB) per 1 alt token" so inverted WETH-as-token1 pairs
-  // don't show huge alt-per-ETH numbers.
-  if (n0 && !n1) {
-    // token0=native, token1=alt → native/alt = inverse
-    // tickLower → higher inverse; tickUpper → lower inverse → low–high = hi.inv–lo.inv
-    const unit = n0;
-    return `${formatSubscriptPrice(hi.inverse)}–${formatSubscriptPrice(lo.inverse)} (now ${formatSubscriptPrice(cur.inverse)}) ${unit}`;
-  }
-  if (n1 && !n0) {
-    // token1=native, token0=alt (inverted) → native/alt = price
-    // tickLower → lower price; tickUpper → higher price
-    const unit = n1;
-    return `${formatSubscriptPrice(lo.price)}–${formatSubscriptPrice(hi.price)} (now ${formatSubscriptPrice(cur.price)}) ${unit}`;
-  }
-
-  // No native in pair: plain token1/token0
-  return `${formatSubscriptPrice(lo.price)}–${formatSubscriptPrice(hi.price)} (now ${formatSubscriptPrice(cur.price)})`;
+  // After orientation, low tick may be higher price than high tick (or vice versa)
+  const a = Math.min(lo.value, hi.value);
+  const b = Math.max(lo.value, hi.value);
+  return (
+    `${formatSubscriptPrice(a)}–${formatSubscriptPrice(b)} ` +
+    `(now ${formatSubscriptPrice(cur.value)}) ${orientation.unitLabel}`
+  );
 }
 
 /**
- * Current spot as native-per-alt when possible, else token1/token0.
- * e.g. `0.0₅190 ETH` or `1.2345 USDC/TOKEN`
+ * Current spot in oriented units (stable/meme → meme/USDG style).
+ * e.g. `0.0₅190 MEME/USDG` or `0.0₅190 MEME/ETH`
  */
 export function formatSpotPrice(params: {
   chainId: number;
@@ -146,16 +248,120 @@ export function formatSpotPrice(params: {
   symbol1: string;
   tick: number;
 }): string {
-  const cur = priceAtTick({ ...params, tick: params.tick });
-  const n0 = nativeUnit(params.symbol0);
-  const n1 = nativeUnit(params.symbol1);
-  if (n0 && !n1) {
-    return `${formatSubscriptPrice(cur.inverse)} ${n0}`;
+  const { value, orientation } = orientedPriceAtTick(params);
+  return `${formatSubscriptPrice(value)} ${orientation.unitLabel}`;
+}
+
+/**
+ * Compare pool-oriented spot (and optional range) to DexScreener market.
+ * Market for stable/meme ≈ meme USD (stable ≈ $1). For native pairs: memeUsd / nativeUsd.
+ */
+export type PriceMismatchReport = {
+  mismatch: boolean;
+  ratio: number | null;
+  poolPrice: number;
+  marketPrice: number | null;
+  rangeLow: number;
+  rangeHigh: number;
+  unitLabel: string;
+  /** Human lines for confirm UI */
+  lines: string[];
+};
+
+/** Mint confirm payload — text + optional DexScreener mismatch guard */
+export type MintPreviewResult = {
+  text: string;
+  /** True when pool/range diverges hard from DexScreener — bot should require 2nd confirm */
+  priceMismatch: boolean;
+  mismatch?: PriceMismatchReport;
+};
+
+export function evaluatePriceMismatch(params: {
+  poolPrice: number;
+  marketPrice: number | null;
+  rangeLow: number;
+  rangeHigh: number;
+  unitLabel: string;
+  threshold?: number;
+}): PriceMismatchReport {
+  const threshold = params.threshold ?? PRICE_MISMATCH_RATIO;
+  const { poolPrice, marketPrice, rangeLow, rangeHigh, unitLabel } = params;
+
+  const lines: string[] = [];
+  let worst = 1;
+  let mismatch = false;
+
+  const ratioOf = (a: number, b: number) => {
+    if (!(a > 0) || !(b > 0)) return 1;
+    return a > b ? a / b : b / a;
+  };
+
+  const pctOff = (r: number) => `${((r - 1) * 100).toFixed(0)}%`;
+
+  if (marketPrice != null && marketPrice > 0 && poolPrice > 0) {
+    const r = ratioOf(poolPrice, marketPrice);
+    if (r > worst) worst = r;
+    if (r >= threshold) {
+      mismatch = true;
+      const dir = poolPrice > marketPrice ? 'above' : 'below';
+      lines.push(
+        `⚠️ Pool tick ${pctOff(r)} ${dir} DexScreener (~${r.toFixed(2)}×)`,
+      );
+      lines.push(
+        `  Pool now: ${formatSubscriptPrice(poolPrice)} ${unitLabel}`,
+      );
+      lines.push(
+        `  Market:   ${formatSubscriptPrice(marketPrice)} ${unitLabel}`,
+      );
+      lines.push(
+        `  Thin/manipulated pools can lie — minting here can lose money.`,
+      );
+    }
   }
-  if (n1 && !n0) {
-    return `${formatSubscriptPrice(cur.price)} ${n1}`;
+
+  // Range mid/edges far from market (e.g. range 0.1–0.2 vs market 0.001)
+  if (marketPrice != null && marketPrice > 0 && rangeLow > 0 && rangeHigh > 0) {
+    const mid = Math.sqrt(rangeLow * rangeHigh); // geometric mid
+    const rMid = ratioOf(mid, marketPrice);
+    // Entire band clear of market by threshold
+    const entirelyAbove = rangeLow > marketPrice * threshold;
+    const entirelyBelow = rangeHigh < marketPrice / threshold;
+    if (rMid > worst) worst = rMid;
+    if (entirelyAbove || entirelyBelow || rMid >= threshold) {
+      mismatch = true;
+      if (!lines.some((l) => l.includes('Pool tick') || l.includes('Range'))) {
+        lines.push(
+          `⚠️ Range ${pctOff(rMid)} off DexScreener market (~${rMid.toFixed(2)}×)`,
+        );
+      }
+      lines.push(
+        `  Range:  ${formatSubscriptPrice(rangeLow)}–${formatSubscriptPrice(rangeHigh)} ${unitLabel}`,
+      );
+      lines.push(
+        `  Market: ${formatSubscriptPrice(marketPrice)} ${unitLabel}`,
+      );
+      if (entirelyAbove) {
+        lines.push(`  Range is ABOVE market — needs a big pump to fill; bad for single-sided.`);
+      } else if (entirelyBelow) {
+        lines.push(`  Range is BELOW market — needs a big dump to fill; bad for single-sided.`);
+      }
+    }
   }
-  return `${formatSubscriptPrice(cur.price)} ${params.symbol1}/${params.symbol0}`;
+
+  if (mismatch) {
+    lines.push(`Tap ⚠️ Confirm anyway only if you understand the risk.`);
+  }
+
+  return {
+    mismatch,
+    ratio: marketPrice != null && marketPrice > 0 ? worst : null,
+    poolPrice,
+    marketPrice,
+    rangeLow,
+    rangeHigh,
+    unitLabel,
+    lines,
+  };
 }
 
 export function formatPriceRange(params: {
