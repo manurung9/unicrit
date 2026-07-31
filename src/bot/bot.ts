@@ -115,7 +115,7 @@ function mintMismatchKeyboard(): InlineKeyboard {
     .text('❌ Cancel', 'mint:cancel');
 }
 
-/** Live mint preview text (range + pool now + DexScreener market) for confirm / refresh. */
+/** Live mint preview text (range + DexScreener market in parens) for confirm / refresh. */
 async function buildMintConfirmMessage(
   s: UserSession,
 ): Promise<{ text: string; priceMismatch: boolean }> {
@@ -153,8 +153,7 @@ async function buildMintConfirmMessage(
     `${pool.otherSymbol} · fee ${((pool.fee ?? 0) / 10000).toFixed(2)}% · TVL ${tvl}\n` +
     `width ${s.widthPercent}% · size ${formatSizePref(s)} · ${dep}\n\n` +
     `${preview.text}\n\n` +
-    `⏱ Live @ ${now} UTC — tap Refresh if price moved\n` +
-    `_Pool now = on-chain tick · Market = DexScreener_`;
+    `⏱ Live @ ${now} UTC — tap Refresh if price moved`;
   return { text, priceMismatch: preview.priceMismatch };
 }
 

@@ -42,6 +42,7 @@ import { fetchTopV4Pools } from '../price/uniswapExplore.js';
 import {
   getTokenMeta,
   getTokenBalance,
+  getTokenTotalSupply,
   formatUnits,
   humanToFloat,
   resolveDepositAmount,
@@ -59,8 +60,9 @@ import {
   formatAge,
   formatCompactRange,
   formatEthVal,
-  formatSpotPrice,
-  formatSubscriptPrice,
+  formatMcapRange,
+  isStableSymbol,
+  mcapAtOrientedPrice,
   orientedPriceAtTick,
   resolvePriceOrientation,
   uniswapPositionUrl,
@@ -1236,18 +1238,6 @@ export async function describeV4MintPreview(params: {
     symbol1: sym1,
   };
 
-  const range = formatCompactRange({
-    ...tickParams,
-    tickLower,
-    tickUpper,
-    currentTick: pool.tick,
-  });
-
-  const currentPriceStr = formatSpotPrice({
-    ...tickParams,
-    tick: pool.tick,
-  });
-
   const orientation = resolvePriceOrientation(tickParams);
   const poolSpot = orientedPriceAtTick({ ...tickParams, tick: pool.tick, orientation });
   const loO = orientedPriceAtTick({ ...tickParams, tick: tickLower, orientation });
@@ -1268,6 +1258,43 @@ export async function describeV4MintPreview(params: {
       ? baseUsd / quoteUsd
       : null;
 
+  const range = formatCompactRange({
+    ...tickParams,
+    tickLower,
+    tickUpper,
+    currentTick: pool.tick,
+    marketPrice,
+  });
+
+  let mcapLine = '';
+  try {
+    const baseMeta = await getTokenMeta(params.chainId, baseAddr);
+    const supplyRaw = await getTokenTotalSupply(params.chainId, baseAddr);
+    const supplyHuman = humanToFloat(supplyRaw, baseMeta.decimals);
+    let qUsd = 1;
+    if (!isStableSymbol(orientation.quoteSymbol)) {
+      qUsd =
+        quoteUsd != null && quoteUsd > 0
+          ? quoteUsd
+          : ((await getTokenPriceUsd(params.chainId, quoteAddr)) ?? 0);
+    }
+    const mLo = mcapAtOrientedPrice({
+      orientedPrice: rangeLow,
+      quoteUsd: qUsd,
+      baseSupplyHuman: supplyHuman,
+    });
+    const mHi = mcapAtOrientedPrice({
+      orientedPrice: rangeHigh,
+      quoteUsd: qUsd,
+      baseSupplyHuman: supplyHuman,
+    });
+    if (mLo != null && mHi != null) {
+      mcapLine = `Mcap range: ${formatMcapRange(mLo, mHi)}\n`;
+    }
+  } catch {
+    /* optional */
+  }
+
   const mismatch = evaluatePriceMismatch({
     poolPrice: poolSpot.value,
     marketPrice,
@@ -1283,18 +1310,13 @@ export async function describeV4MintPreview(params: {
     baseSymbol: orientation.baseSymbol,
     quoteSymbol: orientation.quoteSymbol,
   });
-  const marketLine =
-    marketPrice != null && marketPrice > 0
-      ? `Market (DexScreener): ${formatSubscriptPrice(marketPrice)} ${orientation.unitLabel}\n`
-      : `Market (DexScreener): n/a\n`;
   const warnBlock = mismatch.mismatch ? `\n${mismatch.lines.join('\n')}\n` : '';
 
   const text =
     `Value deposited: ${formatUnits(amount, depMeta.decimals)} ${depMeta.symbol}` +
     ` (${sizeLabel} · ${formatUsd(valueUsd)})\n` +
     `Range: ${range}\n` +
-    `Pool now (on-chain tick): ${currentPriceStr}\n` +
-    marketLine +
+    mcapLine +
     `${sideNote}\n` +
     `Pool: v4 ${sym0}/${sym1} ${(pool.fee / 10000).toFixed(2)}%` +
     warnBlock;

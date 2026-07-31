@@ -494,8 +494,7 @@ export async function buildQuickMintConfirm(
     `Confirm mint · ${CHAINS[s.chainId].name} · ${ver}\n` +
     `${pool.otherSymbol} · fee ${((pool.fee ?? 0) / 10000).toFixed(2)}% · TVL ${tvl}\n` +
     `width ${s.widthPercent}% · ${meta.symbol}\n\n` +
-    `${detail.text}\n\n` +
-    `_Pool now = on-chain tick · Market = DexScreener_`;
+    `${detail.text}`;
 
   return {
     text,

@@ -18,6 +18,7 @@ import { assertOutOfRange, computeSingleSidedRange } from './ticks.js';
 import {
   formatUnits,
   getTokenMeta,
+  getTokenTotalSupply,
   resolveDepositAmount,
   humanToFloat,
   type SizeMode,
@@ -31,8 +32,9 @@ import {
   describeSingleSidedSide,
   evaluatePriceMismatch,
   formatCompactRange,
-  formatSpotPrice,
-  formatSubscriptPrice,
+  formatMcapRange,
+  isStableSymbol,
+  mcapAtOrientedPrice,
   orientedPriceAtTick,
   resolvePriceOrientation,
   type MintPreviewResult,
@@ -566,7 +568,7 @@ async function marketPriceOriented(params: {
 }
 
 /**
- * Confirmation detail for mint: value deposited, range, pool now, DexScreener market.
+ * Confirmation detail for mint: value deposited, range (with DexScreener market).
  */
 export async function describeMintPreview(params: {
   chainId: SupportedChainId;
@@ -633,18 +635,6 @@ export async function describeMintPreview(params: {
     symbol1: pool.token1.symbol,
   };
 
-  const range = formatCompactRange({
-    ...tickParams,
-    tickLower,
-    tickUpper,
-    currentTick: pool.tick,
-  });
-
-  const currentPriceStr = formatSpotPrice({
-    ...tickParams,
-    tick: pool.tick,
-  });
-
   const orientation = resolvePriceOrientation(tickParams);
   const poolSpot = orientedPriceAtTick({ ...tickParams, tick: pool.tick, orientation });
   const loO = orientedPriceAtTick({ ...tickParams, tick: tickLower, orientation });
@@ -659,6 +649,45 @@ export async function describeMintPreview(params: {
     symbol0: pool.token0.symbol,
     symbol1: pool.token1.symbol,
   });
+
+  const range = formatCompactRange({
+    ...tickParams,
+    tickLower,
+    tickUpper,
+    currentTick: pool.tick,
+    marketPrice,
+  });
+
+  // Mcap range from totalSupply × price (quote USD)
+  const baseIs0 =
+    pool.token0.symbol.toUpperCase() === orientation.baseSymbol.toUpperCase();
+  const baseToken = baseIs0 ? pool.token0 : pool.token1;
+  const quoteToken = baseIs0 ? pool.token1 : pool.token0;
+  let mcapLine = '';
+  try {
+    const supplyRaw = await getTokenTotalSupply(params.chainId, baseToken.address);
+    const supplyHuman = humanToFloat(supplyRaw, baseToken.decimals);
+    let quoteUsd = 1;
+    if (!isStableSymbol(orientation.quoteSymbol)) {
+      const q = await getTokenPriceUsd(params.chainId, quoteToken.address);
+      quoteUsd = q != null && q > 0 ? q : 0;
+    }
+    const mLo = mcapAtOrientedPrice({
+      orientedPrice: rangeLow,
+      quoteUsd,
+      baseSupplyHuman: supplyHuman,
+    });
+    const mHi = mcapAtOrientedPrice({
+      orientedPrice: rangeHigh,
+      quoteUsd,
+      baseSupplyHuman: supplyHuman,
+    });
+    if (mLo != null && mHi != null) {
+      mcapLine = `Mcap range: ${formatMcapRange(mLo, mHi)}\n`;
+    }
+  } catch {
+    /* optional */
+  }
 
   const mismatch = evaluatePriceMismatch({
     poolPrice: poolSpot.value,
@@ -680,19 +709,13 @@ export async function describeMintPreview(params: {
       ? `\nAuto-wrap: ${formatUnits(amount - eff.erc20, 18)} native → ${depMeta.symbol}`
       : '';
 
-  const marketLine =
-    marketPrice != null && marketPrice > 0
-      ? `Market (DexScreener): ${formatSubscriptPrice(marketPrice)} ${orientation.unitLabel}\n`
-      : `Market (DexScreener): n/a\n`;
-
   const warnBlock = mismatch.mismatch ? `\n${mismatch.lines.join('\n')}\n` : '';
 
   const text =
     `Value deposited: ${formatUnits(amount, depMeta.decimals)} ${depMeta.symbol}` +
     ` (${sizeLabel} · ${formatUsd(valueUsd)})\n` +
     `Range: ${range}\n` +
-    `Pool now (on-chain tick): ${currentPriceStr}\n` +
-    marketLine +
+    mcapLine +
     `${sideNote}\n` +
     `Pool: ${pool.token0.symbol}/${pool.token1.symbol} ${(pool.fee / 10000).toFixed(2)}%` +
     wrapNote +

@@ -259,19 +259,90 @@ export function formatCompactRange(params: {
   currentTick: number;
   /** Prefer showing this token as the quote (denominator). Default: WETH/WBNB if present. */
   preferQuoteSymbol?: string;
+  /**
+   * DexScreener market in oriented units (meme/stable).
+   * When set, shown in parens instead of pool "now" tick.
+   */
+  marketPrice?: number | null;
 }): string {
   const orientation = resolvePriceOrientation(params);
   const lo = orientedPriceAtTick({ ...params, tick: params.tickLower, orientation });
   const hi = orientedPriceAtTick({ ...params, tick: params.tickUpper, orientation });
-  const cur = orientedPriceAtTick({ ...params, tick: params.currentTick, orientation });
 
   // After orientation, low tick may be higher price than high tick (or vice versa)
   const a = Math.min(lo.value, hi.value);
   const b = Math.max(lo.value, hi.value);
+
+  const market =
+    params.marketPrice != null &&
+    Number.isFinite(params.marketPrice) &&
+    params.marketPrice > 0
+      ? params.marketPrice
+      : null;
+
+  if (market != null) {
+    return (
+      `${formatSubscriptPrice(a)}–${formatSubscriptPrice(b)} ` +
+      `(market ${formatSubscriptPrice(market)}) ${orientation.unitLabel}`
+    );
+  }
+
+  // Fallback when no DexScreener price (list positions, post-mint, etc.)
+  const cur = orientedPriceAtTick({ ...params, tick: params.currentTick, orientation });
   return (
     `${formatSubscriptPrice(a)}–${formatSubscriptPrice(b)} ` +
     `(now ${formatSubscriptPrice(cur.value)}) ${orientation.unitLabel}`
   );
+}
+
+/** Compact mcap: 530k · 1.1M · $12.5B */
+export function formatMcapCompact(usd: number): string {
+  if (!Number.isFinite(usd) || usd <= 0) return '?';
+  const abs = Math.abs(usd);
+  if (abs >= 1e12) return `${(usd / 1e12).toFixed(2).replace(/\.?0+$/, '')}T`;
+  if (abs >= 1e9) return `${(usd / 1e9).toFixed(2).replace(/\.?0+$/, '')}B`;
+  if (abs >= 1e6) {
+    const m = usd / 1e6;
+    return m >= 10 ? `${m.toFixed(1).replace(/\.0$/, '')}M` : `${m.toFixed(2).replace(/\.?0+$/, '')}M`;
+  }
+  if (abs >= 1e3) {
+    const k = usd / 1e3;
+    // 530k style (no $); round nicely
+    return k >= 100 ? `${Math.round(k)}k` : `${k.toFixed(0)}k`;
+  }
+  return usd.toFixed(0);
+}
+
+/**
+ * FDV/mcap at oriented prices: price (quote per base) × quoteUsd × base supply.
+ * For USDT pairs quoteUsd≈1; for ETH/BNB pairs quoteUsd = native USD.
+ */
+export function mcapAtOrientedPrice(params: {
+  orientedPrice: number;
+  quoteUsd: number;
+  /** Human units of base (meme) supply = totalSupply / 10^decimals */
+  baseSupplyHuman: number;
+}): number | null {
+  const { orientedPrice, quoteUsd, baseSupplyHuman } = params;
+  if (
+    !(orientedPrice > 0) ||
+    !(quoteUsd > 0) ||
+    !(baseSupplyHuman > 0) ||
+    !Number.isFinite(orientedPrice) ||
+    !Number.isFinite(quoteUsd) ||
+    !Number.isFinite(baseSupplyHuman)
+  ) {
+    return null;
+  }
+  const m = orientedPrice * quoteUsd * baseSupplyHuman;
+  return Number.isFinite(m) && m > 0 ? m : null;
+}
+
+/** e.g. `530k mcap – 1.1M mcap` */
+export function formatMcapRange(lowUsd: number, highUsd: number): string {
+  const a = Math.min(lowUsd, highUsd);
+  const b = Math.max(lowUsd, highUsd);
+  return `${formatMcapCompact(a)} mcap – ${formatMcapCompact(b)} mcap`;
 }
 
 /**

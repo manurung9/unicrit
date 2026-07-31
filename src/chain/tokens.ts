@@ -79,6 +79,32 @@ export async function getTokenBalance(
   });
 }
 
+const supplyCache = new Map<string, { raw: bigint; at: number }>();
+const SUPPLY_CACHE_MS = 60_000;
+
+/** ERC-20 totalSupply (raw). Native returns 0. */
+export async function getTokenTotalSupply(
+  chainId: SupportedChainId,
+  token: Address,
+): Promise<bigint> {
+  if (isNativeTokenAddress(token)) return 0n;
+  const key = `${chainId}:${token.toLowerCase()}`;
+  const hit = supplyCache.get(key);
+  if (hit && Date.now() - hit.at < SUPPLY_CACHE_MS) return hit.raw;
+  try {
+    const client = getPublicClient(chainId);
+    const raw = await client.readContract({
+      address: token,
+      abi: erc20Abi,
+      functionName: 'totalSupply',
+    });
+    supplyCache.set(key, { raw: raw as bigint, at: Date.now() });
+    return raw as bigint;
+  } catch {
+    return 0n;
+  }
+}
+
 export function formatUnits(amount: bigint, decimals: number, maxFrac = 6): string {
   const neg = amount < 0n;
   const a = neg ? -amount : amount;
