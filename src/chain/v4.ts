@@ -54,6 +54,7 @@ import {
 } from './wrap.js';
 import { assertOutOfRange, computeSingleSidedRange } from './ticks.js';
 import {
+  describeSingleSidedSide,
   evaluatePriceMismatch,
   formatAge,
   formatCompactRange,
@@ -1275,7 +1276,13 @@ export async function describeV4MintPreview(params: {
     unitLabel: orientation.unitLabel,
   });
 
-  const sideNote = side === 'above' ? 'range ABOVE pool tick' : 'range BELOW pool tick';
+  const sideNote = describeSingleSidedSide({
+    side,
+    orientation,
+    depositSymbol: depMeta.symbol,
+    baseSymbol: orientation.baseSymbol,
+    quoteSymbol: orientation.quoteSymbol,
+  });
   const marketLine =
     marketPrice != null && marketPrice > 0
       ? `Market (DexScreener): ${formatSubscriptPrice(marketPrice)} ${orientation.unitLabel}\n`
@@ -1288,7 +1295,8 @@ export async function describeV4MintPreview(params: {
     `Range: ${range}\n` +
     `Pool now (on-chain tick): ${currentPriceStr}\n` +
     marketLine +
-    `Pool: v4 ${sym0}/${sym1} ${(pool.fee / 10000).toFixed(2)}% · ${sideNote}` +
+    `${sideNote}\n` +
+    `Pool: v4 ${sym0}/${sym1} ${(pool.fee / 10000).toFixed(2)}%` +
     warnBlock;
 
   return {

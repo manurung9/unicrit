@@ -202,6 +202,46 @@ export function orientedPriceAtTick(params: {
 }
 
 /**
+ * Human side note for single-sided mint confirms.
+ *
+ * Tick-space "above" means higher Uniswap ticks. When we invert for meme/stable
+ * display (useInverse), higher ticks = **lower** meme/USDG price — so the old
+ * "range ABOVE pool tick" line lied to users who read FRONG/USDG numbers.
+ *
+ * @param side tick-space side from computeSingleSidedRange
+ * @param depositSymbol what the wallet is depositing
+ */
+export function describeSingleSidedSide(params: {
+  side: 'above' | 'below';
+  orientation: PriceOrientation;
+  depositSymbol: string;
+  baseSymbol: string;
+  quoteSymbol: string;
+}): string {
+  const { side, orientation, depositSymbol } = params;
+  // In display units (quote per 1 base): invert flips above↔below
+  const rangeAboveDisplay =
+    orientation.useInverse ? side === 'below' : side === 'above';
+
+  const dep = depositSymbol;
+  const unit = orientation.unitLabel;
+
+  if (rangeAboveDisplay) {
+    // Range is higher meme price than now → needs pump to fill
+    // Usually deposit = meme (token1 when stable is token0 after invert logic)
+    return (
+      `range ABOVE market (${unit}) · ` +
+      `single-sided ${dep} — fills if ${orientation.baseSymbol} pumps into range`
+    );
+  }
+  // Range is lower meme price than now → needs dump to fill
+  return (
+    `range BELOW market (${unit}) · ` +
+    `single-sided ${dep} — fills if ${orientation.baseSymbol} dumps into range`
+  );
+}
+
+/**
  * Compact range for list / mint confirm.
  * Stable/meme pairs always show **stable per meme** (meme/USDG), matching DexScreener.
  * Native pairs show native per alt. Example: `0.0₅185–0.0₅210 (now 0.0₅190) MEME/USDG`

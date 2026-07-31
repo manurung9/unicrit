@@ -28,6 +28,7 @@ import {
   type WrapResult,
 } from './wrap.js';
 import {
+  describeSingleSidedSide,
   evaluatePriceMismatch,
   formatCompactRange,
   formatSpotPrice,
@@ -667,7 +668,13 @@ export async function describeMintPreview(params: {
     unitLabel: orientation.unitLabel,
   });
 
-  const sideNote = side === 'above' ? 'range ABOVE pool tick' : 'range BELOW pool tick';
+  const sideNote = describeSingleSidedSide({
+    side,
+    orientation,
+    depositSymbol: depMeta.symbol,
+    baseSymbol: orientation.baseSymbol,
+    quoteSymbol: orientation.quoteSymbol,
+  });
   const wrapNote =
     eff.isWrapped && amount > eff.erc20
       ? `\nAuto-wrap: ${formatUnits(amount - eff.erc20, 18)} native → ${depMeta.symbol}`
@@ -686,7 +693,8 @@ export async function describeMintPreview(params: {
     `Range: ${range}\n` +
     `Pool now (on-chain tick): ${currentPriceStr}\n` +
     marketLine +
-    `Pool: ${pool.token0.symbol}/${pool.token1.symbol} ${(pool.fee / 10000).toFixed(2)}% · ${sideNote}` +
+    `${sideNote}\n` +
+    `Pool: ${pool.token0.symbol}/${pool.token1.symbol} ${(pool.fee / 10000).toFixed(2)}%` +
     wrapNote +
     warnBlock;
 
