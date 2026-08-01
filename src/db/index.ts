@@ -97,6 +97,12 @@ type Store = {
   nextLedgerId: number;
   /** telegram user id → prefs */
   prefs: Record<string, UserPrefs>;
+  /**
+   * Set of v4 token IDs per chain that are confirmed empty (liquidity=0).
+   * Key = chainId, Value = array of token_id strings.
+   * These are skipped during v4 discovery to avoid re-scanning dead NFTs.
+   */
+  v4_empty_shells?: Record<string, string[]>;
 };
 
 let store: Store | null = null;
@@ -605,4 +611,98 @@ export function getTrackedPosition(
   }
   const any = s.positions.find(match);
   return any ? mapPositionRow(any) : null;
+}
+
+/**
+ * Auto-close DB positions whose NFTs no longer exist on-chain (zombie cleanup).
+ * @returns number of zombie positions that were marked closed.
+ */
+export function markZombieClosed(
+  chainId: SupportedChainId,
+  activeTokenIds: Set<string>,
+): number {
+  const s = load();
+  let cleaned = 0;
+  for (const p of s.positions) {
+    if (
+      p.chain_id === chainId &&
+      p.status === 'open' &&
+      !activeTokenIds.has(p.token_id)
+    ) {
+      p.status = 'closed';
+      p.closed_at = Date.now();
+      p.tp_sl_enabled = false;
+      cleaned++;
+    }
+  }
+  if (cleaned > 0) persist();
+  return cleaned;
+}
+
+// ── Empty-shell tracking (v4 NFTs with liquidity=0) ──
+
+/**
+ * Mark a v4 NFT as empty-shell so it's skipped during future discovery scans.
+ * These are NFTs held by the wallet but with zero liquidity (closed but not burned).
+ */
+export function markEmptyShell(
+  chainId: SupportedChainId,
+  tokenId: string,
+): void {
+  const s = load();
+  if (!s.v4_empty_shells) s.v4_empty_shells = {};
+  const key = String(chainId);
+  if (!s.v4_empty_shells[key]) s.v4_empty_shells[key] = [];
+  const list = s.v4_empty_shells[key]!;
+  if (!list.includes(tokenId)) {
+    list.push(tokenId);
+    persist();
+  }
+}
+
+/**
+ * Get all known empty-shell v4 token IDs for a chain.
+ */
+export function getEmptyShells(chainId: SupportedChainId): Set<string> {
+  const s = load();
+  const key = String(chainId);
+  return new Set(s.v4_empty_shells?.[key] ?? []);
+}
+
+/**
+ * Remove a token from empty-shell tracking (e.g. it was reminted).
+ */
+export function clearEmptyShell(
+  chainId: SupportedChainId,
+  tokenId: string,
+): void {
+  const s = load();
+  if (!s.v4_empty_shells) return;
+  const key = String(chainId);
+  const list = s.v4_empty_shells[key];
+  if (!list) return;
+  const idx = list.indexOf(tokenId);
+  if (idx >= 0) {
+    list.splice(idx, 1);
+    persist();
+  }
+}
+
+/**
+ * Count tracked open + empty-shell positions for a chain.
+ * This represents the total number of NFTs we expect the wallet to hold.
+ * Used for balanceOf fast-path comparison.
+ */
+export function trackedNftCount(chainId: SupportedChainId): {
+  open: number;
+  emptyShells: number;
+  total: number;
+} {
+  const s = load();
+  const key = String(chainId);
+  const open = s.positions.filter(
+    (p) => p.chain_id === chainId && p.status === 'open',
+  ).length;
+  const emptyShells = s.v4_empty_shells?.[key]?.length ?? 0;
+  return { open, emptyShells, total: open + emptyShells };
 }

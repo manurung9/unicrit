@@ -48,7 +48,7 @@ import {
 } from '../wallet/keys.js';
 import { listPoolsForToken, MIN_POOL_TVL_USD } from '../chain/pools.js';
 import { describeMintPreview, mintSingleSided } from '../chain/mint.js';
-import { formatPositionLine, listPositions } from '../chain/positions.js';
+import { formatPositionLine, listPositions, listPositionsFast } from '../chain/positions.js';
 import { claimFees, closePosition } from '../chain/close.js';
 import { formatCompactRange, uniswapPositionUrl } from '../chain/prices.js';
 import {
@@ -1828,7 +1828,7 @@ export function createBot(): Bot {
 
     let detail = `#${tokenId} [${venue}]`;
     try {
-      const positions = await listPositions(s.chainId);
+      const positions = await listPositionsFast(s.chainId);
       const p = positions.find(
         (x) =>
           x.tokenId === tokenId &&
@@ -3149,7 +3149,7 @@ async function executeClosePosition(
       }
     } catch {
       try {
-        const opens = await listPositions(chainId);
+        const opens = await listPositionsFast(chainId);
         const live = opens.find(
           (p) =>
             p.tokenId === tokenId &&
@@ -4440,7 +4440,7 @@ async function handleList(ctx: Context, edit = false): Promise<void> {
   }
 
   try {
-    const positions = await listPositions(s.chainId);
+    const positions = await listPositionsFast(s.chainId);
     if (!positions.length) {
       const empty =
         `No open v3/v4 positions on ${CHAINS[s.chainId].name}.\n` +
@@ -4562,7 +4562,7 @@ async function handlePnl(ctx: Context): Promise<void> {
   try {
     let live = 0;
     let unclaimed = 0;
-    const positions = await listPositions(s.chainId);
+    const positions = await listPositionsFast(s.chainId);
     // format once to correct valueUsd via price fix path
     for (const p of positions) {
       await formatPositionLine(p);
@@ -4745,7 +4745,7 @@ async function handleGenerate(ctx: Context): Promise<void> {
     if (pos.status === 'open') {
       try {
         const chainId = pos.chainId as SupportedChainId;
-        const opens = await listPositions(chainId);
+        const opens = await listPositionsFast(chainId);
         const hit = opens.find((p) => p.tokenId.toString() === pos.tokenId);
         if (hit) {
           await formatPositionLine(hit);
@@ -4806,7 +4806,7 @@ async function handleHistory(ctx: Context): Promise<void> {
       { valueUsd: number; unclaimedFeesUsd: number }
     >();
     try {
-      const live = await listPositions(s.chainId);
+      const live = await listPositionsFast(s.chainId);
       for (const p of live) {
         await formatPositionLine(p);
         liveByTokenId.set(p.tokenId.toString(), {
@@ -4833,7 +4833,7 @@ async function handleHistory(ctx: Context): Promise<void> {
 async function handleCloseMenu(ctx: Context): Promise<void> {
   const s = syncSessionFromPrefs(ctx.from!.id);
   try {
-    const positions = await listPositions(s.chainId);
+    const positions = await listPositionsFast(s.chainId);
     if (!positions.length) {
       await ctx.reply('No open positions to close.');
       return;

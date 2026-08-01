@@ -72,6 +72,10 @@ import type { OnChainPosition } from './positions.js';
 import {
   getPositionOpenedAt,
   listTrackedTokenIds,
+  markEmptyShell,
+  getEmptyShells,
+  trackedNftCount,
+  clearEmptyShell,
 } from '../db/index.js';
 import { computePositionPnl } from '../pnl/compute.js';
 import { config } from '../config.js';
@@ -1423,7 +1427,6 @@ async function discoverV4TokenIds(chainId: SupportedChainId): Promise<bigint[]> 
   const t0 = Date.now();
   const owner = getHotWalletAddress();
   const posm = CHAINS[chainId].v4PositionManager;
-  const ids = new Set<string>();
   const client = getPublicClient(chainId);
   const ownerLc = owner.toLowerCase();
 
@@ -1439,17 +1442,40 @@ async function discoverV4TokenIds(chainId: SupportedChainId): Promise<bigint[]> 
     console.warn('[v4] balanceOf failed', e instanceof Error ? e.message : e);
   }
 
-  // Ledger: prefer open; include closed only if we may still hold NFTs (bal > 0)
+  const balNum = Number(bal);
+
+  // Trusted-source fast path: balanceOf matches tracked (open + empty shells)
+  // → wallet only holds positions we already know about
+  const tracked = trackedNftCount(chainId);
+  if (balNum > 0 && balNum === tracked.total) {
+    const knownIds = new Set([
+      ...listTrackedTokenIds(chainId, 'open'),
+      ...getEmptyShells(chainId),
+    ]);
+    const owned = await filterOwnedTokenIds(chainId, posm, ownerLc, knownIds);
+    console.log(
+      `[v4] fast-path chain=${chainId} balanceOf=${balNum} tracked=${tracked.total} owned=${owned.length} ${Date.now() - t0}ms`,
+    );
+    return owned;
+  }
+
+  // Full discovery needed — but skip known empty shells
+  const emptyShells = getEmptyShells(chainId);
+  const ids = new Set<string>();
+
+  // Start with tracked open positions
   for (const id of listTrackedTokenIds(chainId, 'open')) {
     ids.add(id);
   }
-  if (bal > 0n) {
+
+  // Add closed positions that might still be held (but skip known empties)
+  if (balNum > 0) {
     for (const id of listTrackedTokenIds(chainId, 'closed')) {
-      ids.add(id);
+      if (!emptyShells.has(id)) ids.add(id);
     }
   }
 
-  // Fast path: no v4 NFTs — skip Alchemy/logs/scan entirely
+  // Fast path: no v4 NFTs → verify tracked + return
   if (bal === 0n) {
     const owned = ids.size
       ? await filterOwnedTokenIds(chainId, posm, ownerLc, ids)
@@ -1460,11 +1486,10 @@ async function discoverV4TokenIds(chainId: SupportedChainId): Promise<bigint[]> 
     return owned;
   }
 
-  // Alchemy: getAssetTransfers (erc721) — getNFTs often unsupported on BSC
+  // Alchemy: getAssetTransfers (erc721)
   const rpc = config.rpc[chainId];
   if (rpc.includes('alchemy.com') || rpc.includes('g.alchemy.com')) {
     try {
-      // Page transfers TO this wallet for POSM (inbound mints/transfers)
       let pageKey: string | undefined;
       for (let page = 0; page < 5; page++) {
         const params: Record<string, unknown> = {
@@ -1475,7 +1500,7 @@ async function discoverV4TokenIds(chainId: SupportedChainId): Promise<bigint[]> 
           category: ['erc721'],
           withMetadata: false,
           excludeZeroValue: false,
-          maxCount: '0x3e8', // 1000
+          maxCount: '0x3e8',
         };
         if (pageKey) params.pageKey = pageKey;
         const res = await fetch(rpc, {
@@ -1504,14 +1529,13 @@ async function discoverV4TokenIds(chainId: SupportedChainId): Promise<bigint[]> 
           const raw = tr.tokenId ?? tr.erc721TokenId;
           if (raw) {
             try {
-              ids.add(BigInt(raw).toString());
+              const id = BigInt(raw).toString();
+              if (!emptyShells.has(id)) ids.add(id);
             } catch {
-              /* hex tokenId */
               try {
-                ids.add(BigInt(raw.startsWith('0x') ? raw : `0x${raw}`).toString());
-              } catch {
-                /* skip */
-              }
+                const id = BigInt(raw.startsWith('0x') ? raw : `0x${raw}`).toString();
+                if (!emptyShells.has(id)) ids.add(id);
+              } catch { /* skip */ }
             }
           }
         }
@@ -1526,10 +1550,10 @@ async function discoverV4TokenIds(chainId: SupportedChainId): Promise<bigint[]> 
     }
   }
 
-  // Verify current candidates before any reverse scan
+  // Verify current candidates
   let owned = await filterOwnedTokenIds(chainId, posm, ownerLc, ids);
 
-  // Short reverse-scan only if still missing (no multi-minute 3k scan)
+  // Short reverse-scan only if missing positions (bounded, not exhaustive)
   if (BigInt(owned.length) < bal) {
     let nextId = 0n;
     try {
@@ -1542,12 +1566,12 @@ async function discoverV4TokenIds(chainId: SupportedChainId): Promise<bigint[]> 
       nextId = 0n;
     }
     if (nextId > 1n) {
-      const maxScan = 80n; // ~80 RPCs worst case, batched
+      const maxScan = 80n;
       const toCheck: string[] = [];
       let scanned = 0n;
       for (let id = nextId - 1n; id > 0n && scanned < maxScan; id--, scanned++) {
         const s = id.toString();
-        if (!ids.has(s)) toCheck.push(s);
+        if (!ids.has(s) && !emptyShells.has(s)) toCheck.push(s);
       }
       if (toCheck.length) {
         const more = await filterOwnedTokenIds(chainId, posm, ownerLc, toCheck);
@@ -1612,11 +1636,12 @@ export async function getV4Position(
     };
     info = poolAndInfo[1] as bigint;
     liquidity = liq as bigint;
-  } catch {
-    return null;
+  } catch (e) {
+    // RPC error (rate limit, timeout) — propagate so caller can retry, don't silent-null
+    throw e;
   }
 
-  if (liquidity === 0n) return null;
+  if (liquidity === 0n) return null; // confirmed empty shell
 
   const { tickLower, tickUpper } = decodeV4PositionInfo(info);
   const wrapped = CHAINS[chainId].wrapped;
@@ -1752,20 +1777,65 @@ export async function listV4Positions(chainId: SupportedChainId): Promise<OnChai
   const ids = await discoverV4TokenIds(chainId);
   if (ids.length === 0) return [];
 
-  // Parallel detail loads (was sequential — 63 ownerOf hits made /list crawl)
+  // Skip known empty shells — they were already confirmed dead
+  const emptyShells = getEmptyShells(chainId);
+  const toScan = ids.filter((id) => !emptyShells.has(id.toString()));
+  const skipped = ids.length - toScan.length;
+
+  if (toScan.length === 0) {
+    console.log(
+      `[list v4] chain=${chainId} all-empty-shells skipped=${skipped} ${Date.now() - t0}ms`,
+    );
+    return [];
+  }
+
+  // Parallel detail loads for non-empty-shell candidates
   const concurrency = 8;
   const out: OnChainPosition[] = [];
-  for (let i = 0; i < ids.length; i += concurrency) {
-    const slice = ids.slice(i, i + concurrency);
+  for (let i = 0; i < toScan.length; i += concurrency) {
+    const slice = toScan.slice(i, i + concurrency);
     const batch = await Promise.all(
-      slice.map((id) => getV4Position(chainId, id).catch(() => null)),
+      slice.map(async (id) => {
+        try {
+          return await getV4Position(chainId, id);
+        } catch {
+          // RPC error — don't mark as empty shell, will retry next scan
+          return undefined;
+        }
+      }),
     );
-    for (const p of batch) {
-      if (p) out.push(p);
+    for (const [j, p] of batch.entries()) {
+      const tokenIdStr = slice[j]!.toString();
+      if (p === undefined) continue; // transient RPC error, skip
+      if (p) {
+        out.push(p);
+        // Auto-record externally-minted positions
+        try {
+          const { recordOpenPosition } = await import('../db/index.js');
+          recordOpenPosition({
+            chainId,
+            tokenId: tokenIdStr,
+            poolAddress: p.poolAddress as string,
+            token0: p.token0,
+            token1: p.token1,
+            fee: p.fee,
+            tickLower: p.tickLower,
+            tickUpper: p.tickUpper,
+            protocol: 'v4',
+          });
+          clearEmptyShell(chainId, tokenIdStr);
+        } catch { /* may already exist */ }
+      } else {
+        markEmptyShell(chainId, tokenIdStr);
+        try {
+          const { markClosed } = await import('../db/index.js');
+          markClosed(chainId, tokenIdStr);
+        } catch { /* may not exist */ }
+      }
     }
   }
   console.log(
-    `[list v4] chain=${chainId} active=${out.length}/${ids.length} ${Date.now() - t0}ms`,
+    `[list v4] chain=${chainId} active=${out.length}/${toScan.length} skipped=${skipped} ${Date.now() - t0}ms`,
   );
   return out;
 }

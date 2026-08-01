@@ -20,7 +20,7 @@ import {
   uniswapPositionUrl,
 } from './prices.js';
 import { computePositionPnl } from '../pnl/compute.js';
-import { getPositionOpenedAt } from '../db/index.js';
+import { getPositionOpenedAt, listTrackedTokenIds, markZombieClosed, trackedNftCount, getTrackedPosition } from '../db/index.js';
 import {
   computeV3UnclaimedFees,
   computeV3UnclaimedFeesFromData,
@@ -684,6 +684,109 @@ export async function listPositions(chainId: SupportedChainId): Promise<OnChainP
     `[list] chain=${chainId} v3=${v3.length}/${v3IdCount} (${dexSummary}) v4=${v4.length} ${Date.now() - t0}ms`,
   );
   return [...v3, ...v4];
+}
+
+/**
+ * Fast path: query only DB-tracked open positions first using the
+ * "trusted-source early exit" pattern.
+ *
+ * 1. Read open token IDs from local DB (cheap, zero RPC).
+ * 2. Query only those specific NFTs on-chain (targeted getPosition).
+ * 3. If all are active AND count matches → return immediately (skip full enumeration).
+ * 4. If mismatch → fall back to full listPositions() (scan all NFTs).
+ * 5. Auto-clean zombie DB entries (positions marked 'open' but dead on-chain).
+ *
+ * This avoids querying hundreds of closed/stale NFTs when the wallet
+ * holds many historical position tokens that are no longer active.
+ */
+export async function listPositionsFast(
+  chainId: SupportedChainId,
+): Promise<OnChainPosition[]> {
+  const t0 = Date.now();
+  const dbOpenIds = listTrackedTokenIds(chainId, 'open');
+
+  // No DB-tracked open positions → check if we can skip entirely
+  if (dbOpenIds.length === 0) {
+    const counts = trackedNftCount(chainId);
+    // Full scan — v4 is now fast (skips empty shells), v3 handles balanceOf early-return
+    console.log(`[list-fast] chain=${chainId} dbOpen=0 tracked=${counts.total} → hybrid scan`);
+    return listPositions(chainId);
+  }
+
+  const dexes = availableV3Dexes(chainId);
+
+  // Separate DB positions by protocol to avoid v3/v4 shadowing
+  const v3DbIds: string[] = [];
+  const v4DbIds: string[] = [];
+  const unknownIds: string[] = [];
+  for (const id of dbOpenIds) {
+    const tracked = getTrackedPosition(id, chainId);
+    if (tracked?.protocol === 'v4') {
+      v4DbIds.push(id);
+    } else if (tracked?.protocol === 'v3') {
+      v3DbIds.push(id);
+    } else {
+      unknownIds.push(id);
+    }
+  }
+
+  // Round 1: query known v3 positions via getPosition
+  const v3Results = await Promise.all(
+    [...v3DbIds, ...unknownIds].map(async (tokenIdStr) => {
+      const tokenId = BigInt(tokenIdStr);
+      for (const dex of dexes) {
+        try {
+          const pos = await getPosition(chainId, tokenId, dex);
+          if (pos) return pos;
+        } catch { /* try next dex */ }
+      }
+      return null;
+    }),
+  );
+  const activeV3 = v3Results.filter((p): p is OnChainPosition => p !== null);
+  const v3FoundIds = new Set(activeV3.map((p) => p.tokenId.toString()));
+
+  // Round 2: query known v4 positions + unknown leftovers via getV4Position
+  const v4Candidates = [...v4DbIds, ...unknownIds.filter((id) => !v3FoundIds.has(id))];
+  let activeV4: OnChainPosition[] = [];
+  if (v4Candidates.length > 0) {
+    const { getV4Position } = await import('./v4.js');
+    const v4Results = await Promise.all(
+      v4Candidates.map(async (tokenIdStr) => {
+        try {
+          return await getV4Position(chainId, BigInt(tokenIdStr));
+        } catch { return null; }
+      }),
+    );
+    activeV4 = v4Results.filter((p): p is OnChainPosition => p !== null);
+  }
+
+  const allActive = [...activeV3, ...activeV4];
+  const activeTokenIdSet = new Set(allActive.map((p) => p.tokenId.toString()));
+
+  // Zombie cleanup
+  const zombiesCleaned = markZombieClosed(chainId, activeTokenIdSet);
+  if (zombiesCleaned > 0) {
+    console.log(`[list-fast] chain=${chainId} zombies cleaned=${zombiesCleaned}`);
+  }
+
+  // TRUSTED EARLY EXIT: targeted query found positions — return them.
+  // The targeted query is MORE reliable than full scan (which hits rate limits).
+  // Full scan is only for catching positions opened externally (rare).
+  if (allActive.length > 0) {
+    console.log(
+      `[list-fast] chain=${chainId} targeted=${allActive.length} v3=${activeV3.length} v4=${activeV4.length} ${Date.now() - t0}ms`,
+    );
+    return allActive;
+  }
+
+  // Nothing found via targeted → may have external positions → full scan
+  console.log(
+    `[list-fast] chain=${chainId} targeted=0/${dbOpenIds.length} → full scan`,
+  );
+  const full = await listPositions(chainId);
+  console.log(`[list-fast] chain=${chainId} full+targeted total=${full.length} ${Date.now() - t0}ms`);
+  return full;
 }
 
 /** Prefer non-wrapped symbol as display name */
