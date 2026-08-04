@@ -171,13 +171,73 @@ export const CREATE_V4_TICK_SPACING = 200;
 export const CREATE_V4_BELOW_MARKET_BPS = 100; // 1%
 
 /**
+ * Uniswap v4 fee is in hundredths of a bip (1e-6):
+ * 500 = 0.05%, 3000 = 0.3%, 10000 = 1%, 30000 = 3%.
+ * Max practical for our UI: 50% = 500_000.
+ */
+export const CREATE_V4_FEE_PRESETS = [
+  { fee: 10_000, label: '1%' },
+  { fee: 20_000, label: '2%' },
+  { fee: 30_000, label: '3%' },
+  { fee: 50_000, label: '5%' },
+  { fee: 100_000, label: '10%' },
+] as const;
+
+/** Fee pips (uint24) → human % string */
+export function formatV4FeePercent(fee: number): string {
+  const pct = fee / 10_000;
+  if (pct >= 10) return `${pct % 1 === 0 ? pct.toFixed(0) : pct.toFixed(1)}%`;
+  if (pct >= 1) return `${pct % 1 === 0 ? pct.toFixed(0) : pct.toFixed(2)}%`;
+  if (pct >= 0.01) return `${pct.toFixed(2)}%`;
+  return `${pct.toFixed(4)}%`;
+}
+
+/**
+ * Suggest tick spacing for a custom fee.
+ * Vanilla tiers match Uniswap defaults; higher meme fees scale up.
+ */
+export function suggestTickSpacingForFee(fee: number): number {
+  if (fee <= 100) return 1;
+  if (fee <= 500) return 10;
+  if (fee <= 3_000) return 60;
+  if (fee <= 10_000) return 200;
+  if (fee <= 20_000) return 400;
+  if (fee <= 30_000) return 600;
+  if (fee <= 50_000) return 1_000;
+  if (fee <= 100_000) return 2_000;
+  // very wide (up to 50%): keep ticks coarse
+  return Math.min(10_000, Math.max(2_000, Math.round(fee / 50 / 100) * 100));
+}
+
+/**
+ * Parse human fee percent → pips.
+ * Accepts "1", "1%", "0.3", "3.66", "10%"
+ */
+export function parseV4FeePercent(raw: string): number {
+  const s = raw.trim().replace(/%/g, '').replace(',', '.');
+  const n = Number(s);
+  if (!Number.isFinite(n) || n <= 0 || n > 50) {
+    throw new Error('Fee must be between 0 and 50 (percent), e.g. 1 or 3.66');
+  }
+  // pips = percent * 10000 (1% → 10000)
+  const fee = Math.round(n * 10_000);
+  if (fee < 1 || fee > 500_000) {
+    throw new Error('Fee out of range for v4 uint24 pips');
+  }
+  return fee;
+}
+
+/**
  * Build PoolKey for meme CA + quote (stable preferred, else wrapped).
  * Currencies sorted by address (v4 rule). hooks = 0.
+ * Custom fee is a v4 superpower — any fee pips + matching tickSpacing.
  */
 export function buildCreateV4PoolKey(
   chainId: SupportedChainId,
   memeToken: Address,
   quoteToken?: Address,
+  fee: number = CREATE_V4_FEE,
+  tickSpacing?: number,
 ): V4PoolKey {
   const quote =
     quoteToken ??
@@ -186,12 +246,17 @@ export function buildCreateV4PoolKey(
   if (memeToken.toLowerCase() === quote.toLowerCase()) {
     throw new Error('Meme token equals quote token');
   }
+  const feePips = Math.max(1, Math.min(500_000, Math.round(fee)));
+  const spacing = tickSpacing ?? suggestTickSpacingForFee(feePips);
+  if (spacing < 1 || spacing > 16_384) {
+    throw new Error(`Invalid tickSpacing ${spacing}`);
+  }
   const [currency0, currency1] = sortCurrencies(memeToken, quote);
   return {
     currency0,
     currency1,
-    fee: CREATE_V4_FEE,
-    tickSpacing: CREATE_V4_TICK_SPACING,
+    fee: feePips,
+    tickSpacing: spacing,
     hooks: HOOKS_ZERO,
   };
 }
@@ -266,6 +331,10 @@ export async function createV4PoolAndMintSingleSided(params: {
   edgeBufferPercent?: number;
   /** bps below market for init (default 100 = 1%) */
   belowMarketBps?: number;
+  /** v4 fee in hundredths of a bip (e.g. 10000 = 1%). Default 1%. */
+  fee?: number;
+  /** Optional override; default from suggestTickSpacingForFee(fee) */
+  tickSpacing?: number;
 }): Promise<V4MintResult & { created: true; initSqrtPriceX96: bigint; marketQuotePerMeme: number }> {
   const {
     chainId,
@@ -277,9 +346,17 @@ export async function createV4PoolAndMintSingleSided(params: {
     widthPercent,
     edgeBufferPercent,
     belowMarketBps = CREATE_V4_BELOW_MARKET_BPS,
+    fee = CREATE_V4_FEE,
+    tickSpacing,
   } = params;
 
-  const poolKey = buildCreateV4PoolKey(chainId, memeToken, params.quoteToken);
+  const poolKey = buildCreateV4PoolKey(
+    chainId,
+    memeToken,
+    params.quoteToken,
+    fee,
+    tickSpacing,
+  );
   const quoteToken =
     poolKey.currency0.toLowerCase() === memeToken.toLowerCase()
       ? poolKey.currency1
@@ -411,8 +488,17 @@ export async function describeCreateV4Preview(params: {
   fixedAmountHuman?: number;
   widthPercent: number;
   belowMarketBps?: number;
+  fee?: number;
+  tickSpacing?: number;
 }): Promise<{ text: string; poolKey: V4PoolKey; market: number; initPrice: number }> {
-  const poolKey = buildCreateV4PoolKey(params.chainId, params.memeToken);
+  const fee = params.fee ?? CREATE_V4_FEE;
+  const poolKey = buildCreateV4PoolKey(
+    params.chainId,
+    params.memeToken,
+    undefined,
+    fee,
+    params.tickSpacing,
+  );
   const quoteToken =
     poolKey.currency0.toLowerCase() === params.memeToken.toLowerCase()
       ? poolKey.currency1
@@ -443,7 +529,7 @@ export async function describeCreateV4Preview(params: {
   const text =
     `🆕 Create Uniswap v4 pool + mint\n` +
     `Pair: ${memeMeta.symbol}/${quoteMeta.symbol}\n` +
-    `Fee ${(CREATE_V4_FEE / 10_000).toFixed(2)}% · spacing ${CREATE_V4_TICK_SPACING} · no hooks\n` +
+    `Fee ${formatV4FeePercent(poolKey.fee)} (${poolKey.fee} pips) · spacing ${poolKey.tickSpacing} · no hooks\n` +
     `Market (DexScreener): ${market.toPrecision(6)} ${memeMeta.symbol}/${quoteMeta.symbol}\n` +
     `Init price: ${initPrice.toPrecision(6)} (${bps / 100}% below market)\n` +
     `Width ${params.widthPercent}% single-sided ${depMeta.symbol}\n` +

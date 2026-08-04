@@ -339,6 +339,73 @@ export function createBot(): Bot {
   });
 
   // ── Create Uniswap v4 pool (when no/insufficient pools) ─────────────
+  /** Fee presets as pips (10000 = 1%) — mirrors CREATE_V4_FEE_PRESETS */
+  const CREATE_FEE_BTNS = [
+    { fee: 10_000, label: '1%' },
+    { fee: 20_000, label: '2%' },
+    { fee: 30_000, label: '3%' },
+    { fee: 50_000, label: '5%' },
+    { fee: 100_000, label: '10%' },
+  ] as const;
+
+  function createV4FeeKeyboard(selectedFee?: number): InlineKeyboard {
+    const kb = new InlineKeyboard();
+    for (const p of CREATE_FEE_BTNS) {
+      const mark = selectedFee === p.fee ? '✓ ' : '';
+      kb.text(`${mark}${p.label}`, `createv4:fee:${p.fee}`);
+    }
+    kb.row().text('✏️ Custom fee %…', 'createv4:fee:custom').row().text('❌ Cancel', 'createv4:cancel');
+    return kb;
+  }
+
+  async function showCreateV4Preview(ctx: Context, s: UserSession): Promise<void> {
+    const meme = s.createV4Meme ?? s.tokenCa;
+    if (!meme) throw new Error('Session expired — paste CA again');
+
+    const prefs = getUserPrefs(ctx.from!.id);
+    const quote = s.createV4Quote ?? primaryStableAddress(s.chainId) ?? CHAINS[s.chainId].wrapped;
+    let deposit = quote;
+    if (prefs.depositMode === 'wrapped') deposit = CHAINS[s.chainId].wrapped;
+    else if (prefs.depositMode === 'stable' || prefs.depositMode === 'auto') {
+      deposit = primaryStableAddress(s.chainId) ?? CHAINS[s.chainId].wrapped;
+    }
+
+    const { describeCreateV4Preview, CREATE_V4_FEE, suggestTickSpacingForFee } =
+      await import('../chain/v4.js');
+    const fee = s.createV4Fee ?? CREATE_V4_FEE;
+    const spacing = s.createV4TickSpacing ?? suggestTickSpacingForFee(fee);
+
+    const preview = await describeCreateV4Preview({
+      chainId: s.chainId,
+      memeToken: meme,
+      depositToken: deposit,
+      balancePercent: s.balancePercent,
+      sizeMode: s.sizeMode,
+      fixedAmountHuman: s.fixedAmountHuman,
+      widthPercent: s.widthPercent,
+      fee,
+      tickSpacing: spacing,
+    });
+    s.createV4Meme = meme;
+    s.createV4Quote = quote;
+    s.createV4Fee = fee;
+    s.createV4TickSpacing = spacing;
+    s.depositToken = deposit;
+    s.depositSymbol = (await getTokenMeta(s.chainId, deposit)).symbol;
+    s.createV4PreviewText = preview.text;
+    s.step = 'confirm_create_v4';
+    const kb = new InlineKeyboard()
+      .text('✅ Create pool + mint', 'createv4:go')
+      .text('💱 Change fee', 'createv4:preview')
+      .row()
+      .text('❌ Cancel', 'createv4:cancel');
+    try {
+      await ctx.editMessageText(preview.text, { reply_markup: kb });
+    } catch {
+      await ctx.reply(preview.text, { reply_markup: kb });
+    }
+  }
+
   bot.callbackQuery('createv4:preview', async (ctx) => {
     if (!(await requireAuth(ctx))) return;
     const s = getSession(ctx.from!.id);
@@ -347,46 +414,47 @@ export function createBot(): Bot {
       await ctx.answerCallbackQuery({ text: 'Session expired — paste CA again' });
       return;
     }
-    await ctx.answerCallbackQuery({ text: 'Building create preview…' });
+    s.createV4Meme = meme;
+    s.createV4Quote = s.createV4Quote ?? primaryStableAddress(s.chainId) ?? CHAINS[s.chainId].wrapped;
+    s.step = 'pick_create_v4_fee';
+    await ctx.answerCallbackQuery();
+    const text =
+      `🆕 Create Uniswap **v4** pool\n\n` +
+      `Pick **LP fee** (v4 custom fees — any %):\n` +
+      `Spacing is auto-chosen for the fee.`;
+    const kb = createV4FeeKeyboard(s.createV4Fee);
     try {
-      const prefs = getUserPrefs(ctx.from!.id);
-      // Prefer stable deposit for new single-sided buy-dip LP
-      const quote = s.createV4Quote ?? primaryStableAddress(s.chainId) ?? CHAINS[s.chainId].wrapped;
-      let deposit = quote;
-      if (prefs.depositMode === 'wrapped') deposit = CHAINS[s.chainId].wrapped;
-      else if (prefs.depositMode === 'stable' || prefs.depositMode === 'auto') {
-        deposit = primaryStableAddress(s.chainId) ?? CHAINS[s.chainId].wrapped;
-      }
-
-      const { describeCreateV4Preview } = await import('../chain/v4.js');
-      const preview = await describeCreateV4Preview({
-        chainId: s.chainId,
-        memeToken: meme,
-        depositToken: deposit,
-        balancePercent: s.balancePercent,
-        sizeMode: s.sizeMode,
-        fixedAmountHuman: s.fixedAmountHuman,
-        widthPercent: s.widthPercent,
-      });
-      s.createV4Meme = meme;
-      s.createV4Quote = quote;
-      s.depositToken = deposit;
-      s.depositSymbol = (await getTokenMeta(s.chainId, deposit)).symbol;
-      s.createV4PreviewText = preview.text;
-      s.step = 'confirm_create_v4';
-      const kb = new InlineKeyboard()
-        .text('✅ Create pool + mint', 'createv4:go')
-        .row()
-        .text('❌ Cancel', 'createv4:cancel');
-      try {
-        await ctx.editMessageText(preview.text, { reply_markup: kb });
-      } catch {
-        await ctx.reply(preview.text, { reply_markup: kb });
-      }
-    } catch (e) {
-      const msg = e instanceof Error ? e.message : String(e);
-      await ctx.reply(`Create v4 preview failed:\n${msg.slice(0, 400)}`);
+      await ctx.editMessageText(text, { reply_markup: kb, parse_mode: 'Markdown' });
+    } catch {
+      await ctx.reply(text, { reply_markup: kb, parse_mode: 'Markdown' });
     }
+  });
+
+  bot.callbackQuery(/^createv4:fee:(\d+)$/, async (ctx) => {
+    if (!(await requireAuth(ctx))) return;
+    const s = getSession(ctx.from!.id);
+    const fee = Number(ctx.match![1]);
+    if (!Number.isFinite(fee) || fee < 1 || fee > 500_000) {
+      await ctx.answerCallbackQuery({ text: 'Invalid fee' });
+      return;
+    }
+    const { suggestTickSpacingForFee } = await import('../chain/v4.js');
+    s.createV4Fee = fee;
+    s.createV4TickSpacing = suggestTickSpacingForFee(fee);
+    await ctx.answerCallbackQuery({ text: `Fee set` });
+    await showCreateV4Preview(ctx, s);
+  });
+
+  bot.callbackQuery('createv4:fee:custom', async (ctx) => {
+    if (!(await requireAuth(ctx))) return;
+    const s = getSession(ctx.from!.id);
+    s.step = 'await_create_v4_fee';
+    await ctx.answerCallbackQuery();
+    await ctx.reply(
+      'Send **custom fee %** for the v4 pool (e.g. `1`, `3.66`, `0.3`, `10`).\n' +
+        'Max 50%. Tick spacing is chosen automatically.\n/cancel to abort.',
+      { parse_mode: 'Markdown' },
+    );
   });
 
   bot.callbackQuery('createv4:cancel', async (ctx) => {
@@ -395,6 +463,8 @@ export function createBot(): Bot {
     s.createV4Meme = undefined;
     s.createV4Quote = undefined;
     s.createV4PreviewText = undefined;
+    s.createV4Fee = undefined;
+    s.createV4TickSpacing = undefined;
     s.step = 'idle';
     await ctx.answerCallbackQuery({ text: 'Cancelled' });
     try {
@@ -420,7 +490,7 @@ export function createBot(): Bot {
       await ctx.reply('⏳ Initializing Uniswap v4 pool + minting…');
     }
     try {
-      const { createV4PoolAndMintSingleSided } = await import('../chain/v4.js');
+      const { createV4PoolAndMintSingleSided, CREATE_V4_FEE } = await import('../chain/v4.js');
       const result = await createV4PoolAndMintSingleSided({
         chainId: s.chainId,
         memeToken: meme,
@@ -430,6 +500,8 @@ export function createBot(): Bot {
         sizeMode: s.sizeMode,
         fixedAmountHuman: s.fixedAmountHuman,
         widthPercent: s.widthPercent,
+        fee: s.createV4Fee ?? CREATE_V4_FEE,
+        tickSpacing: s.createV4TickSpacing,
       });
 
       const depMeta = await getTokenMeta(s.chainId, deposit);
@@ -483,15 +555,18 @@ export function createBot(): Bot {
       });
       const uniLink = uniswapPositionUrl(s.chainId, result.tokenId, 'v4', 'uniswap');
 
+      const feeUsed = s.createV4Fee ?? CREATE_V4_FEE;
       s.createV4Meme = undefined;
       s.createV4Quote = undefined;
       s.createV4PreviewText = undefined;
+      s.createV4Fee = undefined;
+      s.createV4TickSpacing = undefined;
       resetFlow(ctx.from!.id);
       getSession(ctx.from!.id).chainId = s.chainId;
 
       await ctx.reply(
         `✅ Created v4 pool + minted **${name} #${result.tokenId}**\n` +
-          `Init ~1% below DexScreener market\n` +
+          `Fee ${(feeUsed / 10_000).toFixed(feeUsed % 100 === 0 ? 2 : 3)}% · init ~1% below market\n` +
           `Range: ${compact}\n` +
           `Deposited ~${formatUnits(result.depositAmount, depMeta.decimals)} ${depMeta.symbol} (${formatUsd(depUsd)})\n` +
           `mint: ${result.txLink}\n` +
@@ -3110,6 +3185,27 @@ export function createBot(): Bot {
       } catch (e) {
         const msg = e instanceof Error ? e.message : String(e);
         await ctx.reply(`Unwrap failed: ${msg.slice(0, 300)}`);
+      }
+      return;
+    }
+
+    // Custom v4 create fee %
+    if (s.step === 'await_create_v4_fee') {
+      try {
+        const { parseV4FeePercent, suggestTickSpacingForFee, formatV4FeePercent } =
+          await import('../chain/v4.js');
+        const fee = parseV4FeePercent(text);
+        s.createV4Fee = fee;
+        s.createV4TickSpacing = suggestTickSpacingForFee(fee);
+        s.step = 'confirm_create_v4';
+        await ctx.reply(
+          `Fee set to **${formatV4FeePercent(fee)}** (spacing ${s.createV4TickSpacing}).`,
+          { parse_mode: 'Markdown' },
+        );
+        await showCreateV4Preview(ctx, s);
+      } catch (e) {
+        const msg = e instanceof Error ? e.message : String(e);
+        await ctx.reply(`${msg}\nTry again (e.g. \`3.66\`) or /cancel.`);
       }
       return;
     }
