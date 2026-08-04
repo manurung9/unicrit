@@ -19,6 +19,8 @@ export type FlowStep =
   | 'await_settings_sl'
   | 'confirm_mint'
   | 'confirm_create_v4'
+  | 'pick_create_v4_fee'
+  | 'await_create_v4_fee'
   | 'await_settings_mintvl'
   | 'pick_close'
   | 'await_bridge_amount'
@@ -60,6 +62,9 @@ export type UserSession = {
   createV4Meme?: Address;
   createV4Quote?: Address;
   createV4PreviewText?: string;
+  /** v4 fee in hundredths of a bip (10000 = 1%) */
+  createV4Fee?: number;
+  createV4TickSpacing?: number;
   /** true when user tapped Asset… (keep choice); false for Dep Auto re-pick */
   depositUserPicked?: boolean;
   closeTokenIds?: string[];
