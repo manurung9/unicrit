@@ -14,6 +14,7 @@ import {
 import {
   CHAINS,
   PERMIT2,
+  primaryStableAddress,
   type SupportedChainId,
   txUrl,
 } from '../config.js';
@@ -31,6 +32,7 @@ import {
   V4Position,
   nearestUsableTick,
   TickMath,
+  encodeSqrtRatioX96,
 } from './uniswap.js';
 import {
   fetchUniswapV4PoolsForToken,
@@ -160,6 +162,297 @@ export function computePoolId(key: V4PoolKey): Hex {
 
 function sortCurrencies(a: Address, b: Address): [Address, Address] {
   return a.toLowerCase() < b.toLowerCase() ? [a, b] : [b, a];
+}
+
+/** Default fee tier for newly created meme pools (1%, spacing 200) */
+export const CREATE_V4_FEE = 10_000;
+export const CREATE_V4_TICK_SPACING = 200;
+/** Initialize pool this fraction below DexScreener market (1% = single-sided stable starts slightly below) */
+export const CREATE_V4_BELOW_MARKET_BPS = 100; // 1%
+
+/**
+ * Build PoolKey for meme CA + quote (stable preferred, else wrapped).
+ * Currencies sorted by address (v4 rule). hooks = 0.
+ */
+export function buildCreateV4PoolKey(
+  chainId: SupportedChainId,
+  memeToken: Address,
+  quoteToken?: Address,
+): V4PoolKey {
+  const quote =
+    quoteToken ??
+    primaryStableAddress(chainId) ??
+    CHAINS[chainId].wrapped;
+  if (memeToken.toLowerCase() === quote.toLowerCase()) {
+    throw new Error('Meme token equals quote token');
+  }
+  const [currency0, currency1] = sortCurrencies(memeToken, quote);
+  return {
+    currency0,
+    currency1,
+    fee: CREATE_V4_FEE,
+    tickSpacing: CREATE_V4_TICK_SPACING,
+    hooks: HOOKS_ZERO,
+  };
+}
+
+/**
+ * sqrtPriceX96 for currency1/currency0 from oriented price (quote USD units per 1 meme).
+ * Below-market: pass orientedPrice already reduced.
+ */
+export function sqrtPriceX96FromMemeQuotePrice(params: {
+  poolKey: V4PoolKey;
+  memeToken: Address;
+  /** Quote tokens per 1 meme (e.g. 0.001 USDT per VenusCoin) */
+  quotePerMeme: number;
+  decimals0: number;
+  decimals1: number;
+}): bigint {
+  const { poolKey, memeToken, quotePerMeme, decimals0, decimals1 } = params;
+  if (!(quotePerMeme > 0) || !Number.isFinite(quotePerMeme)) {
+    throw new Error('Invalid quotePerMeme for pool init');
+  }
+  const memeIs0 = poolKey.currency0.toLowerCase() === memeToken.toLowerCase();
+  // Use large fixed-point integers to avoid float dust
+  const Q = 10n ** 18n;
+  // human: 1 meme costs P quote
+  // raw: amountMeme = 10^dM, amountQuote = P * 10^dQ
+  const pQ = BigInt(Math.max(1, Math.round(quotePerMeme * 1e18)));
+  if (memeIs0) {
+    // token0=meme, token1=quote → price = quote/meme
+    const amount0 = 10n ** BigInt(decimals0); // 1 meme
+    const amount1 = (pQ * 10n ** BigInt(decimals1)) / Q;
+    if (amount1 <= 0n) throw new Error('Init price too small for token decimals');
+    return BigInt(encodeSqrtRatioX96(amount1.toString(), amount0.toString()).toString());
+  }
+  // token0=quote, token1=meme → price = meme/quote = 1/P
+  const amount1 = 10n ** BigInt(decimals1); // 1 meme
+  const amount0 = (pQ * 10n ** BigInt(decimals0)) / Q;
+  if (amount0 <= 0n) throw new Error('Init price too small for token decimals');
+  return BigInt(encodeSqrtRatioX96(amount1.toString(), amount0.toString()).toString());
+}
+
+/** DexScreener-oriented market: quote units per 1 meme */
+export async function marketQuotePerMeme(
+  chainId: SupportedChainId,
+  memeToken: Address,
+  quoteToken: Address,
+): Promise<number> {
+  const [memeUsd, quoteUsd] = await Promise.all([
+    getTokenPriceUsd(chainId, memeToken),
+    getTokenPriceUsd(chainId, quoteToken),
+  ]);
+  if (memeUsd == null || memeUsd <= 0) {
+    throw new Error('No DexScreener USD price for meme — cannot set init price');
+  }
+  const q = quoteUsd != null && quoteUsd > 0 ? quoteUsd : 1;
+  return memeUsd / q;
+}
+
+/**
+ * Initialize a new Uniswap v4 pool (no hooks) at ~1% below DexScreener market,
+ * then mint single-sided LP with deposit token (usually stable).
+ */
+export async function createV4PoolAndMintSingleSided(params: {
+  chainId: SupportedChainId;
+  memeToken: Address;
+  /** Defaults to primary stable or WETH/WBNB */
+  quoteToken?: Address;
+  depositToken: Address;
+  balancePercent: number;
+  sizeMode?: SizeMode;
+  fixedAmountHuman?: number;
+  widthPercent: number;
+  edgeBufferPercent?: number;
+  /** bps below market for init (default 100 = 1%) */
+  belowMarketBps?: number;
+}): Promise<V4MintResult & { created: true; initSqrtPriceX96: bigint; marketQuotePerMeme: number }> {
+  const {
+    chainId,
+    memeToken,
+    depositToken,
+    balancePercent,
+    sizeMode,
+    fixedAmountHuman,
+    widthPercent,
+    edgeBufferPercent,
+    belowMarketBps = CREATE_V4_BELOW_MARKET_BPS,
+  } = params;
+
+  const poolKey = buildCreateV4PoolKey(chainId, memeToken, params.quoteToken);
+  const quoteToken =
+    poolKey.currency0.toLowerCase() === memeToken.toLowerCase()
+      ? poolKey.currency1
+      : poolKey.currency0;
+
+  const [meta0, meta1] = await Promise.all([
+    getTokenMeta(chainId, poolKey.currency0),
+    getTokenMeta(chainId, poolKey.currency1),
+  ]);
+
+  const market = await marketQuotePerMeme(chainId, memeToken, quoteToken);
+  const initPrice = market * (1 - belowMarketBps / 10_000);
+  if (!(initPrice > 0)) throw new Error('Init price invalid after below-market adjust');
+
+  const sqrtPriceX96 = sqrtPriceX96FromMemeQuotePrice({
+    poolKey,
+    memeToken,
+    quotePerMeme: initPrice,
+    decimals0: meta0.decimals,
+    decimals1: meta1.decimals,
+  });
+
+  const poolId = computePoolId(poolKey);
+  const posm = CHAINS[chainId].v4PositionManager;
+  const client = getPublicClient(chainId);
+  const wallet = getWalletClient(chainId);
+  const account = getHotWalletAddress();
+
+  // Skip init if pool already exists
+  let already = false;
+  try {
+    const slot = await client.readContract({
+      address: CHAINS[chainId].v4StateView,
+      abi: stateViewAbi,
+      functionName: 'getSlot0',
+      args: [poolId],
+    });
+    const sp = slot[0] as bigint;
+    if (sp > 0n) already = true;
+  } catch {
+    /* not initialized */
+  }
+
+  if (!already) {
+    console.log(
+      `[v4 create] init pool ${poolId.slice(0, 18)}… fee=${poolKey.fee} ` +
+        `market=${market} init=${initPrice} (${belowMarketBps}bps below)`,
+    );
+    try {
+      await client.simulateContract({
+        address: posm,
+        abi: v4PositionManagerAbi,
+        functionName: 'initializePool',
+        args: [
+          {
+            currency0: poolKey.currency0,
+            currency1: poolKey.currency1,
+            fee: poolKey.fee,
+            tickSpacing: poolKey.tickSpacing,
+            hooks: poolKey.hooks,
+          },
+          sqrtPriceX96,
+        ],
+        account,
+      });
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      // Already initialized race
+      if (!/already|initialized|PoolAlreadyInitialized/i.test(msg)) {
+        throw new Error(`v4 initializePool would revert: ${msg.slice(0, 280)}`);
+      }
+      already = true;
+    }
+
+    if (!already) {
+      const hash = await wallet.writeContract({
+        address: posm,
+        abi: v4PositionManagerAbi,
+        functionName: 'initializePool',
+        args: [
+          {
+            currency0: poolKey.currency0,
+            currency1: poolKey.currency1,
+            fee: poolKey.fee,
+            tickSpacing: poolKey.tickSpacing,
+            hooks: poolKey.hooks,
+          },
+          sqrtPriceX96,
+        ],
+        account: wallet.account!,
+        chain: wallet.chain,
+        gas: 500_000n,
+      });
+      const receipt = await client.waitForTransactionReceipt({ hash });
+      if (receipt.status !== 'success') {
+        throw new Error(`initializePool tx reverted: ${hash}`);
+      }
+      console.log(`[v4 create] initialized tx=${hash}`);
+    }
+  }
+
+  const mint = await mintV4SingleSided({
+    chainId,
+    poolId,
+    poolKey,
+    depositToken,
+    balancePercent,
+    sizeMode,
+    fixedAmountHuman,
+    widthPercent,
+    edgeBufferPercent,
+  });
+
+  return {
+    ...mint,
+    created: true,
+    initSqrtPriceX96: sqrtPriceX96,
+    marketQuotePerMeme: market,
+  };
+}
+
+/** Preview text for create-v4 confirm (no on-chain write) */
+export async function describeCreateV4Preview(params: {
+  chainId: SupportedChainId;
+  memeToken: Address;
+  depositToken: Address;
+  balancePercent: number;
+  sizeMode?: SizeMode;
+  fixedAmountHuman?: number;
+  widthPercent: number;
+  belowMarketBps?: number;
+}): Promise<{ text: string; poolKey: V4PoolKey; market: number; initPrice: number }> {
+  const poolKey = buildCreateV4PoolKey(params.chainId, params.memeToken);
+  const quoteToken =
+    poolKey.currency0.toLowerCase() === params.memeToken.toLowerCase()
+      ? poolKey.currency1
+      : poolKey.currency0;
+  const [memeMeta, quoteMeta, depMeta] = await Promise.all([
+    getTokenMeta(params.chainId, params.memeToken),
+    getTokenMeta(params.chainId, quoteToken),
+    getTokenMeta(params.chainId, params.depositToken),
+  ]);
+  const market = await marketQuotePerMeme(params.chainId, params.memeToken, quoteToken);
+  const bps = params.belowMarketBps ?? CREATE_V4_BELOW_MARKET_BPS;
+  const initPrice = market * (1 - bps / 10_000);
+  const eff = await getEffectiveDepositBalance(params.chainId, params.depositToken);
+  const amount = resolveDepositAmount(eff.effective, {
+    sizeMode: params.sizeMode ?? 'percent',
+    balancePercent: params.balancePercent,
+    fixedAmountHuman: params.fixedAmountHuman ?? 0.1,
+    decimals: depMeta.decimals,
+    symbol: depMeta.symbol,
+  });
+  const sizeLabel =
+    (params.sizeMode ?? 'percent') === 'fixed'
+      ? `${params.fixedAmountHuman ?? 0.1} fixed`
+      : `${params.balancePercent}%`;
+  const px = (await getTokenPriceUsd(params.chainId, params.depositToken)) ?? 0;
+  const valueUsd = humanToFloat(amount, depMeta.decimals) * px;
+
+  const text =
+    `🆕 Create Uniswap v4 pool + mint\n` +
+    `Pair: ${memeMeta.symbol}/${quoteMeta.symbol}\n` +
+    `Fee ${(CREATE_V4_FEE / 10_000).toFixed(2)}% · spacing ${CREATE_V4_TICK_SPACING} · no hooks\n` +
+    `Market (DexScreener): ${market.toPrecision(6)} ${memeMeta.symbol}/${quoteMeta.symbol}\n` +
+    `Init price: ${initPrice.toPrecision(6)} (${bps / 100}% below market)\n` +
+    `Width ${params.widthPercent}% single-sided ${depMeta.symbol}\n` +
+    `Deposit: ${formatUnits(amount, depMeta.decimals)} ${depMeta.symbol} (${sizeLabel}` +
+    (px > 0 ? ` · ${formatUsd(valueUsd)}` : '') +
+    `)\n` +
+    `⚠️ New empty pool — you set the first price; use at your own risk.`;
+
+  return { text, poolKey, market, initPrice };
 }
 
 /**

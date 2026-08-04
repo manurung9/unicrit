@@ -453,9 +453,13 @@ export async function buildQuickMintConfirm(
 }> {
   if (!s.chainId) throw new Error('No chain set — /settings or /chain first');
 
-  const pools = await listPoolsForToken(s.chainId, ca);
+  const { DEFAULT_PREFS } = await import('../db/index.js');
+  const minTvl = DEFAULT_PREFS.minTvlUsd;
+  const pools = await listPoolsForToken(s.chainId, ca, minTvl);
   if (!pools.length) {
-    throw new Error('No Uniswap v3/v4 pools for this token on the selected chain');
+    throw new Error(
+      `No Uniswap v3/v4 pools (min TVL $${minTvl.toLocaleString()}) — paste CA in chat to create a v4 pool`,
+    );
   }
 
   const pool = pools[0]!;

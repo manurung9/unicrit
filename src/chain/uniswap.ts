@@ -22,6 +22,7 @@ export const {
   TICK_SPACINGS,
   tickToPrice,
   priceToClosestTick,
+  encodeSqrtRatioX96,
 } = v3Sdk;
 
 export const {

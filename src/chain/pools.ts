@@ -17,7 +17,7 @@ import {
 import { getTokenMeta, type TokenMeta } from './tokens.js';
 import { listV4PoolsForToken, type ListedV4Pool, type V4PoolKey } from './v4.js';
 
-/** Hide dust / noise pools in the picker (USD TVL) */
+/** Default min TVL when prefs not passed (USD) */
 export const MIN_POOL_TVL_USD = 2_000;
 
 export type PoolInfo = {
@@ -60,7 +60,9 @@ const ZERO = '0x0000000000000000000000000000000000000000';
 export async function listPoolsForToken(
   chainId: SupportedChainId,
   tokenCa: Address,
+  minTvlUsd: number = MIN_POOL_TVL_USD,
 ): Promise<ListedPool[]> {
+  const minTvl = Math.max(0, minTvlUsd);
   const [v3, v4] = await Promise.all([
     listV3PoolsForToken(chainId, tokenCa),
     listV4PoolsForToken(chainId, tokenCa).catch((e) => {
@@ -89,15 +91,15 @@ export async function listPoolsForToken(
     ),
   ];
 
-  const filtered = merged.filter((p) => (p.tvlUsd ?? 0) >= MIN_POOL_TVL_USD);
+  const filtered = merged.filter((p) => (p.tvlUsd ?? 0) >= minTvl);
   filtered.sort((a, b) => b.tvlUsd - a.tvlUsd);
   if (merged.length && !filtered.length) {
     console.warn(
-      `[pools] all ${merged.length} pool(s) below min TVL $${MIN_POOL_TVL_USD}`,
+      `[pools] all ${merged.length} pool(s) below min TVL $${minTvl}`,
     );
   } else if (merged.length > filtered.length) {
     console.log(
-      `[pools] showing ${filtered.length}/${merged.length} (min TVL $${MIN_POOL_TVL_USD})`,
+      `[pools] showing ${filtered.length}/${merged.length} (min TVL $${minTvl})`,
     );
   }
   return filtered;

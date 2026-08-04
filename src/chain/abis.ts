@@ -358,6 +358,33 @@ export const stateViewAbi = [
 export const v4PositionManagerAbi = [
   {
     type: 'function',
+    name: 'initializePool',
+    stateMutability: 'payable',
+    inputs: [
+      {
+        name: 'key',
+        type: 'tuple',
+        components: [
+          { name: 'currency0', type: 'address' },
+          { name: 'currency1', type: 'address' },
+          { name: 'fee', type: 'uint24' },
+          { name: 'tickSpacing', type: 'int24' },
+          { name: 'hooks', type: 'address' },
+        ],
+      },
+      { name: 'sqrtPriceX96', type: 'uint160' },
+    ],
+    outputs: [{ name: 'tick', type: 'int24' }],
+  },
+  {
+    type: 'function',
+    name: 'multicall',
+    stateMutability: 'payable',
+    inputs: [{ name: 'data', type: 'bytes[]' }],
+    outputs: [{ type: 'bytes[]' }],
+  },
+  {
+    type: 'function',
     name: 'modifyLiquidities',
     stateMutability: 'payable',
     inputs: [

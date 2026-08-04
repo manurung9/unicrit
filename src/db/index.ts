@@ -51,6 +51,11 @@ export type UserPrefs = {
   slPercent: number;
   /** If false, Close buttons skip confirmation and exit immediately */
   closeConfirm: boolean;
+  /**
+   * Min pool TVL (USD) for CA pool picker. 0 = show all discovered pools.
+   * Default 2000.
+   */
+  minTvlUsd: number;
 };
 
 type PositionRow = {
@@ -135,7 +140,16 @@ export const DEFAULT_PREFS: UserPrefs = {
   tpPercent: 10,
   slPercent: 15,
   closeConfirm: true,
+  minTvlUsd: 2_000,
 };
+
+export const MIN_TVL_PRESETS = [0, 500, 2_000, 5_000, 10_000] as const;
+
+export function parseMinTvlUsd(v: unknown, fallback = DEFAULT_PREFS.minTvlUsd): number {
+  const n = Number(v);
+  if (!Number.isFinite(n) || n < 0 || n > 100_000_000) return fallback;
+  return Math.round(n);
+}
 
 /** Range width 1–99 inclusive */
 export function parseWidthPercent(v: unknown, fallback = 20): number {
@@ -206,6 +220,7 @@ export function getUserPrefs(telegramUserId: number): UserPrefs {
     tpPercent: parseTpSlPercent(p.tpPercent, DEFAULT_PREFS.tpPercent),
     slPercent: parseTpSlPercent(p.slPercent, DEFAULT_PREFS.slPercent),
     closeConfirm: parseBool(p.closeConfirm, true),
+    minTvlUsd: parseMinTvlUsd(p.minTvlUsd, DEFAULT_PREFS.minTvlUsd),
   };
 }
 

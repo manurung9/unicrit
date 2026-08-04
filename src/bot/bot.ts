@@ -10,6 +10,7 @@ import {
   dexLabel,
   isSupportedChainId,
   parseDexCode,
+  primaryStableAddress,
   primaryStableSymbol,
   txUrl,
   type DexId,
@@ -46,7 +47,7 @@ import {
   shortAddress,
   normalizePk,
 } from '../wallet/keys.js';
-import { listPoolsForToken, MIN_POOL_TVL_USD } from '../chain/pools.js';
+import { listPoolsForToken } from '../chain/pools.js';
 import { describeMintPreview, mintSingleSided } from '../chain/mint.js';
 import { formatPositionLine, listPositions, listPositionsFast } from '../chain/positions.js';
 import { claimFees, closePosition } from '../chain/close.js';
@@ -76,10 +77,12 @@ import {
   setPositionLabel,
   formatSizePref,
   FIXED_AMOUNT_PRESETS,
+  MIN_TVL_PRESETS,
   getTrackedPosition,
   setPositionTpSl,
   listTpSlEnrolledPositions,
   parseWidthPercent,
+  parseMinTvlUsd,
 } from '../db/index.js';
 import { computePositionPnl, portfolioSummary, buildPositionHistory } from '../pnl/compute.js';
 import { renderPnlCard } from '../pnl/card.js';
@@ -312,6 +315,194 @@ export function createBot(): Bot {
         `Current: ${p.widthPercent}%\n/cancel to abort.`,
       { parse_mode: 'Markdown' },
     );
+  });
+
+  bot.callbackQuery(/^set:mintvl:(\d+)$/, async (ctx) => {
+    if (!(await requireAuth(ctx))) return;
+    const n = Number(ctx.match![1]);
+    setUserPrefs(ctx.from!.id, { minTvlUsd: parseMinTvlUsd(n) });
+    await ctx.answerCallbackQuery({
+      text: n === 0 ? 'Min TVL: show all' : `Min TVL $${n.toLocaleString()}`,
+    });
+    await replySettings(ctx, true);
+  });
+
+  bot.callbackQuery('set:mintvl:custom', async (ctx) => {
+    if (!(await requireAuth(ctx))) return;
+    const s = getSession(ctx.from!.id);
+    s.step = 'await_settings_mintvl';
+    await ctx.answerCallbackQuery();
+    await ctx.reply(
+      'Send min pool TVL in USD (e.g. `1500` or `0` for all pools):',
+      { parse_mode: 'Markdown' },
+    );
+  });
+
+  // ── Create Uniswap v4 pool (when no/insufficient pools) ─────────────
+  bot.callbackQuery('createv4:preview', async (ctx) => {
+    if (!(await requireAuth(ctx))) return;
+    const s = getSession(ctx.from!.id);
+    const meme = s.createV4Meme ?? s.tokenCa;
+    if (!meme) {
+      await ctx.answerCallbackQuery({ text: 'Session expired — paste CA again' });
+      return;
+    }
+    await ctx.answerCallbackQuery({ text: 'Building create preview…' });
+    try {
+      const prefs = getUserPrefs(ctx.from!.id);
+      // Prefer stable deposit for new single-sided buy-dip LP
+      const quote = s.createV4Quote ?? primaryStableAddress(s.chainId) ?? CHAINS[s.chainId].wrapped;
+      let deposit = quote;
+      if (prefs.depositMode === 'wrapped') deposit = CHAINS[s.chainId].wrapped;
+      else if (prefs.depositMode === 'stable' || prefs.depositMode === 'auto') {
+        deposit = primaryStableAddress(s.chainId) ?? CHAINS[s.chainId].wrapped;
+      }
+
+      const { describeCreateV4Preview } = await import('../chain/v4.js');
+      const preview = await describeCreateV4Preview({
+        chainId: s.chainId,
+        memeToken: meme,
+        depositToken: deposit,
+        balancePercent: s.balancePercent,
+        sizeMode: s.sizeMode,
+        fixedAmountHuman: s.fixedAmountHuman,
+        widthPercent: s.widthPercent,
+      });
+      s.createV4Meme = meme;
+      s.createV4Quote = quote;
+      s.depositToken = deposit;
+      s.depositSymbol = (await getTokenMeta(s.chainId, deposit)).symbol;
+      s.createV4PreviewText = preview.text;
+      s.step = 'confirm_create_v4';
+      const kb = new InlineKeyboard()
+        .text('✅ Create pool + mint', 'createv4:go')
+        .row()
+        .text('❌ Cancel', 'createv4:cancel');
+      try {
+        await ctx.editMessageText(preview.text, { reply_markup: kb });
+      } catch {
+        await ctx.reply(preview.text, { reply_markup: kb });
+      }
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      await ctx.reply(`Create v4 preview failed:\n${msg.slice(0, 400)}`);
+    }
+  });
+
+  bot.callbackQuery('createv4:cancel', async (ctx) => {
+    if (!(await requireAuth(ctx))) return;
+    const s = getSession(ctx.from!.id);
+    s.createV4Meme = undefined;
+    s.createV4Quote = undefined;
+    s.createV4PreviewText = undefined;
+    s.step = 'idle';
+    await ctx.answerCallbackQuery({ text: 'Cancelled' });
+    try {
+      await ctx.editMessageText('Create v4 cancelled.');
+    } catch {
+      await ctx.reply('Create v4 cancelled.');
+    }
+  });
+
+  bot.callbackQuery('createv4:go', async (ctx) => {
+    if (!(await requireAuth(ctx))) return;
+    const s = getSession(ctx.from!.id);
+    const meme = s.createV4Meme ?? s.tokenCa;
+    const deposit = s.depositToken;
+    if (!meme || !deposit) {
+      await ctx.answerCallbackQuery({ text: 'Session expired — paste CA again' });
+      return;
+    }
+    await ctx.answerCallbackQuery({ text: 'Creating v4 pool…' });
+    try {
+      await ctx.editMessageText('⏳ Initializing Uniswap v4 pool + minting…');
+    } catch {
+      await ctx.reply('⏳ Initializing Uniswap v4 pool + minting…');
+    }
+    try {
+      const { createV4PoolAndMintSingleSided } = await import('../chain/v4.js');
+      const result = await createV4PoolAndMintSingleSided({
+        chainId: s.chainId,
+        memeToken: meme,
+        quoteToken: s.createV4Quote,
+        depositToken: deposit,
+        balancePercent: s.balancePercent,
+        sizeMode: s.sizeMode,
+        fixedAmountHuman: s.fixedAmountHuman,
+        widthPercent: s.widthPercent,
+      });
+
+      const depMeta = await getTokenMeta(s.chainId, deposit);
+      const depHuman = humanToFloat(result.depositAmount, depMeta.decimals);
+      const depUsd = ((await getTokenPriceUsd(s.chainId, deposit)) ?? 0) * depHuman;
+
+      recordOpenPosition({
+        chainId: s.chainId,
+        tokenId: result.tokenId.toString(),
+        poolAddress: String(result.poolAddress),
+        token0: result.token0,
+        token1: result.token1,
+        fee: result.fee,
+        tickLower: result.tickLower,
+        tickUpper: result.tickUpper,
+        protocol: 'v4',
+        dex: 'uniswap',
+      });
+      recordLedger({
+        chainId: s.chainId,
+        tokenId: result.tokenId.toString(),
+        kind: 'deposit',
+        tokenAddress: deposit,
+        amountRaw: result.depositAmount.toString(),
+        amountHuman: depHuman,
+        usd: depUsd,
+        txHash: result.hash,
+      });
+
+      const meta0 = await getTokenMeta(s.chainId, result.token0);
+      const meta1 = await getTokenMeta(s.chainId, result.token1);
+      const core = new Set(['WETH', 'WBNB', 'USDC', 'USDG', 'USDT', 'ETH', 'BNB']);
+      const name = !core.has(meta0.symbol.toUpperCase())
+        ? meta0.symbol
+        : !core.has(meta1.symbol.toUpperCase())
+          ? meta1.symbol
+          : `${meta0.symbol}/${meta1.symbol}`;
+      setPositionLabel(s.chainId, result.tokenId.toString(), name);
+
+      const compact = formatCompactRange({
+        chainId: s.chainId,
+        token0: result.token0,
+        token1: result.token1,
+        decimals0: meta0.decimals,
+        decimals1: meta1.decimals,
+        symbol0: meta0.symbol,
+        symbol1: meta1.symbol,
+        tickLower: result.tickLower,
+        tickUpper: result.tickUpper,
+        currentTick: result.currentTick,
+      });
+      const uniLink = uniswapPositionUrl(s.chainId, result.tokenId, 'v4', 'uniswap');
+
+      s.createV4Meme = undefined;
+      s.createV4Quote = undefined;
+      s.createV4PreviewText = undefined;
+      resetFlow(ctx.from!.id);
+      getSession(ctx.from!.id).chainId = s.chainId;
+
+      await ctx.reply(
+        `✅ Created v4 pool + minted **${name} #${result.tokenId}**\n` +
+          `Init ~1% below DexScreener market\n` +
+          `Range: ${compact}\n` +
+          `Deposited ~${formatUnits(result.depositAmount, depMeta.decimals)} ${depMeta.symbol} (${formatUsd(depUsd)})\n` +
+          `mint: ${result.txLink}\n` +
+          `${uniLink}`,
+        { parse_mode: 'Markdown', link_preview_options: { is_disabled: true } },
+      );
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      console.error('[createv4 failed]', msg);
+      await ctx.reply(`Create v4 failed:\n${msg.slice(0, 500)}`);
+    }
   });
 
   bot.callbackQuery(/^set:closeconfirm:(on|off)$/, async (ctx) => {
@@ -2923,6 +3114,26 @@ export function createBot(): Bot {
       return;
     }
 
+    // Custom min TVL from /settings
+    if (s.step === 'await_settings_mintvl') {
+      const n = Number(text.replace(/[$,_\s]/g, '').replace(',', '.').trim());
+      if (!Number.isFinite(n) || n < 0 || n > 100_000_000) {
+        await ctx.reply('Enter a min TVL in USD (0–100000000), e.g. `2000` or `0`.');
+        return;
+      }
+      const cleaned = parseMinTvlUsd(n);
+      setUserPrefs(ctx.from!.id, { minTvlUsd: cleaned });
+      s.step = 'idle';
+      await ctx.reply(
+        cleaned === 0
+          ? 'Min pool TVL: **show all**.'
+          : `Min pool TVL set to **$${cleaned.toLocaleString()}**.`,
+        { parse_mode: 'Markdown' },
+      );
+      await replySettings(ctx);
+      return;
+    }
+
     // Custom default TP% from /settings
     if (s.step === 'await_settings_tp') {
       const n = Number(text.replace(/%/g, '').replace(',', '.').trim());
@@ -3002,25 +3213,40 @@ export function createBot(): Bot {
         return;
       }
 
+      const prefs = getUserPrefs(ctx.from!.id);
       await ctx.reply(
         `Fetching Uniswap${s.chainId === 56 ? '/PancakeSwap' : ''} v3/v4 pools on ${CHAINS[s.chainId].name}…\n` +
-          `(width ${s.widthPercent}% · size ${formatSizePref(s)} · deposit ${s.depositMode})`,
+          `(width ${s.widthPercent}% · size ${formatSizePref(s)} · deposit ${s.depositMode}` +
+          ` · min TVL $${prefs.minTvlUsd.toLocaleString()})`,
       );
       try {
-        const pools = await listPoolsForToken(s.chainId, ca);
+        const pools = await listPoolsForToken(s.chainId, ca, prefs.minTvlUsd);
+        s.tokenCa = ca;
         if (!pools.length) {
+          const quote =
+            primaryStableAddress(s.chainId) ?? CHAINS[s.chainId].wrapped;
+          const kb = new InlineKeyboard()
+            .text('🆕 Create v4 pool + mint', 'createv4:preview')
+            .row()
+            .text('❌ Cancel', 'createv4:cancel');
+          s.createV4Meme = ca;
+          s.createV4Quote = quote;
+          s.step = 'confirm_create_v4';
           await ctx.reply(
-            `No Uniswap${s.chainId === 56 ? '/PancakeSwap' : ''} v3/v4 pools with TVL ≥ $${MIN_POOL_TVL_USD.toLocaleString()} ` +
-              `on ${CHAINS[s.chainId].name} for this token.`,
+            `No Uniswap${s.chainId === 56 ? '/PancakeSwap' : ''} pools with TVL ≥ $${prefs.minTvlUsd.toLocaleString()} ` +
+              `on ${CHAINS[s.chainId].name}.\n\n` +
+              `You can **create a Uniswap v4 pool** (1% fee) initialized **1% below** DexScreener market, ` +
+              `then mint single-sided LP with your deposit settings.`,
+            { reply_markup: kb, parse_mode: 'Markdown' },
           );
           return;
         }
-        s.tokenCa = ca;
         s.pools = pools.slice(0, 20);
         s.selectedPool = undefined;
         s.depositToken = undefined;
         s.depositSymbol = undefined;
         s.depositUserPicked = false;
+        s.createV4Meme = undefined;
         s.step = 'pick_pool';
         const kb = new InlineKeyboard();
         s.pools.forEach((p, i) => {
@@ -3037,8 +3263,11 @@ export function createBot(): Bot {
             `pool:${i}`,
           ).row();
         });
+        kb.text('🆕 Create new v4 pool…', 'createv4:preview').row();
+        s.createV4Meme = ca;
+        s.createV4Quote = primaryStableAddress(s.chainId) ?? CHAINS[s.chainId].wrapped;
         await ctx.reply(
-          `Found ${s.pools.length} pool(s). Pick one:`,
+          `Found ${s.pools.length} pool(s). Pick one (or create v4):`,
           { reply_markup: kb },
         );
       } catch (e) {
@@ -4304,6 +4533,7 @@ async function replySettings(ctx: Context, edit = false): Promise<void> {
     `  e.g. 0.1 WETH · ~$X  or  50 USDG/USDT/USDC · ~$50\n` +
     `  Custom: tap Custom width / Custom% / Custom fix, then type a number\n` +
     `Deposit: ${depLabel}\n` +
+    `Min pool TVL: ${prefs.minTvlUsd === 0 ? 'all' : `$${prefs.minTvlUsd.toLocaleString()}`}\n` +
     `Close auto-swap: ${closeLabel}\n` +
     `Close confirm: ${prefs.closeConfirm ? 'ON (ask first)' : 'OFF (instant)'}\n` +
     `Mint ${native}→${stableName}: ${prefs.autoSwapEthToStable ? 'ON' : 'OFF'}\n` +
@@ -4320,9 +4550,13 @@ async function replySettings(ctx: Context, edit = false): Promise<void> {
   const isCustomFix =
     prefs.sizeMode === 'fixed' &&
     !(FIXED_AMOUNT_PRESETS as readonly number[]).includes(prefs.fixedAmountHuman);
+  const isCustomMinTvl = !(MIN_TVL_PRESETS as readonly number[]).includes(prefs.minTvlUsd);
   const customWidthLabel = isCustomWidth ? `Custom ${prefs.widthPercent}%` : 'Custom width';
   const customPctLabel = isCustomPct ? `Custom ${prefs.balancePercent}%` : 'Custom %';
   const customFixLabel = isCustomFix ? `Custom ${prefs.fixedAmountHuman}` : 'Custom fix';
+  const customMinTvlLabel = isCustomMinTvl
+    ? `TVL $${prefs.minTvlUsd.toLocaleString()}`
+    : 'Custom TVL';
 
   const kb = new InlineKeyboard()
     // Chain
@@ -4384,6 +4618,15 @@ async function replySettings(ctx: Context, edit = false): Promise<void> {
       'set:dep:wrapped',
     )
     .text(mark(prefs.depositMode === 'stable', 'Stable'), 'set:dep:stable')
+    .row()
+    // Min pool TVL filter
+    .text(mark(prefs.minTvlUsd === 0, 'TVL all'), 'set:mintvl:0')
+    .text(mark(prefs.minTvlUsd === 500, 'TVL $500'), 'set:mintvl:500')
+    .text(mark(prefs.minTvlUsd === 2_000, 'TVL $2k'), 'set:mintvl:2000')
+    .row()
+    .text(mark(prefs.minTvlUsd === 5_000, 'TVL $5k'), 'set:mintvl:5000')
+    .text(mark(prefs.minTvlUsd === 10_000, 'TVL $10k'), 'set:mintvl:10000')
+    .text(mark(isCustomMinTvl, customMinTvlLabel), 'set:mintvl:custom')
     .row()
     // Close auto-swap: off | eth | usdg
     .text(mark(prefs.closeSwapTarget === 'off', 'Close OFF'), 'set:close:off')

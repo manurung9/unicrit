@@ -18,6 +18,8 @@ export type FlowStep =
   | 'await_settings_tp'
   | 'await_settings_sl'
   | 'confirm_mint'
+  | 'confirm_create_v4'
+  | 'await_settings_mintvl'
   | 'pick_close'
   | 'await_bridge_amount'
   | 'bridge_confirm'
@@ -54,6 +56,10 @@ export type UserSession = {
    * First ✅ shows risk confirm; second (mint:confirm:force) actually mints.
    */
   mintPriceMismatch?: boolean;
+  /** Pending create-v4 flow (no existing pool for this CA) */
+  createV4Meme?: Address;
+  createV4Quote?: Address;
+  createV4PreviewText?: string;
   /** true when user tapped Asset… (keep choice); false for Dep Auto re-pick */
   depositUserPicked?: boolean;
   closeTokenIds?: string[];
