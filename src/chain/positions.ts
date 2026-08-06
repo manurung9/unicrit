@@ -809,9 +809,39 @@ export async function listPositionsFast(
     console.log(`[list-fast] chain=${chainId} zombies cleaned=${zombiesCleaned}`);
   }
 
-  // Early exit with ownership-verified positions only.
-  // If none of the DB ids belong to this wallet → full discover for this wallet.
-  if (allActive.length > 0) {
+  // Completeness check: DB targeted path misses externally-minted v4 NFTs and
+  // positions wrongly marked empty-shell. POSM balanceOf includes empty shells;
+  // if wallet holds more NFTs than live v4 we found, full discover (which
+  // re-probes shells for liquidity).
+  let needFullScan = allActive.length === 0 || rpcUncertain.size > 0;
+  if (!needFullScan) {
+    try {
+      const { CHAINS } = await import('../config.js');
+      const { getHotWalletAddress, getPublicClient } = await import('./clients.js');
+      const { v4PositionManagerAbi } = await import('./abis.js');
+      const client = getPublicClient(chainId);
+      const bal = (await client.readContract({
+        address: CHAINS[chainId].v4PositionManager,
+        abi: v4PositionManagerAbi,
+        functionName: 'balanceOf',
+        args: [getHotWalletAddress()],
+      })) as bigint;
+      if (Number(bal) > activeV4.length) {
+        needFullScan = true;
+        console.log(
+          `[list-fast] chain=${chainId} incomplete bal=${bal} activeV4=${activeV4.length} → full scan`,
+        );
+      }
+    } catch (e) {
+      needFullScan = true;
+      console.warn(
+        '[list-fast] balanceOf check failed',
+        e instanceof Error ? e.message : e,
+      );
+    }
+  }
+
+  if (!needFullScan) {
     console.log(
       `[list-fast] chain=${chainId} targeted=${allActive.length} v3=${activeV3.length} v4=${activeV4.length} zombies=${zombiesCleaned} uncertain=${rpcUncertain.size} ${Date.now() - t0}ms`,
     );
@@ -819,7 +849,7 @@ export async function listPositionsFast(
   }
 
   console.log(
-    `[list-fast] chain=${chainId} targeted=0/${dbOpenIds.length} → full scan`,
+    `[list-fast] chain=${chainId} targeted=${allActive.length}/${dbOpenIds.length} → full scan`,
   );
   const full = await listPositions(chainId);
   console.log(`[list-fast] chain=${chainId} full total=${full.length} ${Date.now() - t0}ms`);

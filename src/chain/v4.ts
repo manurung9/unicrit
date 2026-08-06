@@ -1791,16 +1791,93 @@ async function filterOwnedTokenIds(
   return owned;
 }
 
+/** Parse tokenId from Alchemy transfer payloads. */
+function parseAlchemyTokenId(raw: string | undefined): string | null {
+  if (!raw) return null;
+  try {
+    return BigInt(raw).toString();
+  } catch {
+    try {
+      return BigInt(raw.startsWith('0x') ? raw : `0x${raw}`).toString();
+    } catch {
+      return null;
+    }
+  }
+}
+
 /**
- * Discover v4 PositionManager NFTs for the hot wallet (fast path).
+ * Collect POSM tokenIds ever transferred to/from owner via Alchemy.
+ * Includes empty-shell ids — caller decides what to load.
+ */
+async function alchemyPosmTransferIds(
+  rpc: string,
+  posm: Address,
+  owner: Address,
+): Promise<Set<string>> {
+  const ids = new Set<string>();
+  const directions: Array<'to' | 'from'> = ['to', 'from'];
+
+  for (const dir of directions) {
+    let pageKey: string | undefined;
+    for (let page = 0; page < 10; page++) {
+      const params: Record<string, unknown> = {
+        fromBlock: '0x0',
+        toBlock: 'latest',
+        contractAddresses: [posm],
+        category: ['erc721'],
+        withMetadata: false,
+        excludeZeroValue: false,
+        maxCount: '0x3e8',
+      };
+      if (dir === 'to') params.toAddress = owner;
+      else params.fromAddress = owner;
+      if (pageKey) params.pageKey = pageKey;
+
+      const res = await fetch(rpc, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 1,
+          method: 'alchemy_getAssetTransfers',
+          params: [params],
+        }),
+        signal: AbortSignal.timeout(12_000),
+      });
+      const j = (await res.json()) as {
+        result?: {
+          transfers?: { tokenId?: string; erc721TokenId?: string }[];
+          pageKey?: string;
+        };
+        error?: { message?: string };
+      };
+      if (j.error?.message) {
+        console.warn(
+          `[v4] alchemy_getAssetTransfers ${dir}:`,
+          j.error.message.slice(0, 120),
+        );
+        break;
+      }
+      for (const tr of j.result?.transfers ?? []) {
+        const id = parseAlchemyTokenId(tr.tokenId ?? tr.erc721TokenId);
+        if (id) ids.add(id);
+      }
+      pageKey = j.result?.pageKey;
+      if (!pageKey) break;
+    }
+  }
+  return ids;
+}
+
+/**
+ * Discover v4 PositionManager NFTs currently owned by the hot wallet.
  *
- * POSM is not ERC721Enumerable. Heavy getLogs/reverse-scan made /list hang on BSC.
- *
- * Order:
- * 1) balanceOf — if 0, only verify open ledger ids and return
- * 2) open (+ recent closed) ledger ids
- * 3) Alchemy getNFTsForOwner when available (optional)
- * 4) short reverse-scan only if still short of balanceOf (≤80 ids)
+ * POSM is not ERC721Enumerable. Strategy:
+ * 1) balanceOf
+ * 2) DB open + closed + empty-shell candidates (never drop shells from discovery)
+ * 3) Alchemy asset transfers (to+from) when RPC is Alchemy
+ * 4) reverse-scan recent nextTokenId range if still short of balanceOf
+ * 5) ownerOf filter → only currently held NFTs
  */
 async function discoverV4TokenIds(chainId: SupportedChainId): Promise<bigint[]> {
   const t0 = Date.now();
@@ -1822,39 +1899,13 @@ async function discoverV4TokenIds(chainId: SupportedChainId): Promise<bigint[]> 
   }
 
   const balNum = Number(bal);
-
-  // Trusted-source fast path: balanceOf matches tracked (open + empty shells)
-  // → wallet only holds positions we already know about
-  const tracked = trackedNftCount(chainId);
-  if (balNum > 0 && balNum === tracked.total) {
-    const knownIds = new Set([
-      ...listTrackedTokenIds(chainId, 'open'),
-      ...getEmptyShells(chainId),
-    ]);
-    const owned = await filterOwnedTokenIds(chainId, posm, ownerLc, knownIds);
-    console.log(
-      `[v4] fast-path chain=${chainId} balanceOf=${balNum} tracked=${tracked.total} owned=${owned.length} ${Date.now() - t0}ms`,
-    );
-    return owned;
-  }
-
-  // Full discovery needed — but skip known empty shells
-  const emptyShells = getEmptyShells(chainId);
   const ids = new Set<string>();
 
-  // Start with tracked open positions
-  for (const id of listTrackedTokenIds(chainId, 'open')) {
-    ids.add(id);
-  }
+  // Always seed from local knowledge (incl. empty shells — may have been wrong)
+  for (const id of listTrackedTokenIds(chainId, 'open')) ids.add(id);
+  for (const id of listTrackedTokenIds(chainId, 'closed')) ids.add(id);
+  for (const id of getEmptyShells(chainId)) ids.add(id);
 
-  // Add closed positions that might still be held (but skip known empties)
-  if (balNum > 0) {
-    for (const id of listTrackedTokenIds(chainId, 'closed')) {
-      if (!emptyShells.has(id)) ids.add(id);
-    }
-  }
-
-  // Fast path: no v4 NFTs → verify tracked + return
   if (bal === 0n) {
     const owned = ids.size
       ? await filterOwnedTokenIds(chainId, posm, ownerLc, ids)
@@ -1865,62 +1916,15 @@ async function discoverV4TokenIds(chainId: SupportedChainId): Promise<bigint[]> 
     return owned;
   }
 
-  // Alchemy: getAssetTransfers (erc721)
+  // Alchemy: full transfer history (do NOT skip empty shells here)
   const rpc = config.rpc[chainId];
   if (rpc.includes('alchemy.com') || rpc.includes('g.alchemy.com')) {
     try {
-      let pageKey: string | undefined;
-      for (let page = 0; page < 5; page++) {
-        const params: Record<string, unknown> = {
-          fromBlock: '0x0',
-          toBlock: 'latest',
-          toAddress: owner,
-          contractAddresses: [posm],
-          category: ['erc721'],
-          withMetadata: false,
-          excludeZeroValue: false,
-          maxCount: '0x3e8',
-        };
-        if (pageKey) params.pageKey = pageKey;
-        const res = await fetch(rpc, {
-          method: 'POST',
-          headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({
-            jsonrpc: '2.0',
-            id: 1,
-            method: 'alchemy_getAssetTransfers',
-            params: [params],
-          }),
-          signal: AbortSignal.timeout(8_000),
-        });
-        const j = (await res.json()) as {
-          result?: {
-            transfers?: { tokenId?: string; erc721TokenId?: string }[];
-            pageKey?: string;
-          };
-          error?: { message?: string };
-        };
-        if (j.error?.message) {
-          console.warn('[v4] alchemy_getAssetTransfers', j.error.message.slice(0, 120));
-          break;
-        }
-        for (const tr of j.result?.transfers ?? []) {
-          const raw = tr.tokenId ?? tr.erc721TokenId;
-          if (raw) {
-            try {
-              const id = BigInt(raw).toString();
-              if (!emptyShells.has(id)) ids.add(id);
-            } catch {
-              try {
-                const id = BigInt(raw.startsWith('0x') ? raw : `0x${raw}`).toString();
-                if (!emptyShells.has(id)) ids.add(id);
-              } catch { /* skip */ }
-            }
-          }
-        }
-        pageKey = j.result?.pageKey;
-        if (!pageKey) break;
-      }
+      const alchemyIds = await alchemyPosmTransferIds(rpc, posm, owner);
+      for (const id of alchemyIds) ids.add(id);
+      console.log(
+        `[v4] alchemy transfers chain=${chainId} uniqueIds=${alchemyIds.size}`,
+      );
     } catch (e) {
       console.warn(
         '[v4] alchemy transfers failed',
@@ -1929,10 +1933,10 @@ async function discoverV4TokenIds(chainId: SupportedChainId): Promise<bigint[]> 
     }
   }
 
-  // Verify current candidates
+  // Verify current ownership of all candidates
   let owned = await filterOwnedTokenIds(chainId, posm, ownerLc, ids);
 
-  // Short reverse-scan only if missing positions (bounded, not exhaustive)
+  // If still short of balanceOf, reverse-scan recent mints (wider than before)
   if (BigInt(owned.length) < bal) {
     let nextId = 0n;
     try {
@@ -1945,18 +1949,22 @@ async function discoverV4TokenIds(chainId: SupportedChainId): Promise<bigint[]> 
       nextId = 0n;
     }
     if (nextId > 1n) {
-      const maxScan = 80n;
+      // Up to 400 recent ids — cheap multicall ownerOf; needed when Alchemy incomplete
+      const maxScan = 400n;
+      const have = new Set(owned.map((x) => x.toString()));
       const toCheck: string[] = [];
       let scanned = 0n;
       for (let id = nextId - 1n; id > 0n && scanned < maxScan; id--, scanned++) {
         const s = id.toString();
-        if (!ids.has(s) && !emptyShells.has(s)) toCheck.push(s);
+        if (!have.has(s) && !ids.has(s)) toCheck.push(s);
       }
       if (toCheck.length) {
         const more = await filterOwnedTokenIds(chainId, posm, ownerLc, toCheck);
-        const have = new Set(owned.map((x) => x.toString()));
         for (const id of more) {
-          if (!have.has(id.toString())) owned.push(id);
+          if (!have.has(id.toString())) {
+            owned.push(id);
+            have.add(id.toString());
+          }
         }
       }
       if (BigInt(owned.length) < bal) {
@@ -1968,9 +1976,68 @@ async function discoverV4TokenIds(chainId: SupportedChainId): Promise<bigint[]> 
   }
 
   console.log(
-    `[v4] discover chain=${chainId} balanceOf=${bal} candidates=${ids.size} owned=${owned.length} ${Date.now() - t0}ms`,
+    `[v4] discover chain=${chainId} balanceOf=${balNum} candidates=${ids.size} owned=${owned.length} ${Date.now() - t0}ms`,
   );
   return owned;
+}
+
+/**
+ * Cheap liquidity probe for many tokenIds (multicall). Used to revive
+ * wrongly-marked empty shells without full getV4Position cost.
+ */
+async function filterLiveLiquidityIds(
+  chainId: SupportedChainId,
+  posm: Address,
+  tokenIds: bigint[],
+): Promise<bigint[]> {
+  if (!tokenIds.length) return [];
+  const client = getPublicClient(chainId);
+  const live: bigint[] = [];
+
+  try {
+    const results = await client.multicall({
+      contracts: tokenIds.map((id) => ({
+        address: posm,
+        abi: v4PositionManagerAbi,
+        functionName: 'getPositionLiquidity' as const,
+        args: [id] as const,
+      })),
+      allowFailure: true,
+    });
+    for (let i = 0; i < results.length; i++) {
+      const r = results[i]!;
+      if (r.status === 'success' && (r.result as bigint) > 0n) {
+        live.push(tokenIds[i]!);
+      }
+    }
+    return live;
+  } catch {
+    /* fall through */
+  }
+
+  const batch = 20;
+  for (let i = 0; i < tokenIds.length; i += batch) {
+    const slice = tokenIds.slice(i, i + batch);
+    const results = await Promise.all(
+      slice.map(async (id) => {
+        try {
+          const liq = (await client.readContract({
+            address: posm,
+            abi: v4PositionManagerAbi,
+            functionName: 'getPositionLiquidity',
+            args: [id],
+          })) as bigint;
+          return liq > 0n ? id : null;
+        } catch {
+          return null;
+        }
+      }),
+    );
+    for (const id of results) {
+      if (id != null) live.push(id);
+    }
+  }
+  return live;
 }
 
 export async function getV4Position(
@@ -2178,10 +2245,31 @@ export async function listV4Positions(chainId: SupportedChainId): Promise<OnChai
   const ids = await discoverV4TokenIds(chainId);
   if (ids.length === 0) return [];
 
-  // Skip known empty shells — they were already confirmed dead
+  const posm = CHAINS[chainId].v4PositionManager;
   const emptyShells = getEmptyShells(chainId);
-  const toScan = ids.filter((id) => !emptyShells.has(id.toString()));
-  const skipped = ids.length - toScan.length;
+
+  // Split: unknown / open vs previously-marked empty shells
+  const fresh: bigint[] = [];
+  const shelled: bigint[] = [];
+  for (const id of ids) {
+    if (emptyShells.has(id.toString())) shelled.push(id);
+    else fresh.push(id);
+  }
+
+  // Revive wrongly-marked empty shells with a cheap liquidity multicall
+  let revived: bigint[] = [];
+  if (shelled.length > 0) {
+    revived = await filterLiveLiquidityIds(chainId, posm, shelled);
+    if (revived.length > 0) {
+      console.log(
+        `[list v4] chain=${chainId} revived ${revived.length}/${shelled.length} empty-shells with liquidity`,
+      );
+      for (const id of revived) clearEmptyShell(chainId, id.toString());
+    }
+  }
+
+  const toScan = [...fresh, ...revived];
+  const skipped = shelled.length - revived.length;
 
   if (toScan.length === 0) {
     console.log(
@@ -2190,7 +2278,7 @@ export async function listV4Positions(chainId: SupportedChainId): Promise<OnChai
     return [];
   }
 
-  // Parallel detail loads for non-empty-shell candidates
+  // Parallel detail loads for candidates with possible liquidity
   const concurrency = 8;
   const out: OnChainPosition[] = [];
   for (let i = 0; i < toScan.length; i += concurrency) {
@@ -2227,6 +2315,7 @@ export async function listV4Positions(chainId: SupportedChainId): Promise<OnChai
           clearEmptyShell(chainId, tokenIdStr);
         } catch { /* may already exist */ }
       } else {
+        // Owned (discover filtered) but liq=0 → empty shell
         markEmptyShell(chainId, tokenIdStr);
         try {
           const { markClosed } = await import('../db/index.js');
@@ -2236,7 +2325,7 @@ export async function listV4Positions(chainId: SupportedChainId): Promise<OnChai
     }
   }
   console.log(
-    `[list v4] chain=${chainId} active=${out.length}/${toScan.length} skipped=${skipped} ${Date.now() - t0}ms`,
+    `[list v4] chain=${chainId} active=${out.length}/${toScan.length} skippedShells=${skipped} owned=${ids.length} ${Date.now() - t0}ms`,
   );
   return out;
 }
