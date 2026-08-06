@@ -109,6 +109,29 @@ export async function fetchUniswapV4PoolsForToken(
 }
 
 /**
+ * Lookup a single pair by address / v4 poolId via DexScreener.
+ * Works for v3 pool contracts (0x+40) and v4 poolIds (0x+64).
+ */
+export async function fetchPairByAddress(
+  chainId: SupportedChainId,
+  pairAddress: string,
+): Promise<DexPair | null> {
+  const slug = CHAINS[chainId].dexscreenerSlug;
+  const addr = pairAddress.startsWith('0x') ? pairAddress : `0x${pairAddress}`;
+  const url = `https://api.dexscreener.com/latest/dex/pairs/${slug}/${addr}`;
+  try {
+    const res = await fetch(url);
+    if (!res.ok) return null;
+    const data = (await res.json()) as { pair?: DexPair | null; pairs?: DexPair[] | null };
+    if (data.pair && data.pair.pairAddress) return data.pair;
+    if (data.pairs?.length) return data.pairs[0]!;
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+/**
  * Extract USD price of `token` from a DexScreener pair.
  * priceUsd is ALWAYS the base token's USD price — never use it blindly for quote tokens.
  */

@@ -1979,6 +1979,7 @@ export async function getV4Position(
 ): Promise<OnChainPosition | null> {
   const client = getPublicClient(chainId);
   const posm = CHAINS[chainId].v4PositionManager;
+  const hot = getHotWalletAddress().toLowerCase();
 
   let poolKeyRaw: {
     currency0: Address;
@@ -1989,6 +1990,27 @@ export async function getV4Position(
   };
   let info: bigint;
   let liquidity: bigint;
+
+  // Ownership first — never show another wallet's NFT (DB can lag after wallet switch)
+  try {
+    const owner = await client.readContract({
+      address: posm,
+      abi: v4PositionManagerAbi,
+      functionName: 'ownerOf',
+      args: [tokenId],
+    });
+    if ((owner as string).toLowerCase() !== hot) {
+      return null;
+    }
+  } catch (e) {
+    const msg = e instanceof Error ? e.message : String(e);
+    // Burned / never minted
+    if (/NOT_MINTED|nonexistent|invalid token|ERC721Nonexistent/i.test(msg)) {
+      return null;
+    }
+    // Rate-limit / RPC / timeout — rethrow so list-fast keeps DB row open
+    throw e;
+  }
 
   try {
     const [poolAndInfo, liq] = await Promise.all([
@@ -2016,7 +2038,7 @@ export async function getV4Position(
     info = poolAndInfo[1] as bigint;
     liquidity = liq as bigint;
   } catch (e) {
-    // RPC error (rate limit, timeout) — propagate so caller can retry, don't silent-null
+    // Real RPC errors rethrow so listPositionsFast does not zombie-close
     throw e;
   }
 

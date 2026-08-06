@@ -524,6 +524,21 @@ export async function getPosition(
 ): Promise<OnChainPosition | null> {
   const client = getPublicClient(chainId);
   const { npm } = resolveV3Contracts(chainId, dex);
+  const hot = getHotWalletAddress().toLowerCase();
+
+  // Ownership first — DB may still list positions from a previous wallet
+  try {
+    const owner = await client.readContract({
+      address: npm,
+      abi: npmAbi,
+      functionName: 'ownerOf',
+      args: [tokenId],
+    });
+    if ((owner as string).toLowerCase() !== hot) return null;
+  } catch {
+    return null; // burned / not minted
+  }
+
   const pos = await client.readContract({
     address: npm,
     abi: npmAbi,
@@ -730,23 +745,35 @@ export async function listPositionsFast(
     }
   }
 
-  // Round 1: query known v3 positions via getPosition
+  // Track RPC failures separately so we don't zombie-close on transient errors
+  const rpcUncertain = new Set<string>();
+
+  // Round 1: query known v3 positions via getPosition (ownership-checked inside)
   const v3Results = await Promise.all(
     [...v3DbIds, ...unknownIds].map(async (tokenIdStr) => {
       const tokenId = BigInt(tokenIdStr);
+      let sawRpcError = false;
       for (const dex of dexes) {
         try {
           const pos = await getPosition(chainId, tokenId, dex);
           if (pos) return pos;
-        } catch { /* try next dex */ }
+        } catch (e) {
+          sawRpcError = true;
+          console.warn(
+            `[list-fast] v3 getPosition #${tokenIdStr} dex=${dex}:`,
+            e instanceof Error ? e.message : e,
+          );
+        }
       }
+      // null = not owned / empty on all dexes; only mark uncertain if every attempt errored
+      if (sawRpcError) rpcUncertain.add(tokenIdStr);
       return null;
     }),
   );
   const activeV3 = v3Results.filter((p): p is OnChainPosition => p !== null);
   const v3FoundIds = new Set(activeV3.map((p) => p.tokenId.toString()));
 
-  // Round 2: query known v4 positions + unknown leftovers via getV4Position
+  // Round 2: query known v4 positions — getV4Position checks ownerOf == hot wallet
   const v4Candidates = [...v4DbIds, ...unknownIds.filter((id) => !v3FoundIds.has(id))];
   let activeV4: OnChainPosition[] = [];
   if (v4Candidates.length > 0) {
@@ -755,37 +782,47 @@ export async function listPositionsFast(
       v4Candidates.map(async (tokenIdStr) => {
         try {
           return await getV4Position(chainId, BigInt(tokenIdStr));
-        } catch { return null; }
+        } catch (e) {
+          // RPC / rate-limit — keep DB open; don't treat as not-owned
+          rpcUncertain.add(tokenIdStr);
+          console.warn(
+            `[list-fast] v4 getV4Position #${tokenIdStr}:`,
+            e instanceof Error ? e.message : e,
+          );
+          return null;
+        }
       }),
     );
     activeV4 = v4Results.filter((p): p is OnChainPosition => p !== null);
   }
 
   const allActive = [...activeV3, ...activeV4];
-  const activeTokenIdSet = new Set(allActive.map((p) => p.tokenId.toString()));
+  // Keep open: live positions + ones we couldn't verify (RPC fail)
+  const keepOpen = new Set([
+    ...allActive.map((p) => p.tokenId.toString()),
+    ...rpcUncertain,
+  ]);
 
-  // Zombie cleanup
-  const zombiesCleaned = markZombieClosed(chainId, activeTokenIdSet);
+  // Zombie cleanup: only confirmed not-owned / empty (not in keepOpen)
+  const zombiesCleaned = markZombieClosed(chainId, keepOpen);
   if (zombiesCleaned > 0) {
     console.log(`[list-fast] chain=${chainId} zombies cleaned=${zombiesCleaned}`);
   }
 
-  // TRUSTED EARLY EXIT: targeted query found positions — return them.
-  // The targeted query is MORE reliable than full scan (which hits rate limits).
-  // Full scan is only for catching positions opened externally (rare).
+  // Early exit with ownership-verified positions only.
+  // If none of the DB ids belong to this wallet → full discover for this wallet.
   if (allActive.length > 0) {
     console.log(
-      `[list-fast] chain=${chainId} targeted=${allActive.length} v3=${activeV3.length} v4=${activeV4.length} ${Date.now() - t0}ms`,
+      `[list-fast] chain=${chainId} targeted=${allActive.length} v3=${activeV3.length} v4=${activeV4.length} zombies=${zombiesCleaned} uncertain=${rpcUncertain.size} ${Date.now() - t0}ms`,
     );
     return allActive;
   }
 
-  // Nothing found via targeted → may have external positions → full scan
   console.log(
     `[list-fast] chain=${chainId} targeted=0/${dbOpenIds.length} → full scan`,
   );
   const full = await listPositions(chainId);
-  console.log(`[list-fast] chain=${chainId} full+targeted total=${full.length} ${Date.now() - t0}ms`);
+  console.log(`[list-fast] chain=${chainId} full total=${full.length} ${Date.now() - t0}ms`);
   return full;
 }
 

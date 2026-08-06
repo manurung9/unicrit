@@ -47,7 +47,12 @@ import {
   shortAddress,
   normalizePk,
 } from '../wallet/keys.js';
-import { listPoolsForToken } from '../chain/pools.js';
+import {
+  isAddressHex,
+  isV4PoolIdHex,
+  listPoolsForToken,
+  resolveListedPoolFromPaste,
+} from '../chain/pools.js';
 import { describeMintPreview, mintSingleSided } from '../chain/mint.js';
 import { formatPositionLine, listPositions, listPositionsFast } from '../chain/positions.js';
 import { claimFees, closePosition } from '../chain/close.js';
@@ -179,7 +184,8 @@ const HELP = `Uniswap v3/v4 LP Bot
 Mint flow
 1. /settings — chain · width · amount (% or fixed) · deposit · auto-swaps
    (presets + Custom% / Custom fix — type any value)
-2. Paste CA → pick pool → Confirm
+2. Paste token CA → pick pool → Confirm
+   or paste v4 poolId (0x+64) / v3 pool address → skip picker → Confirm
    (optional: native→stable if pool needs stable)
 
 Close flow
@@ -3299,7 +3305,101 @@ export function createBot(): Bot {
       return;
     }
 
-    // CA paste → always pick pool first (v3/v4 list)
+    // Targeted pool paste: v4 poolId (0x+64) always; v3 pool (0x+40) tried before token CA
+    if (isV4PoolIdHex(text) || isAddressHex(text)) {
+      const isPoolId = isV4PoolIdHex(text);
+      try {
+        if (isPoolId) {
+          await ctx.reply(
+            `Resolving v4 pool on ${CHAINS[s.chainId].name}…\n` +
+              `(width ${s.widthPercent}% · size ${formatSizePref(s)} · deposit ${s.depositMode})`,
+          );
+        }
+        const resolved = await resolveListedPoolFromPaste(s.chainId, text);
+        if (resolved) {
+          const { pool, memeToken } = resolved;
+          s.tokenCa = memeToken;
+          s.pools = [pool];
+          s.selectedPool = pool;
+          s.depositToken = undefined;
+          s.depositSymbol = undefined;
+          s.depositUserPicked = false;
+          s.createV4Meme = undefined;
+
+          if (!isPoolId) {
+            await ctx.reply(
+              `Resolved v3 pool on ${CHAINS[s.chainId].name}…\n` +
+                `(width ${s.widthPercent}% · size ${formatSizePref(s)} · deposit ${s.depositMode})`,
+            );
+          }
+
+          try {
+            const { resolveDepositForPool } = await import('./quickMint.js');
+            const dep = await resolveDepositForPool(
+              s.chainId,
+              pool,
+              s.depositMode ?? 'auto',
+              undefined,
+              false,
+              memeToken,
+            );
+            s.depositToken = dep.address;
+            s.depositSymbol = dep.symbol;
+            s.depositUserPicked = false;
+            s.step = 'confirm_mint';
+            const built = await buildMintConfirmMessage(s);
+            let body = built.text;
+            if (dep.note) body = `${body}\n\nℹ️ ${dep.note}`;
+            const ver =
+              pool.protocol === 'v4'
+                ? 'v4'
+                : pool.dex === 'pancakeswap'
+                  ? 'PCS v3'
+                  : 'UNI v3';
+            await ctx.reply(
+              `🎯 Targeted pool · ${ver}\n` +
+                `${pool.label}\n` +
+                `meme ${memeToken}\n\n` +
+                body,
+              {
+                reply_markup: mintConfirmKeyboard({
+                  priceMismatch: built.priceMismatch,
+                }),
+              },
+            );
+          } catch (e) {
+            const msg = e instanceof Error ? e.message : String(e);
+            s.step = 'pick_asset';
+            const assets = depositAssets(s.chainId);
+            const kb = new InlineKeyboard();
+            for (const a of assets) {
+              kb.text(a.symbol, `asset:${a.address}`).row();
+            }
+            await ctx.reply(
+              `🎯 Pool: ${pool.label}\n\n` +
+                `Auto deposit failed: ${msg.slice(0, 200)}\n` +
+                `Pick deposit asset:`,
+              { reply_markup: kb },
+            );
+          }
+          return;
+        }
+        // null: 40-hex was not a v3 pool → fall through to token CA path
+        if (isPoolId) {
+          await ctx.reply('Could not resolve that v4 poolId. Try pasting the token CA instead.');
+          return;
+        }
+      } catch (e) {
+        const msg = e instanceof Error ? e.message : String(e);
+        if (isPoolId) {
+          await ctx.reply(`Failed to resolve pool: ${msg.slice(0, 400)}`);
+          return;
+        }
+        // 40-hex failed pool probe — fall through to token CA discovery
+      }
+    }
+
+    // Token CA paste → pick pool first (v3/v4 list)
     if (s.step === 'await_ca' || /^0x[a-fA-F0-9]{40}$/i.test(text)) {
       let ca: Address;
       try {
