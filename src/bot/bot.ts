@@ -84,6 +84,7 @@ import {
   FIXED_AMOUNT_PRESETS,
   MIN_TVL_PRESETS,
   getTrackedPosition,
+  listTrackedPositions,
   setPositionTpSl,
   listTpSlEnrolledPositions,
   parseWidthPercent,
@@ -4906,8 +4907,19 @@ async function handleList(ctx: Context, edit = false): Promise<void> {
     }
     const header = await portfolioSummary(s.chainId, live, unclaimed);
     const ts = new Date().toLocaleTimeString('en-US', { hour12: false });
-    let msg = `${header}\nupdated ${ts}\n\n` + chunks.join('\n\n');
-    if (msg.length > 3500) msg = msg.slice(0, 3490) + '\n…';
+    const headerPrefix = `${header}\nupdated ${ts}\n\n`;
+    const MAX_MSG = 4000; // Telegram limit is 4096
+    let msg = headerPrefix;
+    let shown = 0;
+    for (const c of chunks) {
+      const candidate = msg + (shown > 0 ? '\n\n' : '') + c;
+      if (candidate.length > MAX_MSG) break;
+      msg = candidate;
+      shown++;
+    }
+    if (shown < chunks.length) {
+      msg += `\n\n(showing ${shown} of ${chunks.length} positions)`;
+    }
 
     const kb = new InlineKeyboard();
     kb.text('🔄 Refresh', 'list:refresh').row();
@@ -5193,6 +5205,38 @@ async function handleGenerate(ctx: Context): Promise<void> {
       } catch (e) {
         console.warn('[generate] live mark failed', e);
       }
+
+      // Fallback: direct position query when listPositions misses it (e.g. v4)
+      if (!live) {
+        try {
+          const chainId = pos.chainId as SupportedChainId;
+          if (pos.protocol === 'v4') {
+            const { getV4Position } = await import('../chain/v4.js');
+            const p = await getV4Position(chainId, BigInt(pos.tokenId));
+            if (p) {
+              await formatPositionLine(p);
+              live = { valueUsd: p.valueUsd, unclaimedFeesUsd: p.unclaimedFeesUsd };
+            }
+          } else {
+            const { getPosition } = await import('../chain/positions.js');
+            const p = await getPosition(chainId, BigInt(pos.tokenId));
+            if (p) {
+              await formatPositionLine(p);
+              live = { valueUsd: p.valueUsd, unclaimedFeesUsd: p.unclaimedFeesUsd };
+            }
+          }
+        } catch (e) {
+          console.warn('[generate] direct position fallback failed', e);
+        }
+
+        // If still not found, position was closed/transferred outside the bot
+        // Auto-close it in the ledger so it won't show as -100%
+        if (!live) {
+          console.warn(`[generate] #${tokenId} not found on-chain, auto-marking closed`);
+          markClosed(pos.chainId as SupportedChainId, pos.tokenId);
+          pos.status = 'closed';
+        }
+      }
     }
 
     const pnl = await computePositionPnl(
@@ -5235,7 +5279,7 @@ async function handleGenerate(ctx: Context): Promise<void> {
   }
 }
 
-/** Closed + open per-position PnL from local ledger DB (compact, max 10). */
+/** Closed + open per-position PnL from local ledger DB (compact, max 20). */
 async function handleHistory(ctx: Context): Promise<void> {
   const s = syncSessionFromPrefs(ctx.from!.id);
   try {
@@ -5257,10 +5301,41 @@ async function handleHistory(ctx: Context): Promise<void> {
       console.warn('[history] live positions unavailable', e);
     }
 
+    // Fallback: direct query for v4 positions missed by listPositions
+    const trackedOpen = listTrackedPositions(s.chainId, 'open');
+    for (const t of trackedOpen) {
+      if (liveByTokenId.has(t.tokenId)) continue;
+      try {
+        if (t.protocol === 'v4') {
+          const { getV4Position } = await import('../chain/v4.js');
+          const p = await getV4Position(s.chainId, BigInt(t.tokenId));
+          if (p) {
+            await formatPositionLine(p);
+            liveByTokenId.set(t.tokenId, {
+              valueUsd: p.valueUsd,
+              unclaimedFeesUsd: p.unclaimedFeesUsd,
+            });
+          }
+        } else {
+          const { getPosition } = await import('../chain/positions.js');
+          const p = await getPosition(s.chainId, BigInt(t.tokenId));
+          if (p) {
+            await formatPositionLine(p);
+            liveByTokenId.set(t.tokenId, {
+              valueUsd: p.valueUsd,
+              unclaimedFeesUsd: p.unclaimedFeesUsd,
+            });
+          }
+        }
+      } catch {
+        /* skip */
+      }
+    }
+
     const msg = await buildPositionHistory({
       chainId: s.chainId,
       liveByTokenId,
-      limit: 10,
+      limit: 20,
     });
     await ctx.reply(msg);
   } catch (e) {

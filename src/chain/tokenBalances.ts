@@ -57,13 +57,15 @@ export async function listNonCoreTokens(
       const human = humanToFloat(bal, meta.decimals);
       if (human <= 0) continue;
       const px = (await getTokenPriceUsd(chainId, addr)) ?? 0;
+      const valueUsd = human * px;
+      if (valueUsd < 0.5) continue; // skip dust tokens
       out.push({
         address: addr,
         symbol: meta.symbol,
         decimals: meta.decimals,
         balance: bal,
         balanceHuman: human,
-        valueUsd: human * px,
+        valueUsd,
       });
     } catch {
       /* skip broken token */

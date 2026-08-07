@@ -22,7 +22,7 @@ export type DexPair = {
 };
 
 const priceCache = new Map<string, { usd: number; at: number }>();
-const CACHE_MS = 20_000;
+const CACHE_MS = 60_000; // 60s — enough for /list to reuse prices across positions
 
 function cacheKey(chainId: SupportedChainId, token: string): string {
   return `${chainId}:${token.toLowerCase()}`;

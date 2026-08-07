@@ -200,10 +200,10 @@ export async function buildPositionHistory(params: {
   chainId: SupportedChainId;
   /** live on-chain positions for open mark-to-market */
   liveByTokenId?: Map<string, Pick<OnChainPosition, 'valueUsd' | 'unclaimedFeesUsd'>>;
-  /** max rows (default 10) */
+  /** max rows (default 20) */
   limit?: number;
 }): Promise<string> {
-  const { chainId, liveByTokenId, limit = 10 } = params;
+  const { chainId, liveByTokenId, limit = 20 } = params;
   const tracked = listTrackedPositions(chainId, 'all').slice(0, limit);
   if (!tracked.length) {
     return 'No tracked positions yet. Mint & close via the bot to build history.';
