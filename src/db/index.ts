@@ -20,6 +20,11 @@ export type SizeMode = 'percent' | 'fixed';
 
 export const FIXED_AMOUNT_PRESETS = [0.05, 0.1, 0.25, 0.5] as const;
 
+/** GMGN market trending interval */
+export type ScreenerInterval = '1m' | '5m' | '1h' | '6h' | '24h';
+
+export const SCREENER_INTERVALS = ['1m', '5m', '1h', '6h', '24h'] as const;
+
 export type UserPrefs = {
   chainId: SupportedChainId;
   /** Range width % (1–99). Presets 20/30/50 or custom. */
@@ -32,10 +37,10 @@ export type UserPrefs = {
   /** auto = WETH if in pool else stable; wrapped = WETH/WBNB; stable = USDG/USDC */
   depositMode: DepositMode;
   /**
-   * After close auto-swap:
+   * After close auto-swap (via GMGN — requires gmgn-cli + API key):
    * - off: leave tokens as received
    * - eth: memes → ETH + any USDG/USDC → ETH
-   * - usdg: memes → USDG/USDC (stable left alone, WETH left alone)
+   * - usdg: memes → USDG/USDC (stable left alone)
    */
   closeSwapTarget: CloseSwapTarget;
   /** Before mint: if deposit is USDG/USDC and short, swap ETH/WETH → stable */
@@ -56,6 +61,19 @@ export type UserPrefs = {
    * Default 2000.
    */
   minTvlUsd: number;
+  // ── GMGN screener filters ──────────────────────────────────────────────
+  /** market trending interval (default 6h) */
+  screenerInterval: ScreenerInterval;
+  /** min volume USD over the interval (default 300_000) */
+  screenerMinVolumeUsd: number;
+  /** min KOL / renowned wallet count (default 10) */
+  screenerMinKol: number;
+  /** min total fees / gas_fee (native units, default 0.5) */
+  screenerMinTotalFee: number;
+  /** min market cap USD (default 500_000) */
+  screenerMinMcapUsd: number;
+  /** max tokens to show (default 20, API max 100) */
+  screenerLimit: number;
 };
 
 type PositionRow = {
@@ -141,6 +159,12 @@ export const DEFAULT_PREFS: UserPrefs = {
   slPercent: 15,
   closeConfirm: true,
   minTvlUsd: 2_000,
+  screenerInterval: '6h',
+  screenerMinVolumeUsd: 300_000,
+  screenerMinKol: 10,
+  screenerMinTotalFee: 0.5,
+  screenerMinMcapUsd: 500_000,
+  screenerLimit: 20,
 };
 
 export const MIN_TVL_PRESETS = [0, 500, 2_000, 5_000, 10_000] as const;
@@ -200,6 +224,19 @@ function parseFixedAmount(v: unknown): number {
   return DEFAULT_PREFS.fixedAmountHuman;
 }
 
+function parseScreenerInterval(v: unknown): ScreenerInterval {
+  if (typeof v === 'string' && (SCREENER_INTERVALS as readonly string[]).includes(v)) {
+    return v as ScreenerInterval;
+  }
+  return DEFAULT_PREFS.screenerInterval;
+}
+
+function parseNonNeg(v: unknown, fallback: number, max = 1e15): number {
+  const n = Number(v);
+  if (!Number.isFinite(n) || n < 0 || n > max) return fallback;
+  return n;
+}
+
 export function getUserPrefs(telegramUserId: number): UserPrefs {
   const s = load();
   const p = s.prefs[String(telegramUserId)] as Partial<UserPrefs> | undefined;
@@ -221,6 +258,24 @@ export function getUserPrefs(telegramUserId: number): UserPrefs {
     slPercent: parseTpSlPercent(p.slPercent, DEFAULT_PREFS.slPercent),
     closeConfirm: parseBool(p.closeConfirm, true),
     minTvlUsd: parseMinTvlUsd(p.minTvlUsd, DEFAULT_PREFS.minTvlUsd),
+    screenerInterval: parseScreenerInterval(p.screenerInterval),
+    screenerMinVolumeUsd: parseNonNeg(
+      p.screenerMinVolumeUsd,
+      DEFAULT_PREFS.screenerMinVolumeUsd,
+    ),
+    screenerMinKol: Math.round(
+      parseNonNeg(p.screenerMinKol, DEFAULT_PREFS.screenerMinKol, 10_000),
+    ),
+    screenerMinTotalFee: parseNonNeg(
+      p.screenerMinTotalFee,
+      DEFAULT_PREFS.screenerMinTotalFee,
+      1e9,
+    ),
+    screenerMinMcapUsd: parseNonNeg(p.screenerMinMcapUsd, DEFAULT_PREFS.screenerMinMcapUsd),
+    screenerLimit: Math.min(
+      100,
+      Math.max(1, Math.round(parseNonNeg(p.screenerLimit, DEFAULT_PREFS.screenerLimit, 100))),
+    ),
   };
 }
 

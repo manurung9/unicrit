@@ -1453,9 +1453,10 @@ export type RecoveredToken = {
 
 /**
  * After close auto-swap — only swaps amounts from this position, not full balances.
+ * **Hard-requires GMGN** for meme/stable swap legs (no Uniswap Trading API fallback).
  *
- * - eth: position memes → ETH; position stable/WETH already ETH-like left or stable→ETH capped
- * - usdg: position memes → USDG; position WETH → USDG (capped); leave pre-existing wallet ETH alone
+ * - eth: memes + stables → native via GMGN; WETH/WBNB → local unwrap
+ * - usdg: memes + WETH → primary stable via GMGN; leave stable as-is
  */
 export async function swapAfterClose(
   chainId: SupportedChainId,
@@ -1468,6 +1469,10 @@ export async function swapAfterClose(
   const wrapped = c.wrapped;
   const nativeSym = c.nativeSymbol;
   const stableSym = primaryStableSymbol(chainId);
+
+  const { gmgnSellAmount } = await import('../gmgn/swap.js');
+  const quoteKind = mode === 'usdg' ? 'stable' : 'eth';
+  const destLabel = mode === 'usdg' ? stableSym : nativeSym;
 
   // Merge duplicate tokens (token0/token1 same address edge case)
   const merged = new Map<string, RecoveredToken>();
@@ -1499,9 +1504,7 @@ export async function swapAfterClose(
       continue;
     }
     // Cap to recovered amount — never touch reserved funds from other deposits
-    let use = t.amount < bal ? t.amount : bal;
-    // Tiny slack if dust received more than estimate (fees), still not full wallet
-    // (use recovered only; if bal slightly higher from fee timing, still cap to recovered)
+    const use = t.amount < bal ? t.amount : bal;
     if (use <= 0n) continue;
 
     const d = await isDust(chainId, addr, use);
@@ -1512,7 +1515,7 @@ export async function swapAfterClose(
 
     try {
       if (mode === 'eth') {
-        // Memes + stables → native. WETH/WBNB from this position → unwrap to native.
+        // WETH/WBNB from this position → local unwrap (not a GMGN swap)
         if (isWrapped) {
           const { unwrapNative } = await import('./wrap.js');
           const r = await unwrapNative(chainId, use);
@@ -1522,13 +1525,14 @@ export async function swapAfterClose(
           continue;
         }
         if (isMeme || isStable) {
-          const r = await swapTokenToNative(chainId, addr, use);
+          const meta = await getTokenMeta(chainId, addr);
+          const r = await gmgnSellAmount(chainId, addr, use, 'eth');
           lines.push(
-            `swapped ${formatUnits(use, (await getTokenMeta(chainId, addr)).decimals)} ${d.symbol} → ${nativeSym}: ${r.txLink}`,
+            `GMGN ${formatUnits(use, meta.decimals)} ${d.symbol} → ${nativeSym}: ${r.txLink}`,
           );
         }
       } else {
-        // usdg mode: memes + WETH from this position → stable. Leave stable as-is.
+        // usdg mode: memes + WETH → stable via GMGN. Leave stable as-is.
         if (!stable) {
           lines.push(`no stable on chain — skip ${d.symbol}`);
           continue;
@@ -1539,16 +1543,16 @@ export async function swapAfterClose(
         }
         if (isMeme || isWrapped) {
           const meta = await getTokenMeta(chainId, addr);
-          const r = await swapExactIn(chainId, addr, stable, use, DEFAULT_SWAP_SLIPPAGE_BPS);
+          const r = await gmgnSellAmount(chainId, addr, use, 'stable');
           lines.push(
-            `swapped ${formatUnits(use, meta.decimals)} ${d.symbol} → ${stableSym}: ${r.txLink}`,
+            `GMGN ${formatUnits(use, meta.decimals)} ${d.symbol} → ${stableSym}: ${r.txLink}`,
           );
         }
       }
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
-      lines.push(`swap ${d.symbol} failed: ${msg.slice(0, 120)}`);
-      console.error('[autoSwap close]', d.symbol, mode, msg);
+      lines.push(`zapout ${d.symbol} → ${destLabel} failed: ${msg.slice(0, 200)}`);
+      console.error('[autoSwap close GMGN]', d.symbol, mode, quoteKind, msg);
     }
   }
 
