@@ -191,9 +191,10 @@ Mint flow
 
 Screener (GMGN trending)
 1. /screener — filtered market trending on active chain
-2. Defaults: 6h · vol≥$300k · KOL≥10 · fees≥0.5 · mc≥$500k
+2. Defaults: 6h · vol≥$300k · KOL≥10 · fees≥0.5 · mc $500k–$50M
 3. ⚙️ Filters · 🔄 Refresh · 🚀 Mint → same LP flow as paste CA
-4. Needs gmgn-cli + GMGN API key (~/.config/gmgn)
+4. /alerts — 5m vol spikes every 60s (default vol≥$300k · KOL≥3 · fees≥0.5 · mc $300k–$50M)
+5. Needs gmgn-cli + GMGN API key (~/.config/gmgn)
 
 Close / zapout (GMGN)
 1. /list → Close → Confirm (anti fat-finger)
@@ -224,7 +225,7 @@ Security
 1. /revoke — scan & zero unlimited approvals (Uniswap · Permit2 · Relay · Across)
 
 Commands
-/settings · /screener · /wallet · /bridge · /swap · /wrap · /unwrap · /revoke · /list · /close · /tokens · /pnl · /history · /generate #id · /tp #id · /add · /cancel · /help
+/settings · /screener · /alerts · /wallet · /bridge · /swap · /wrap · /unwrap · /revoke · /list · /close · /tokens · /pnl · /history · /generate #id · /tp #id · /add · /cancel · /help
 
 Experimental TP/SL
 1. /settings → TP/SL ON · set default TP% / SL%
@@ -1623,11 +1624,17 @@ export function createBot(): Bot {
     await handleCloseMenu(ctx);
   });
 
-  // ── /screener (GMGN market trending) ───────────────────────────────────
+  // ── /screener (GMGN market trending) + /alerts ─────────────────────────
   bot.command('screener', async (ctx) => {
     if (!(await requireAuth(ctx))) return;
     resetFlow(ctx.from!.id);
     await replyScreener(ctx, 0, false);
+  });
+
+  bot.command('alerts', async (ctx) => {
+    if (!(await requireAuth(ctx))) return;
+    resetFlow(ctx.from!.id);
+    await replyScreenerFilters(ctx, false);
   });
 
   bot.callbackQuery('scr:refresh', async (ctx) => {
@@ -1657,7 +1664,7 @@ export function createBot(): Bot {
     await replyScreenerFilters(ctx, true);
   });
 
-  bot.callbackQuery(/^scr:edit:(vol|kol|fees|mcap|limit)$/, async (ctx) => {
+  bot.callbackQuery(/^scr:edit:(vol|kol|fees|mcap|maxmcap|limit)$/, async (ctx) => {
     if (!(await requireAuth(ctx))) return;
     const field = ctx.match![1]!;
     const s = getSession(ctx.from!.id);
@@ -1666,6 +1673,7 @@ export function createBot(): Bot {
       kol: 'await_screener_kol',
       fees: 'await_screener_fees',
       mcap: 'await_screener_mcap',
+      maxmcap: 'await_screener_maxmcap',
       limit: 'await_screener_limit',
     } as const;
     s.step = stepMap[field as keyof typeof stepMap];
@@ -1673,11 +1681,43 @@ export function createBot(): Bot {
       vol: 'Send <b>min volume USD</b> (e.g. <code>300000</code> or <code>300k</code>).',
       kol: 'Send <b>min KOL count</b> (e.g. <code>10</code>).',
       fees: 'Send <b>min total fees</b> in native units (e.g. <code>0.5</code>).',
-      mcap: 'Send <b>min market cap USD</b> (e.g. <code>500000</code> or <code>500k</code>).',
+      mcap: 'Send <b>min market cap USD</b> (e.g. <code>500k</code>).',
+      maxmcap: 'Send <b>max market cap USD</b> (e.g. <code>50m</code>). <code>0</code> = no cap.',
       limit: 'Send <b>max results</b> (1–100, e.g. <code>20</code>).',
     };
     await ctx.answerCallbackQuery();
     await ctx.reply(prompts[field]! + '\n\n/cancel to abort.', { parse_mode: 'HTML' });
+  });
+
+  bot.callbackQuery(/^alert:edit:(vol|kol|fees|mcap|maxmcap)$/, async (ctx) => {
+    if (!(await requireAuth(ctx))) return;
+    const field = ctx.match![1]!;
+    const s = getSession(ctx.from!.id);
+    const stepMap = {
+      vol: 'await_alert_vol',
+      kol: 'await_alert_kol',
+      fees: 'await_alert_fees',
+      mcap: 'await_alert_mcap',
+      maxmcap: 'await_alert_maxmcap',
+    } as const;
+    s.step = stepMap[field as keyof typeof stepMap];
+    const prompts: Record<string, string> = {
+      vol: 'Alert <b>min 5m volume USD</b> (e.g. <code>300k</code>).',
+      kol: 'Alert <b>min KOL</b> (e.g. <code>3</code>).',
+      fees: 'Alert <b>min fees</b> (e.g. <code>0.5</code>).',
+      mcap: 'Alert <b>min mcap USD</b> (e.g. <code>300k</code>).',
+      maxmcap: 'Alert <b>max mcap USD</b> (e.g. <code>50m</code>). <code>0</code> = no cap.',
+    };
+    await ctx.answerCallbackQuery();
+    await ctx.reply(prompts[field]! + '\n\n/cancel to abort.', { parse_mode: 'HTML' });
+  });
+
+  bot.callbackQuery(/^alert:(on|off)$/, async (ctx) => {
+    if (!(await requireAuth(ctx))) return;
+    const on = ctx.match![1] === 'on';
+    setUserPrefs(ctx.from!.id, { alertEnabled: on });
+    await ctx.answerCallbackQuery({ text: on ? 'Alerts ON' : 'Alerts OFF' });
+    await replyScreenerFilters(ctx, true);
   });
 
   bot.callbackQuery('scr:defaults', async (ctx) => {
@@ -1688,7 +1728,14 @@ export function createBot(): Bot {
       screenerMinKol: 10,
       screenerMinTotalFee: 0.5,
       screenerMinMcapUsd: 500_000,
+      screenerMaxMcapUsd: 50_000_000,
       screenerLimit: 20,
+      alertEnabled: true,
+      alertMinVolumeUsd: 300_000,
+      alertMinMcapUsd: 300_000,
+      alertMaxMcapUsd: 50_000_000,
+      alertMinKol: 3,
+      alertMinTotalFee: 0.5,
     });
     await ctx.answerCallbackQuery({ text: 'Defaults restored' });
     await replyScreenerFilters(ctx, true);
@@ -3330,43 +3377,74 @@ export function createBot(): Bot {
       return;
     }
 
-    // Screener filter custom inputs
+    // Screener + alert filter custom inputs
     if (
       s.step === 'await_screener_vol' ||
       s.step === 'await_screener_kol' ||
       s.step === 'await_screener_fees' ||
       s.step === 'await_screener_mcap' ||
-      s.step === 'await_screener_limit'
+      s.step === 'await_screener_maxmcap' ||
+      s.step === 'await_screener_limit' ||
+      s.step === 'await_alert_vol' ||
+      s.step === 'await_alert_kol' ||
+      s.step === 'await_alert_fees' ||
+      s.step === 'await_alert_mcap' ||
+      s.step === 'await_alert_maxmcap'
     ) {
       const raw = text.replace(/[$,_\s]/g, '').toLowerCase();
       let n: number;
       if (raw.endsWith('k')) n = Number(raw.slice(0, -1)) * 1_000;
       else if (raw.endsWith('m')) n = Number(raw.slice(0, -1)) * 1_000_000;
+      else if (raw.endsWith('b')) n = Number(raw.slice(0, -1)) * 1_000_000_000;
       else n = Number(raw.replace(',', '.'));
       if (!Number.isFinite(n) || n < 0) {
-        await ctx.reply('Enter a non-negative number (e.g. `300000`, `300k`, `0.5`).');
+        await ctx.reply('Enter a non-negative number (e.g. `300000`, `300k`, `50m`, `0.5`).');
         return;
       }
       if (s.step === 'await_screener_vol') {
         setUserPrefs(ctx.from!.id, { screenerMinVolumeUsd: n });
-        await ctx.reply(`Min volume set to <b>$${n.toLocaleString()}</b>.`, {
-          parse_mode: 'HTML',
-        });
+        await ctx.reply(`Screener min vol → <b>$${n.toLocaleString()}</b>.`, { parse_mode: 'HTML' });
       } else if (s.step === 'await_screener_kol') {
         setUserPrefs(ctx.from!.id, { screenerMinKol: Math.round(n) });
-        await ctx.reply(`Min KOL set to <b>${Math.round(n)}</b>.`, { parse_mode: 'HTML' });
+        await ctx.reply(`Screener min KOL → <b>${Math.round(n)}</b>.`, { parse_mode: 'HTML' });
       } else if (s.step === 'await_screener_fees') {
         setUserPrefs(ctx.from!.id, { screenerMinTotalFee: n });
-        await ctx.reply(`Min total fees set to <b>${n}</b>.`, { parse_mode: 'HTML' });
+        await ctx.reply(`Screener min fees → <b>${n}</b>.`, { parse_mode: 'HTML' });
       } else if (s.step === 'await_screener_mcap') {
         setUserPrefs(ctx.from!.id, { screenerMinMcapUsd: n });
-        await ctx.reply(`Min mcap set to <b>$${n.toLocaleString()}</b>.`, {
-          parse_mode: 'HTML',
-        });
-      } else {
+        await ctx.reply(`Screener min mcap → <b>$${n.toLocaleString()}</b>.`, { parse_mode: 'HTML' });
+      } else if (s.step === 'await_screener_maxmcap') {
+        setUserPrefs(ctx.from!.id, { screenerMaxMcapUsd: n });
+        await ctx.reply(
+          n === 0
+            ? 'Screener max mcap → <b>no cap</b>.'
+            : `Screener max mcap → <b>$${n.toLocaleString()}</b>.`,
+          { parse_mode: 'HTML' },
+        );
+      } else if (s.step === 'await_screener_limit') {
         const lim = Math.min(100, Math.max(1, Math.round(n)));
         setUserPrefs(ctx.from!.id, { screenerLimit: lim });
-        await ctx.reply(`Display limit set to <b>${lim}</b>.`, { parse_mode: 'HTML' });
+        await ctx.reply(`Display limit → <b>${lim}</b>.`, { parse_mode: 'HTML' });
+      } else if (s.step === 'await_alert_vol') {
+        setUserPrefs(ctx.from!.id, { alertMinVolumeUsd: n });
+        await ctx.reply(`Alert min 5m vol → <b>$${n.toLocaleString()}</b>.`, { parse_mode: 'HTML' });
+      } else if (s.step === 'await_alert_kol') {
+        setUserPrefs(ctx.from!.id, { alertMinKol: Math.round(n) });
+        await ctx.reply(`Alert min KOL → <b>${Math.round(n)}</b>.`, { parse_mode: 'HTML' });
+      } else if (s.step === 'await_alert_fees') {
+        setUserPrefs(ctx.from!.id, { alertMinTotalFee: n });
+        await ctx.reply(`Alert min fees → <b>${n}</b>.`, { parse_mode: 'HTML' });
+      } else if (s.step === 'await_alert_mcap') {
+        setUserPrefs(ctx.from!.id, { alertMinMcapUsd: n });
+        await ctx.reply(`Alert min mcap → <b>$${n.toLocaleString()}</b>.`, { parse_mode: 'HTML' });
+      } else if (s.step === 'await_alert_maxmcap') {
+        setUserPrefs(ctx.from!.id, { alertMaxMcapUsd: n });
+        await ctx.reply(
+          n === 0
+            ? 'Alert max mcap → <b>no cap</b>.'
+            : `Alert max mcap → <b>$${n.toLocaleString()}</b>.`,
+          { parse_mode: 'HTML' },
+        );
       }
       s.step = 'idle';
       await replyScreenerFilters(ctx, false);
@@ -4838,11 +4916,12 @@ async function replySettings(ctx: Context, edit = false): Promise<void> {
     `Close auto-swap (GMGN): ${closeLabel}\n` +
     `Close confirm: ${prefs.closeConfirm ? 'ON (ask first)' : 'OFF (instant)'}\n` +
     `Mint ${native}→${stableName}: ${prefs.autoSwapEthToStable ? 'ON' : 'OFF'}\n` +
-    `Screener: ${prefs.screenerInterval} · vol≥$${prefs.screenerMinVolumeUsd.toLocaleString()} · KOL≥${prefs.screenerMinKol} · fees≥${prefs.screenerMinTotalFee} · mc≥$${prefs.screenerMinMcapUsd.toLocaleString()}\n` +
+    `Screener: ${prefs.screenerInterval} · vol≥$${prefs.screenerMinVolumeUsd.toLocaleString()} · KOL≥${prefs.screenerMinKol} · fees≥${prefs.screenerMinTotalFee} · mc $${prefs.screenerMinMcapUsd.toLocaleString()}–${prefs.screenerMaxMcapUsd > 0 ? '$' + prefs.screenerMaxMcapUsd.toLocaleString() : '∞'}\n` +
+    `5m alerts: ${prefs.alertEnabled ? 'ON' : 'OFF'} · vol≥$${prefs.alertMinVolumeUsd.toLocaleString()} · KOL≥${prefs.alertMinKol} · fees≥${prefs.alertMinTotalFee} · mc $${prefs.alertMinMcapUsd.toLocaleString()}–${prefs.alertMaxMcapUsd > 0 ? '$' + prefs.alertMaxMcapUsd.toLocaleString() : '∞'} (60s)\n` +
     `TP/SL watcher: ${prefs.tpSlEnabled ? 'ON' : 'OFF'} (experimental)\n` +
     `  defaults: TP +${prefs.tpPercent}% · SL -${prefs.slPercent}%\n` +
     `  enroll: /tp #id  ·  /tp #id 10 15  ·  /tp list\n\n` +
-    `Tap to change · paste a CA or /screener to mint.`;
+    `Tap to change · paste a CA or /screener · /alerts`;
 
   const pctPresets = [10, 25, 50, 100] as const;
   const widthPresets = [20, 30, 50] as const;
@@ -5678,26 +5757,41 @@ async function replyScreener(
 async function replyScreenerFilters(ctx: Context, edit: boolean): Promise<void> {
   const prefs = getUserPrefs(ctx.from!.id);
   const s = syncSessionFromPrefs(ctx.from!.id);
-  const { formatScreenerFiltersRichHtml } = await import('../gmgn/screener.js');
+  const { formatScreenerFiltersRichHtml, usdCompact } = await import('../gmgn/screener.js');
   const html = formatScreenerFiltersRichHtml(s.chainId, prefs);
 
   const markIv = (iv: string) =>
     prefs.screenerInterval === iv ? `✓ ${iv}` : iv;
+  const maxMc =
+    prefs.screenerMaxMcapUsd > 0 ? usdCompact(prefs.screenerMaxMcapUsd) : '∞';
+  const aMax =
+    prefs.alertMaxMcapUsd > 0 ? usdCompact(prefs.alertMaxMcapUsd) : '∞';
 
   const kb = new InlineKeyboard()
+    // Screener interval
     .text(markIv('1m'), 'scr:iv:1m')
     .text(markIv('5m'), 'scr:iv:5m')
     .text(markIv('1h'), 'scr:iv:1h')
     .text(markIv('6h'), 'scr:iv:6h')
     .text(markIv('24h'), 'scr:iv:24h')
     .row()
-    .text(`Vol ≥ $${prefs.screenerMinVolumeUsd.toLocaleString()}`, 'scr:edit:vol')
+    .text(`Vol≥${usdCompact(prefs.screenerMinVolumeUsd)}`, 'scr:edit:vol')
+    .text(`KOL≥${prefs.screenerMinKol}`, 'scr:edit:kol')
+    .text(`Fee≥${prefs.screenerMinTotalFee}`, 'scr:edit:fees')
     .row()
-    .text(`KOL ≥ ${prefs.screenerMinKol}`, 'scr:edit:kol')
-    .text(`Fees ≥ ${prefs.screenerMinTotalFee}`, 'scr:edit:fees')
+    .text(`MC≥${usdCompact(prefs.screenerMinMcapUsd)}`, 'scr:edit:mcap')
+    .text(`MC≤${maxMc}`, 'scr:edit:maxmcap')
+    .text(`Lim ${prefs.screenerLimit}`, 'scr:edit:limit')
     .row()
-    .text(`MC ≥ $${prefs.screenerMinMcapUsd.toLocaleString()}`, 'scr:edit:mcap')
-    .text(`Limit ${prefs.screenerLimit}`, 'scr:edit:limit')
+    // Alerts
+    .text(prefs.alertEnabled ? '✓ Alerts ON' : 'Alerts OFF', `alert:${prefs.alertEnabled ? 'off' : 'on'}`)
+    .row()
+    .text(`A-Vol≥${usdCompact(prefs.alertMinVolumeUsd)}`, 'alert:edit:vol')
+    .text(`A-KOL≥${prefs.alertMinKol}`, 'alert:edit:kol')
+    .text(`A-Fee≥${prefs.alertMinTotalFee}`, 'alert:edit:fees')
+    .row()
+    .text(`A-MC≥${usdCompact(prefs.alertMinMcapUsd)}`, 'alert:edit:mcap')
+    .text(`A-MC≤${aMax}`, 'alert:edit:maxmcap')
     .row()
     .text('↩ Defaults', 'scr:defaults')
     .text('📡 Run screener', 'scr:run')

@@ -72,8 +72,19 @@ export type UserPrefs = {
   screenerMinTotalFee: number;
   /** min market cap USD (default 500_000) */
   screenerMinMcapUsd: number;
+  /** max market cap USD (default 50_000_000; 0 = no cap) */
+  screenerMaxMcapUsd: number;
   /** max tokens to show (default 20, API max 100) */
   screenerLimit: number;
+  // ── 5m volume alerts (poll 60s) ─────────────────────────────────────────
+  /** push Telegram alert when a new token hits 5m vol filters */
+  alertEnabled: boolean;
+  alertMinVolumeUsd: number;
+  alertMinMcapUsd: number;
+  /** 0 = no cap; default 50M */
+  alertMaxMcapUsd: number;
+  alertMinKol: number;
+  alertMinTotalFee: number;
 };
 
 type PositionRow = {
@@ -164,7 +175,14 @@ export const DEFAULT_PREFS: UserPrefs = {
   screenerMinKol: 10,
   screenerMinTotalFee: 0.5,
   screenerMinMcapUsd: 500_000,
+  screenerMaxMcapUsd: 50_000_000,
   screenerLimit: 20,
+  alertEnabled: true,
+  alertMinVolumeUsd: 300_000,
+  alertMinMcapUsd: 300_000,
+  alertMaxMcapUsd: 50_000_000,
+  alertMinKol: 3,
+  alertMinTotalFee: 0.5,
 };
 
 export const MIN_TVL_PRESETS = [0, 500, 2_000, 5_000, 10_000] as const;
@@ -272,11 +290,36 @@ export function getUserPrefs(telegramUserId: number): UserPrefs {
       1e9,
     ),
     screenerMinMcapUsd: parseNonNeg(p.screenerMinMcapUsd, DEFAULT_PREFS.screenerMinMcapUsd),
+    screenerMaxMcapUsd: parseNonNeg(
+      p.screenerMaxMcapUsd,
+      DEFAULT_PREFS.screenerMaxMcapUsd,
+    ),
     screenerLimit: Math.min(
       100,
       Math.max(1, Math.round(parseNonNeg(p.screenerLimit, DEFAULT_PREFS.screenerLimit, 100))),
     ),
+    alertEnabled: parseBool(p.alertEnabled, DEFAULT_PREFS.alertEnabled),
+    alertMinVolumeUsd: parseNonNeg(p.alertMinVolumeUsd, DEFAULT_PREFS.alertMinVolumeUsd),
+    alertMinMcapUsd: parseNonNeg(p.alertMinMcapUsd, DEFAULT_PREFS.alertMinMcapUsd),
+    alertMaxMcapUsd: parseNonNeg(p.alertMaxMcapUsd, DEFAULT_PREFS.alertMaxMcapUsd),
+    alertMinKol: Math.round(
+      parseNonNeg(p.alertMinKol, DEFAULT_PREFS.alertMinKol, 10_000),
+    ),
+    alertMinTotalFee: parseNonNeg(p.alertMinTotalFee, DEFAULT_PREFS.alertMinTotalFee, 1e9),
   };
+}
+
+/** Users who have 5m volume alerts enabled (for the background poller). */
+export function listPrefsWithAlertsEnabled(): { userId: number; prefs: UserPrefs }[] {
+  const s = load();
+  const out: { userId: number; prefs: UserPrefs }[] = [];
+  for (const key of Object.keys(s.prefs ?? {})) {
+    const id = Number(key);
+    if (!Number.isFinite(id)) continue;
+    const prefs = getUserPrefs(id);
+    if (prefs.alertEnabled) out.push({ userId: id, prefs });
+  }
+  return out;
 }
 
 /** Human-readable size line for settings / previews */

@@ -40,7 +40,13 @@ export type FlowStep =
   | 'await_screener_kol'
   | 'await_screener_fees'
   | 'await_screener_mcap'
-  | 'await_screener_limit';
+  | 'await_screener_maxmcap'
+  | 'await_screener_limit'
+  | 'await_alert_vol'
+  | 'await_alert_kol'
+  | 'await_alert_fees'
+  | 'await_alert_mcap'
+  | 'await_alert_maxmcap';
 
 /** /swap: Relay listed pairs vs Uniswap custom CA */
 export type SwapKind = 'relay' | 'token';
