@@ -392,8 +392,12 @@ export function recordOpenPosition(row: {
       (p.dex ?? 'uniswap') === dex,
   );
   if (existing) {
-    existing.status = 'open';
-    existing.closed_at = null;
+    // Don't re-open a position that was already closed — it may just be an NFT
+    // the wallet still holds but with no active liquidity.  If the position was
+    // re-minted later (new deposit), the mint handler will re-open it with a
+    // fresh opened_at.  Auto-discovery only adds new positions.
+    if (existing.status === 'closed' && existing.closed_at != null) return;
+    // Update stale metadata (tick/pool) but keep existing status
     existing.pool_address = row.poolAddress;
     existing.tick_lower = row.tickLower;
     existing.tick_upper = row.tickUpper;

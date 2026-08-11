@@ -169,7 +169,7 @@ export function resolveV3Contracts(chainId: SupportedChainId, dex: DexId = 'unis
 }
 
 export const RANGE_PRESETS = [20, 30, 50] as const;
-export type RangePreset = (typeof RANGE_PRESETS)[number];
+export type RangePreset = number;
 
 export const FEE_TIERS = [100, 500, 3000, 10000] as const;
 

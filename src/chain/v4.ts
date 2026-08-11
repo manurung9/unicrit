@@ -1899,6 +1899,27 @@ async function discoverV4TokenIds(chainId: SupportedChainId): Promise<bigint[]> 
   }
 
   const balNum = Number(bal);
+
+  // Fast-path: verify known open+empty-shell IDs in one multicall
+  // If the wallet only holds positions we already know about, skip full discovery
+  const knownIds = new Set([
+    ...listTrackedTokenIds(chainId, 'open'),
+    ...getEmptyShells(chainId),
+  ]);
+  if (balNum > 0 && knownIds.size > 0) {
+    const verified = await filterOwnedTokenIds(chainId, posm, ownerLc, knownIds);
+    if (verified.length === balNum) {
+      console.log(
+        `[v4] fast-path perfect chain=${chainId} balanceOf=${balNum} verified=${verified.length} ${Date.now() - t0}ms`,
+      );
+      return verified;
+    }
+    // Fast-path partial: still need full discovery for missing ones
+    console.log(
+      `[v4] fast-path partial chain=${chainId} balanceOf=${balNum} verified=${verified.length} known=${knownIds.size} — full scan needed`,
+    );
+  }
+
   const ids = new Set<string>();
 
   // Always seed from local knowledge (incl. empty shells — may have been wrong)
@@ -2110,6 +2131,21 @@ export async function getV4Position(
   }
 
   if (liquidity === 0n) return null; // confirmed empty shell
+
+  // Verify ownership — position may have been transferred to another wallet
+  try {
+    const owner = await client.readContract({
+      address: posm,
+      abi: v4PositionManagerAbi,
+      functionName: 'ownerOf',
+      args: [tokenId],
+    });
+    if ((owner as string).toLowerCase() !== getHotWalletAddress().toLowerCase()) {
+      return null; // not ours — transferred elsewhere
+    }
+  } catch {
+    // can't verify, assume valid
+  }
 
   const { tickLower, tickUpper } = decodeV4PositionInfo(info);
   const wrapped = CHAINS[chainId].wrapped;
