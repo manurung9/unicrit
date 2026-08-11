@@ -2372,7 +2372,7 @@ export function createBot(): Bot {
     }
     try {
       const { gmgnSellAll } = await import('../gmgn/swap.js');
-      const result = await gmgnSellAll(s.chainId, token, 'eth');
+      const result = await gmgnSellAll(s.chainId, token);
       if (!result) {
         await ctx.reply(`Nothing to sell for ${symbol} (zero/dust balance).`);
         return;
@@ -3813,9 +3813,11 @@ async function executeClosePosition(
           ? CHAINS[chainId].nativeSymbol
           : primaryStableSymbol(chainId);
       try {
-        await ctx.reply(
-          `🔄 Zapout via GMGN → ${dest}…\n_(only this close, not full wallet · needs gmgn-cli + API key)_`,
-        );
+        const zapNote =
+          mode === 'usdg'
+            ? `🔄 Zapout → ${dest}: GMGN meme→${CHAINS[chainId].nativeSymbol}, then Uniswap → ${dest}…\n_(GMGN only exits to native)_`
+            : `🔄 Zapout via GMGN → ${dest}…\n_(only this close · needs gmgn-cli + API key)_`;
+        await ctx.reply(zapNote);
         const { swapAfterClose } = await import('../chain/swap.js');
         const { lines } = await swapAfterClose(chainId, mode, [
           { address: result.token0, symbol: result.symbol0, amount: rec0 },
@@ -5478,7 +5480,8 @@ function escapeHtmlBot(s: string): string {
     .replace(/"/g, '&quot;');
 }
 
-const SCREENER_PAGE_SIZE = 5;
+/** Rows per page in the rich-message table (keep message snappy on mobile). */
+const SCREENER_PAGE_SIZE = 8;
 
 /**
  * Shared CA → pool picker path used by paste-CA and /screener 🚀 Mint.
@@ -5540,6 +5543,47 @@ async function startMintFromCa(
   });
 }
 
+/** Send or edit a Telegram Rich Message (tables, headings, details). */
+async function sendOrEditRich(
+  ctx: Context,
+  html: string,
+  kb: InlineKeyboard,
+  edit: boolean,
+): Promise<void> {
+  const rich = { html, skip_entity_detection: true as const };
+  if (edit && ctx.callbackQuery) {
+    try {
+      // grammY: pass InputRichMessage as first arg → rich_message path
+      await ctx.editMessageText(rich, { reply_markup: kb });
+      return;
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      // Can't convert plain text ↔ rich in place, or content unchanged
+      if (!/message is not modified/i.test(msg)) {
+        console.warn('[screener rich edit]', msg.slice(0, 200));
+      }
+      // Fall through to a fresh rich message
+    }
+  }
+  try {
+    await ctx.replyWithRichMessage(rich, { reply_markup: kb });
+  } catch (e) {
+    // Older clients / API edge: degrade to plain HTML text
+    const msg = e instanceof Error ? e.message : String(e);
+    console.warn('[screener rich send fallback]', msg.slice(0, 240));
+    const plain = html
+      .replace(/<\/?(h[1-6]|p|blockquote|footer|hr|table|tr|td|th|caption|details|summary|ol|ul|li)[^>]*>/gi, '\n')
+      .replace(/<br\s*\/?>/gi, '\n')
+      .replace(/<[^>]+>/g, '')
+      .replace(/\n{3,}/g, '\n\n')
+      .trim()
+      .slice(0, 4000);
+    await ctx.reply(plain || 'Screener (rich message unsupported on this client).', {
+      reply_markup: kb,
+    });
+  }
+}
+
 async function replyScreener(
   ctx: Context,
   page: number,
@@ -5550,7 +5594,7 @@ async function replyScreener(
   const prefs = getUserPrefs(ctx.from!.id);
   const {
     fetchScreenerTokens,
-    formatScreenerHtml,
+    formatScreenerRichHtml,
     formatFilterSummary,
     gmgnTokenUrl,
   } = await import('../gmgn/screener.js');
@@ -5570,20 +5614,18 @@ async function replyScreener(
       s.screenerPage = 0;
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
-      const errText =
-        `⚠️ Screener failed:\n<code>${escapeHtmlBot(msg.slice(0, 450))}</code>\n\n` +
-        `<i>Needs gmgn-cli + GMGN API key in ~/.config/gmgn/</i>`;
+      const errHtml =
+        `<h3>⚠️ Screener failed</h3>` +
+        `<pre>${escapeHtmlBot(msg.slice(0, 450))}</pre>` +
+        `<p><i>Needs gmgn-cli + GMGN API key in ~/.config/gmgn/</i></p>`;
       if (status) {
         try {
-          await ctx.api.editMessageText(status.chat.id, status.message_id, errText, {
-            parse_mode: 'HTML',
-          });
-          return;
+          await ctx.api.deleteMessage(status.chat.id, status.message_id);
         } catch {
-          /* fall through */
+          /* ignore */
         }
       }
-      await ctx.reply(errText, { parse_mode: 'HTML' });
+      await sendOrEditRich(ctx, errHtml, new InlineKeyboard().text('🔄 Retry', 'scr:refresh'), false);
       return;
     }
     if (status) {
@@ -5595,7 +5637,7 @@ async function replyScreener(
     }
   }
 
-  const { text, page: p, totalPages, pageTokens } = formatScreenerHtml(
+  const { html, page: p, totalPages, pageTokens } = formatScreenerRichHtml(
     s.chainId,
     prefs,
     tokens ?? [],
@@ -5605,11 +5647,13 @@ async function replyScreener(
   s.screenerPage = p;
 
   const kb = new InlineKeyboard();
-  // One Mint button per token on this page (row of 1 keeps labels readable)
-  for (const t of pageTokens) {
-    kb.text(`🚀 Mint $${t.symbol}`, `scr:mint:${t.address}`).row();
+  // Compact mint grid: 2 per row
+  for (let i = 0; i < pageTokens.length; i++) {
+    const t = pageTokens[i]!;
+    const label = `🚀 $${t.symbol}`.slice(0, 28);
+    kb.text(label, `scr:mint:${t.address}`);
+    if (i % 2 === 1 || i === pageTokens.length - 1) kb.row();
   }
-  // Nav row
   if (totalPages > 1) {
     if (p > 0) kb.text('◀ Prev', `scr:page:${p - 1}`);
     kb.text(`${p + 1}/${totalPages}`, 'scr:refresh');
@@ -5620,48 +5664,22 @@ async function replyScreener(
     .text('⚙️ Filters', 'scr:filters')
     .row();
 
-  // Optional external links for first few (Telegram URL buttons)
   if (pageTokens[0]) {
     kb.url('🔗 GMGN #1', gmgnTokenUrl(s.chainId, pageTokens[0].address));
-    if (pageTokens[1]) {
-      kb.url('🔗 #2', gmgnTokenUrl(s.chainId, pageTokens[1].address));
-    }
+    if (pageTokens[1]) kb.url('🔗 #2', gmgnTokenUrl(s.chainId, pageTokens[1].address));
+    if (pageTokens[2]) kb.url('🔗 #3', gmgnTokenUrl(s.chainId, pageTokens[2].address));
     kb.row();
   }
 
-  if (edit && ctx.callbackQuery) {
-    try {
-      await ctx.editMessageText(text, {
-        parse_mode: 'HTML',
-        reply_markup: kb,
-        link_preview_options: { is_disabled: true },
-      });
-      return;
-    } catch {
-      /* fall through — e.g. message not modified */
-    }
-  }
-  await ctx.reply(text, {
-    parse_mode: 'HTML',
-    reply_markup: kb,
-    link_preview_options: { is_disabled: true },
-  });
+  // After refresh, always send a new rich message (cleaner than editing plain→rich)
+  await sendOrEditRich(ctx, html, kb, edit && !forceRefresh);
 }
 
 async function replyScreenerFilters(ctx: Context, edit: boolean): Promise<void> {
   const prefs = getUserPrefs(ctx.from!.id);
   const s = syncSessionFromPrefs(ctx.from!.id);
-  const { formatFilterSummary } = await import('../gmgn/screener.js');
-  const summary = formatFilterSummary(prefs);
-
-  const text =
-    `<b>⚙️ Screener filters</b> · <b>${escapeHtmlBot(CHAINS[s.chainId].name)}</b>\n\n` +
-    `<blockquote>${escapeHtmlBot(summary)}</blockquote>\n\n` +
-    `<b>Interval</b> — GMGN trending window\n` +
-    `<b>Volume / Mcap</b> — USD over that window\n` +
-    `<b>KOL</b> — renowned wallet count\n` +
-    `<b>Fees</b> — cumulative total fees (native units)\n\n` +
-    `<i>Active chain comes from /settings. Tap a value to edit, then Run.</i>`;
+  const { formatScreenerFiltersRichHtml } = await import('../gmgn/screener.js');
+  const html = formatScreenerFiltersRichHtml(s.chainId, prefs);
 
   const markIv = (iv: string) =>
     prefs.screenerInterval === iv ? `✓ ${iv}` : iv;
@@ -5685,21 +5703,5 @@ async function replyScreenerFilters(ctx: Context, edit: boolean): Promise<void> 
     .text('📡 Run screener', 'scr:run')
     .row();
 
-  if (edit && ctx.callbackQuery) {
-    try {
-      await ctx.editMessageText(text, {
-        parse_mode: 'HTML',
-        reply_markup: kb,
-        link_preview_options: { is_disabled: true },
-      });
-      return;
-    } catch {
-      /* fall through */
-    }
-  }
-  await ctx.reply(text, {
-    parse_mode: 'HTML',
-    reply_markup: kb,
-    link_preview_options: { is_disabled: true },
-  });
+  await sendOrEditRich(ctx, html, kb, edit);
 }

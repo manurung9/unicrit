@@ -44,6 +44,7 @@ async function main() {
       { command: 'start', description: 'Help + settings' },
       { command: 'help', description: 'Show help' },
       { command: 'settings', description: 'Chain, width, amount, auto-swaps, TP/SL' },
+      { command: 'screener', description: 'GMGN trending table · filters · mint' },
       { command: 'wallet', description: 'Multi-wallet · balances · transfer' },
       { command: 'bridge', description: 'Bridge RH ↔ BSC ↔ Base (best quote)' },
       { command: 'swap', description: 'Swap native↔stable or custom CA' },

@@ -1,10 +1,5 @@
 import { maxUint256, type Address, type Hash, type Hex } from 'viem';
-import {
-  CHAINS,
-  primaryStableAddress,
-  txUrl,
-  type SupportedChainId,
-} from '../config.js';
+import { CHAINS, txUrl, type SupportedChainId } from '../config.js';
 import { erc20Abi } from '../chain/abis.js';
 import { getHotWalletAddress, getPublicClient, getWalletClient } from '../chain/clients.js';
 import {
@@ -283,13 +278,13 @@ async function managedSwap(p: {
 }
 
 /**
- * Sell entire balance of `token` into native or primary stable via GMGN.
+ * Sell entire balance of `token` → **native only** via GMGN.
+ * GMGN does not support selling directly to USDG/USDC — use Uniswap for that leg.
  * Returns null when balance is dust/zero.
  */
 export async function gmgnSellAll(
   chainId: SupportedChainId,
   token: Address,
-  quoteKind: 'eth' | 'stable' = 'eth',
   opts: { minRaw?: bigint; slippagePct?: number } = {},
 ): Promise<GmgnSwapResult | null> {
   const balance = await getTokenBalance(chainId, token, getHotWalletAddress());
@@ -299,49 +294,42 @@ export async function gmgnSellAll(
     return null;
   }
 
-  let tokenOut: Address = NATIVE_TOKEN;
-  if (quoteKind === 'stable') {
-    const stable = primaryStableAddress(chainId);
-    if (!stable) throw new GmgnError('No primary stable configured for this chain');
-    tokenOut = stable;
-  }
-
   return gmgnSwap({
     chainId,
     tokenIn: token,
-    tokenOut,
+    tokenOut: NATIVE_TOKEN,
     amountRaw: balance,
     slippagePct: opts.slippagePct,
   });
 }
 
 /**
- * Sell a capped amount (e.g. recovered from one close) — never full wallet.
+ * Sell a capped amount → **native only** via GMGN (never full wallet).
+ * For Close→stable: call this (meme→ETH), then Uniswap ETH→stable separately.
  */
 export async function gmgnSellAmount(
   chainId: SupportedChainId,
   token: Address,
   amountRaw: bigint,
-  quoteKind: 'eth' | 'stable' = 'eth',
+  _quoteKind: 'eth' | 'stable' = 'eth',
   opts: { slippagePct?: number } = {},
 ): Promise<GmgnSwapResult> {
+  // `_quoteKind` kept for call-site compatibility; GMGN always exits to native.
   if (amountRaw <= 0n) throw new GmgnError('gmgnSellAmount: amountRaw is 0');
+  if (_quoteKind === 'stable') {
+    console.warn(
+      '[gmgn] sell-to-stable requested but GMGN only supports native output — selling to ETH/BNB',
+    );
+  }
 
   const bal = await getTokenBalance(chainId, token, getHotWalletAddress());
   const use = amountRaw < bal ? amountRaw : bal;
   if (use <= 0n) throw new GmgnError('gmgnSellAmount: no spendable balance');
 
-  let tokenOut: Address = NATIVE_TOKEN;
-  if (quoteKind === 'stable') {
-    const stable = primaryStableAddress(chainId);
-    if (!stable) throw new GmgnError('No primary stable configured for this chain');
-    tokenOut = stable;
-  }
-
   return gmgnSwap({
     chainId,
     tokenIn: token,
-    tokenOut,
+    tokenOut: NATIVE_TOKEN,
     amountRaw: use,
     slippagePct: opts.slippagePct,
   });

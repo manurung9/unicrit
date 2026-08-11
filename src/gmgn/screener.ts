@@ -163,16 +163,19 @@ export function formatFilterSummary(prefs: ScreenerFilterPrefs): string {
 }
 
 /**
- * Rich HTML body for the screener list (Telegram parse_mode: HTML).
- * Uses bold, code, italic, links, and blockquotes for a clean card layout.
+ * Telegram **Rich Message** HTML for the screener (Bot API 10.1+).
+ * Uses real `<table bordered striped>`, headings, blockquote, details.
+ * Send via `sendRichMessage` / `editMessageText({ html })` — not parse_mode HTML.
+ *
+ * @see https://core.telegram.org/bots/api (Rich HTML style · InputRichMessage)
  */
-export function formatScreenerHtml(
+export function formatScreenerRichHtml(
   chainId: SupportedChainId,
   prefs: ScreenerFilterPrefs,
   tokens: ScreenerToken[],
   page: number,
   pageSize: number,
-): { text: string; page: number; totalPages: number; pageTokens: ScreenerToken[] } {
+): { html: string; page: number; totalPages: number; pageTokens: ScreenerToken[] } {
   const chain = CHAINS[chainId];
   const totalPages = Math.max(1, Math.ceil(tokens.length / pageSize));
   const p = Math.min(Math.max(0, page), totalPages - 1);
@@ -180,59 +183,137 @@ export function formatScreenerHtml(
   const pageTokens = tokens.slice(start, start + pageSize);
 
   const filterLine = escapeHtml(formatFilterSummary(prefs));
-  const header =
-    `<b>📡 Screener</b> · <b>${escapeHtml(chain.name)}</b>\n` +
-    `<i>${filterLine}</i>\n` +
-    (tokens.length
-      ? `<i>${tokens.length} match${tokens.length === 1 ? '' : 'es'}` +
-        (totalPages > 1 ? ` · page ${p + 1}/${totalPages}` : '') +
-        `</i>\n`
-      : '');
+  const pageNote = tokens.length
+    ? `${tokens.length} match${tokens.length === 1 ? '' : 'es'}` +
+      (totalPages > 1 ? ` · page ${p + 1}/${totalPages}` : '')
+    : 'no matches';
 
   if (!pageTokens.length) {
     return {
-      text:
-        header +
-        `\n<blockquote>No tokens match these filters.\n` +
-        `Try lower vol/KOL/mcap or a longer interval.</blockquote>`,
+      html:
+        `<h2>📡 Screener · ${escapeHtml(chain.name)}</h2>` +
+        `<blockquote>${filterLine}</blockquote>` +
+        `<p><i>${escapeHtml(pageNote)}</i></p>` +
+        `<p>No tokens match these filters. Try lower vol/KOL/mcap or a longer interval.</p>` +
+        `<footer>⚙️ Filters · 🔄 Refresh</footer>`,
       page: p,
       totalPages,
       pageTokens,
     };
   }
 
-  const cards = pageTokens.map((t, i) => {
-    const n = start + i + 1;
-    const chg = t.priceChangePct;
-    const chgEmoji = chg > 2 ? '🟢' : chg < -2 ? '🔴' : '⚪';
-    const sym = escapeHtml(t.symbol);
-    const name = escapeHtml(t.name);
-    const url = gmgnTokenUrl(chainId, t.address);
-    const ca = t.address;
+  // Native rich-message table (cells = inline formatting only)
+  const headerRow =
+    `<tr>` +
+    `<th align="center">#</th>` +
+    `<th align="left">Token</th>` +
+    `<th align="right">Chg</th>` +
+    `<th align="right">MC</th>` +
+    `<th align="right">Vol</th>` +
+    `<th align="right">KOL</th>` +
+    `<th align="right">Fees</th>` +
+    `<th align="right">Liq</th>` +
+    `</tr>`;
 
-    return (
-      `<b>${n}. $${sym}</b>  ${chgEmoji} <b>${escapeHtml(pctFmt(chg))}</b>\n` +
-      `<i>${name}</i>\n` +
-      `💰 mc <b>${escapeHtml(usdCompact(t.mcapUsd))}</b> · ` +
-      `vol <b>${escapeHtml(usdCompact(t.volumeUsd))}</b>\n` +
-      `👥 KOL <b>${t.kol}</b> · holders ${t.holders.toLocaleString()} · ` +
-      `fees <b>${t.totalFee.toFixed(2)}</b>\n` +
-      `💧 liq ${escapeHtml(usdCompact(t.liquidityUsd))}\n` +
-      `<code>${ca}</code>\n` +
-      `<a href="${url}">Open on GMGN</a>`
-    );
-  });
+  const dataRows = pageTokens
+    .map((t, i) => {
+      const n = start + i + 1;
+      const chg = t.priceChangePct;
+      const chgStr = escapeHtml(pctFmt(chg));
+      // mark green/red with unicode (table cells can't use block color)
+      const chgCell =
+        chg > 2
+          ? `<b>${chgStr}</b>`
+          : chg < -2
+            ? `<s>${chgStr}</s>`
+            : chgStr;
+      const sym = escapeHtml(t.symbol);
+      const url = gmgnTokenUrl(chainId, t.address);
+      return (
+        `<tr>` +
+        `<td align="center">${n}</td>` +
+        `<td align="left"><a href="${url}"><b>$${sym}</b></a></td>` +
+        `<td align="right">${chgCell}</td>` +
+        `<td align="right">${escapeHtml(usdCompact(t.mcapUsd))}</td>` +
+        `<td align="right">${escapeHtml(usdCompact(t.volumeUsd))}</td>` +
+        `<td align="right"><b>${t.kol}</b></td>` +
+        `<td align="right">${t.totalFee >= 10 ? t.totalFee.toFixed(1) : t.totalFee.toFixed(2)}</td>` +
+        `<td align="right">${escapeHtml(usdCompact(t.liquidityUsd))}</td>` +
+        `</tr>`
+      );
+    })
+    .join('');
 
-  // Separate cards with a thin divider (blockquote groups poorly multi-card)
-  const body = cards.join('\n┄┄┄┄┄┄┄┄┄┄\n');
+  const caption = escapeHtml(
+    `${chain.name} · ${prefs.screenerInterval} · ${pageNote}`,
+  );
 
-  const footer =
-    `\n\n<i>Tap 🚀 Mint to open the LP flow with that CA · filters via ⚙️</i>`;
+  // Collapsible CA list (copy-paste) under the table
+  const caItems = pageTokens
+    .map((t, i) => {
+      const n = start + i + 1;
+      const sym = escapeHtml(t.symbol);
+      return `<li><b>${n}. $${sym}</b> · <code>${t.address}</code></li>`;
+    })
+    .join('');
 
-  return {
-    text: `${header}\n${body}${footer}`,
-    page: p,
-    totalPages,
-    pageTokens,
-  };
+  const html =
+    `<h2>📡 Screener · ${escapeHtml(chain.name)}</h2>` +
+    `<blockquote>${filterLine}</blockquote>` +
+    `<table bordered striped>` +
+    `<caption>${caption}</caption>` +
+    headerRow +
+    dataRows +
+    `</table>` +
+    `<details>` +
+    `<summary>Contract addresses (tap to expand)</summary>` +
+    `<ol start="${start + 1}">${caItems}</ol>` +
+    `</details>` +
+    `<hr/>` +
+    `<footer>🚀 Mint buttons below · ⚙️ Filters · 🔄 Refresh · links open GMGN</footer>`;
+
+  return { html, page: p, totalPages, pageTokens };
+}
+
+/** @deprecated use formatScreenerRichHtml — kept for any plain-HTML callers */
+export function formatScreenerHtml(
+  chainId: SupportedChainId,
+  prefs: ScreenerFilterPrefs,
+  tokens: ScreenerToken[],
+  page: number,
+  pageSize: number,
+): { text: string; page: number; totalPages: number; pageTokens: ScreenerToken[] } {
+  const r = formatScreenerRichHtml(chainId, prefs, tokens, page, pageSize);
+  return { text: r.html, page: r.page, totalPages: r.totalPages, pageTokens: r.pageTokens };
+}
+
+/** Rich HTML for the filters panel. */
+export function formatScreenerFiltersRichHtml(
+  chainId: SupportedChainId,
+  prefs: ScreenerFilterPrefs,
+): string {
+  const chain = CHAINS[chainId];
+  const summary = escapeHtml(formatFilterSummary(prefs));
+  return (
+    `<h2>⚙️ Screener filters</h2>` +
+    `<p><b>${escapeHtml(chain.name)}</b> · active chain from /settings</p>` +
+    `<blockquote>${summary}</blockquote>` +
+    `<table bordered striped>` +
+    `<caption>Current thresholds</caption>` +
+    `<tr><th align="left">Field</th><th align="right">Value</th><th align="left">Meaning</th></tr>` +
+    `<tr><td>Interval</td><td align="right"><b>${escapeHtml(prefs.screenerInterval)}</b></td>` +
+    `<td>GMGN trending window</td></tr>` +
+    `<tr><td>Min volume</td><td align="right"><b>${escapeHtml(usdCompact(prefs.screenerMinVolumeUsd))}</b></td>` +
+    `<td>USD over interval</td></tr>` +
+    `<tr><td>Min KOL</td><td align="right"><b>${prefs.screenerMinKol}</b></td>` +
+    `<td>renowned wallets</td></tr>` +
+    `<tr><td>Min fees</td><td align="right"><b>${prefs.screenerMinTotalFee}</b></td>` +
+    `<td>native total_fee</td></tr>` +
+    `<tr><td>Min mcap</td><td align="right"><b>${escapeHtml(usdCompact(prefs.screenerMinMcapUsd))}</b></td>` +
+    `<td>market cap USD</td></tr>` +
+    `<tr><td>Limit</td><td align="right"><b>${prefs.screenerLimit}</b></td>` +
+    `<td>max rows fetched</td></tr>` +
+    `</table>` +
+    `<footer>Tap a value below to edit · then Run screener</footer>`
+  );
 }

@@ -1453,10 +1453,15 @@ export type RecoveredToken = {
 
 /**
  * After close auto-swap — only swaps amounts from this position, not full balances.
- * **Hard-requires GMGN** for meme/stable swap legs (no Uniswap Trading API fallback).
+ *
+ * GMGN only sells **to native ETH/BNB** (output is always native). It is not used
+ * as a direct meme→USDG router.
  *
  * - eth: memes + stables → native via GMGN; WETH/WBNB → local unwrap
- * - usdg: memes + WETH → primary stable via GMGN; leave stable as-is
+ * - usdg (→ primary stable):
+ *     meme   → GMGN sell to native → wrap delta → Uniswap WETH→stable
+ *     WETH   → Uniswap WETH→stable (no GMGN)
+ *     stable → keep
  */
 export async function swapAfterClose(
   chainId: SupportedChainId,
@@ -1471,7 +1476,7 @@ export async function swapAfterClose(
   const stableSym = primaryStableSymbol(chainId);
 
   const { gmgnSellAmount } = await import('../gmgn/swap.js');
-  const quoteKind = mode === 'usdg' ? 'stable' : 'eth';
+  const { getNativeBalance, wrapNative, getWrappableNative } = await import('./wrap.js');
   const destLabel = mode === 'usdg' ? stableSym : nativeSym;
 
   // Merge duplicate tokens (token0/token1 same address edge case)
@@ -1486,6 +1491,41 @@ export async function swapAfterClose(
       merged.set(key, { ...t });
     }
   }
+
+  /**
+   * Convert a known native wei amount (from this zapout only) into primary stable.
+   * Snapshots WETH balance so we only swap what we wrap — never reserved wallet ETH.
+   */
+  const nativeDeltaToStable = async (
+    nativeWei: bigint,
+    label: string,
+  ): Promise<void> => {
+    if (!stable || nativeWei <= 0n) return;
+    // Leave a tiny dust for gas if this was a full-ish sell
+    const wrappable = await getWrappableNative(chainId);
+    const toWrap = nativeWei < wrappable ? nativeWei : wrappable;
+    if (toWrap <= 0n) {
+      lines.push(`${label}: nothing wrappable for ${stableSym} leg`);
+      return;
+    }
+    const wBefore = await tokenBalance(chainId, wrapped);
+    const w = await wrapNative(chainId, toWrap);
+    const wAfter = await tokenBalance(chainId, wrapped);
+    const wethUse =
+      wAfter > wBefore
+        ? wAfter - wBefore
+        : toWrap; // fallback if balance read races
+    const spend = wethUse < toWrap ? wethUse : toWrap;
+    if (spend <= 0n) {
+      lines.push(`${label}: wrap ok but no WETH to swap (${txUrl(chainId, w.hash)})`);
+      return;
+    }
+    const r = await swapExactIn(chainId, wrapped, stable, spend, 800);
+    lines.push(
+      `${label}: wrap ${formatUnits(toWrap, 18)} ${nativeSym} → ` +
+        `${stableSym} ${r.txLink}`,
+    );
+  };
 
   for (const t of merged.values()) {
     const addr = t.address;
@@ -1524,6 +1564,7 @@ export async function swapAfterClose(
           );
           continue;
         }
+        // GMGN only sells to native
         if (isMeme || isStable) {
           const meta = await getTokenMeta(chainId, addr);
           const r = await gmgnSellAmount(chainId, addr, use, 'eth');
@@ -1532,7 +1573,7 @@ export async function swapAfterClose(
           );
         }
       } else {
-        // usdg mode: memes + WETH → stable via GMGN. Leave stable as-is.
+        // ── Close→stable: GMGN only does meme→ETH; ETH→stable is Uniswap ──
         if (!stable) {
           lines.push(`no stable on chain — skip ${d.symbol}`);
           continue;
@@ -1541,18 +1582,46 @@ export async function swapAfterClose(
           lines.push(`keep ${d.symbol} (already stable)`);
           continue;
         }
-        if (isMeme || isWrapped) {
-          const meta = await getTokenMeta(chainId, addr);
-          const r = await gmgnSellAmount(chainId, addr, use, 'stable');
+
+        if (isWrapped) {
+          // Position returned WETH already — no GMGN, direct Uniswap → stable
+          const r = await swapExactIn(chainId, wrapped, stable, use, 800);
           lines.push(
-            `GMGN ${formatUnits(use, meta.decimals)} ${d.symbol} → ${stableSym}: ${r.txLink}`,
+            `UNI ${formatUnits(use, 18)} ${d.symbol} → ${stableSym}: ${r.txLink}`,
           );
+          continue;
+        }
+
+        if (isMeme) {
+          const meta = await getTokenMeta(chainId, addr);
+          // 1) GMGN: meme → native only
+          const natBefore = await getNativeBalance(chainId);
+          const sold = await gmgnSellAmount(chainId, addr, use, 'eth');
+          const natAfter = await getNativeBalance(chainId);
+          // Prefer balance delta (realised out); fall back to quoted amount
+          let ethGot =
+            natAfter > natBefore ? natAfter - natBefore : 0n;
+          if (ethGot <= 0n && sold.amountOutQuoted > 0n) {
+            ethGot = sold.amountOutQuoted;
+          }
+          lines.push(
+            `GMGN ${formatUnits(use, meta.decimals)} ${d.symbol} → ${nativeSym}: ${sold.txLink}`,
+          );
+          // 2) Uniswap: native (from this sell only) → wrap → stable
+          if (ethGot > 0n) {
+            await nativeDeltaToStable(ethGot, d.symbol);
+          } else {
+            lines.push(
+              `${d.symbol}: GMGN sold but could not measure ${nativeSym} delta — ` +
+                `manual ${nativeSym}→${stableSym} may be needed`,
+            );
+          }
         }
       }
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
       lines.push(`zapout ${d.symbol} → ${destLabel} failed: ${msg.slice(0, 200)}`);
-      console.error('[autoSwap close GMGN]', d.symbol, mode, quoteKind, msg);
+      console.error('[autoSwap close]', d.symbol, mode, msg);
     }
   }
 
