@@ -1760,7 +1760,12 @@ async function filterOwnedTokenIds(
         owned.push(BigInt(list[i]!));
       }
     }
-    return owned;
+    // Only trust multicall if it handled most calls — on some chains (Robinhood)
+    // Alchemy silently drops most of a large batch, returning <10% success.
+    const successRate =
+      results.filter((r) => r.status === 'success').length / results.length;
+    if (successRate >= 0.8) return owned;
+    // fall through to sequential below
   } catch {
     /* multicall unavailable */
   }
@@ -1832,10 +1837,18 @@ async function discoverV4TokenIds(chainId: SupportedChainId): Promise<bigint[]> 
       ...getEmptyShells(chainId),
     ]);
     const owned = await filterOwnedTokenIds(chainId, posm, ownerLc, knownIds);
+    // Guard: if owned count < balanceOf, some tracked IDs are no longer owned
+    // (e.g. burned) but untracked NFTs exist → fall through to full discovery
+    if (owned.length >= balNum) {
+      console.log(
+        `[v4] fast-path chain=${chainId} balanceOf=${balNum} tracked=${tracked.total} owned=${owned.length} ${Date.now() - t0}ms`,
+      );
+      return owned;
+    }
     console.log(
-      `[v4] fast-path chain=${chainId} balanceOf=${balNum} tracked=${tracked.total} owned=${owned.length} ${Date.now() - t0}ms`,
+      `[v4] fast-path leak chain=${chainId} balanceOf=${balNum} tracked=${tracked.total} owned=${owned.length} → full discovery`,
     );
-    return owned;
+    // fall through to full discovery below
   }
 
   // Full discovery needed — but skip known empty shells
@@ -2249,6 +2262,26 @@ export async function closeV4Position(
   const wallet = getWalletClient(chainId);
   const posm = CHAINS[chainId].v4PositionManager;
   const recipient = getHotWalletAddress();
+
+  // ── Ownership guard ──────────────────────────────────────────────
+  try {
+    const owner = await client.readContract({
+      address: posm,
+      abi: v4PositionManagerAbi,
+      functionName: 'ownerOf',
+      args: [tokenId],
+    });
+    if ((owner as string).toLowerCase() !== recipient.toLowerCase()) {
+      throw new Error(
+        `v4 position #${tokenId} is owned by ${owner}, not by bot wallet ${recipient}`,
+      );
+    }
+  } catch (e) {
+    if (e instanceof Error && e.message.includes('owned by')) throw e;
+    // If ownerOf doesn't exist on this PM, proceed anyway (best effort)
+    console.warn(`[close v4] ownerOf check failed (chain may not support it):`, (e as Error).message?.slice(0, 80));
+  }
+
   const c0 = pos.poolKey.currency0;
   const c1 = pos.poolKey.currency1;
 

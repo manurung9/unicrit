@@ -751,11 +751,37 @@ export async function listPositionsFast(
   let activeV4: OnChainPosition[] = [];
   if (v4Candidates.length > 0) {
     const { getV4Position } = await import('./v4.js');
+    const recipient = getHotWalletAddress();
+    const { getPublicClient } = await import('./clients.js');
+    const { CHAINS } = await import('../config.js');
+    const { v4PositionManagerAbi } = await import('./abis.js');
+
     const v4Results = await Promise.all(
       v4Candidates.map(async (tokenIdStr) => {
         try {
+          // Ownership guard: skip positions not owned by bot wallet
+          const posm = CHAINS[chainId].v4PositionManager;
+          const client = getPublicClient(chainId);
+          try {
+            const owner = await client.readContract({
+              address: posm,
+              abi: v4PositionManagerAbi,
+              functionName: 'ownerOf',
+              args: [BigInt(tokenIdStr)],
+            });
+            if ((owner as string).toLowerCase() !== recipient.toLowerCase()) {
+              return null; // silently skip — not our position
+            }
+          } catch { /* ownerOf may not exist — proceed */ }
+
           return await getV4Position(chainId, BigInt(tokenIdStr));
-        } catch { return null; }
+        } catch {
+          // Retry once — Alchemy free tier intermittent failures cause
+          // false zombie marking which triggers 10s+ full scan
+          try {
+            return await getV4Position(chainId, BigInt(tokenIdStr));
+          } catch { return null; }
+        }
       }),
     );
     activeV4 = v4Results.filter((p): p is OnChainPosition => p !== null);
