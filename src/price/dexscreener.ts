@@ -22,7 +22,7 @@ export type DexPair = {
 };
 
 const priceCache = new Map<string, { usd: number; at: number }>();
-const CACHE_MS = 20_000;
+const CACHE_MS = 60_000; // 60s — enough for /list to reuse prices across positions
 
 function cacheKey(chainId: SupportedChainId, token: string): string {
   return `${chainId}:${token.toLowerCase()}`;
@@ -106,6 +106,29 @@ export async function fetchUniswapV4PoolsForToken(
 
   filtered.sort((a, b) => (b.liquidity?.usd ?? 0) - (a.liquidity?.usd ?? 0));
   return filtered;
+}
+
+/**
+ * Lookup a single pair by address / v4 poolId via DexScreener.
+ * Works for v3 pool contracts (0x+40) and v4 poolIds (0x+64).
+ */
+export async function fetchPairByAddress(
+  chainId: SupportedChainId,
+  pairAddress: string,
+): Promise<DexPair | null> {
+  const slug = CHAINS[chainId].dexscreenerSlug;
+  const addr = pairAddress.startsWith('0x') ? pairAddress : `0x${pairAddress}`;
+  const url = `https://api.dexscreener.com/latest/dex/pairs/${slug}/${addr}`;
+  try {
+    const res = await fetch(url);
+    if (!res.ok) return null;
+    const data = (await res.json()) as { pair?: DexPair | null; pairs?: DexPair[] | null };
+    if (data.pair && data.pair.pairAddress) return data.pair;
+    if (data.pairs?.length) return data.pairs[0]!;
+    return null;
+  } catch {
+    return null;
+  }
 }
 
 /**

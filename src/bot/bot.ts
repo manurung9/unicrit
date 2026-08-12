@@ -47,7 +47,12 @@ import {
   shortAddress,
   normalizePk,
 } from '../wallet/keys.js';
-import { listPoolsForToken } from '../chain/pools.js';
+import {
+  isAddressHex,
+  isV4PoolIdHex,
+  listPoolsForToken,
+  resolveListedPoolFromPaste,
+} from '../chain/pools.js';
 import { describeMintPreview, mintSingleSided } from '../chain/mint.js';
 import { formatPositionLine, listPositions, listPositionsFast } from '../chain/positions.js';
 import { claimFees, closePosition } from '../chain/close.js';
@@ -79,6 +84,7 @@ import {
   FIXED_AMOUNT_PRESETS,
   MIN_TVL_PRESETS,
   getTrackedPosition,
+  listTrackedPositions,
   setPositionTpSl,
   listTpSlEnrolledPositions,
   parseWidthPercent,
@@ -179,12 +185,23 @@ const HELP = `Uniswap v3/v4 LP Bot
 Mint flow
 1. /settings — chain · width · amount (% or fixed) · deposit · auto-swaps
    (presets + Custom% / Custom fix — type any value)
-2. Paste CA → pick pool → Confirm
+2. Paste token CA → pick pool → Confirm
+   or paste v4 poolId (0x+64) / v3 pool address → skip picker → Confirm
+   or /screener → tap 🚀 Mint
    (optional: native→stable if pool needs stable)
 
-Close flow
+Screener (GMGN trending)
+1. /screener — filtered market trending on active chain
+2. Defaults: 6h · vol≥$300k · KOL≥10 · fees≥0.5 · mc $500k–$50M
+3. ⚙️ Filters · 🔄 Refresh · 🚀 Mint → same LP flow as paste CA
+4. /alerts — 5m vol spikes every 60s (default vol≥$300k · KOL≥3 · fees≥0.5 · mc $300k–$50M)
+5. Needs gmgn-cli + GMGN API key (~/.config/gmgn)
+
+Close / zapout (GMGN)
 1. /list → Close → Confirm (anti fat-finger)
-2. Auto-swap (settings): OFF · →native (meme+stable) · →stable (meme)
+2. Auto-swap (settings): OFF · →native · →stable
+3. Meme legs sell via gmgn-cli (no Uniswap fallback)
+4. No GMGN key → position still closes, zapout fails clearly
 
 Bridge
 1. /bridge — RH ↔ BSC ↔ Base (best of Relay + Across)
@@ -193,9 +210,8 @@ Bridge
 
 Swap
 1. /swap — same-chain native ↔ stable (best quote) or custom CA (Uniswap)
-2. ETH↔USDG (RH) · BNB↔USDT (BSC) · ETH↔USDC (Base) · wrapped variants
-3. Buy/Sell custom token CA (Trading API multi-hop v2/v3/v4)
-4. Amount → Quote → Confirm
+2. /tokens — leftover memes → native via GMGN
+3. Amount → Quote → Confirm
 
 Wrap
 1. /wrap — native → WETH/WBNB (keeps gas reserve)
@@ -210,7 +226,7 @@ Security
 1. /revoke — scan & zero unlimited approvals (Uniswap · Permit2 · Relay · Across)
 
 Commands
-/settings · /wallet · /bridge · /swap · /wrap · /unwrap · /revoke · /list · /close · /tokens · /pnl · /history · /generate #id · /tp #id · /add · /cancel · /help
+/settings · /screener · /alerts · /wallet · /bridge · /swap · /wrap · /unwrap · /revoke · /list · /close · /tokens · /pnl · /history · /generate #id · /tp #id · /add · /cancel · /help
 
 Experimental TP/SL
 1. /settings → TP/SL ON · set default TP% / SL%
@@ -1609,6 +1625,142 @@ export function createBot(): Bot {
     await handleCloseMenu(ctx);
   });
 
+  // ── /screener (GMGN market trending) + /alerts ─────────────────────────
+  bot.command('screener', async (ctx) => {
+    if (!(await requireAuth(ctx))) return;
+    resetFlow(ctx.from!.id);
+    await replyScreener(ctx, 0, false);
+  });
+
+  bot.command('alerts', async (ctx) => {
+    if (!(await requireAuth(ctx))) return;
+    resetFlow(ctx.from!.id);
+    await replyScreenerFilters(ctx, false);
+  });
+
+  bot.callbackQuery('scr:refresh', async (ctx) => {
+    if (!(await requireAuth(ctx))) return;
+    await ctx.answerCallbackQuery({ text: 'Refreshing…' });
+    await replyScreener(ctx, 0, true, true);
+  });
+
+  bot.callbackQuery(/^scr:page:(\d+)$/, async (ctx) => {
+    if (!(await requireAuth(ctx))) return;
+    const page = Number(ctx.match![1]);
+    await ctx.answerCallbackQuery();
+    await replyScreener(ctx, page, true, false);
+  });
+
+  bot.callbackQuery('scr:filters', async (ctx) => {
+    if (!(await requireAuth(ctx))) return;
+    await ctx.answerCallbackQuery();
+    await replyScreenerFilters(ctx, true);
+  });
+
+  bot.callbackQuery(/^scr:iv:(1m|5m|1h|6h|24h)$/, async (ctx) => {
+    if (!(await requireAuth(ctx))) return;
+    const iv = ctx.match![1] as '1m' | '5m' | '1h' | '6h' | '24h';
+    setUserPrefs(ctx.from!.id, { screenerInterval: iv });
+    await ctx.answerCallbackQuery({ text: `Interval ${iv}` });
+    await replyScreenerFilters(ctx, true);
+  });
+
+  bot.callbackQuery(/^scr:edit:(vol|kol|fees|mcap|maxmcap|limit)$/, async (ctx) => {
+    if (!(await requireAuth(ctx))) return;
+    const field = ctx.match![1]!;
+    const s = getSession(ctx.from!.id);
+    const stepMap = {
+      vol: 'await_screener_vol',
+      kol: 'await_screener_kol',
+      fees: 'await_screener_fees',
+      mcap: 'await_screener_mcap',
+      maxmcap: 'await_screener_maxmcap',
+      limit: 'await_screener_limit',
+    } as const;
+    s.step = stepMap[field as keyof typeof stepMap];
+    const prompts: Record<string, string> = {
+      vol: 'Send <b>min volume USD</b> (e.g. <code>300000</code> or <code>300k</code>).',
+      kol: 'Send <b>min KOL count</b> (e.g. <code>10</code>).',
+      fees: 'Send <b>min total fees</b> in native units (e.g. <code>0.5</code>).',
+      mcap: 'Send <b>min market cap USD</b> (e.g. <code>500k</code>).',
+      maxmcap: 'Send <b>max market cap USD</b> (e.g. <code>50m</code>). <code>0</code> = no cap.',
+      limit: 'Send <b>max results</b> (1–100, e.g. <code>20</code>).',
+    };
+    await ctx.answerCallbackQuery();
+    await ctx.reply(prompts[field]! + '\n\n/cancel to abort.', { parse_mode: 'HTML' });
+  });
+
+  bot.callbackQuery(/^alert:edit:(vol|kol|fees|mcap|maxmcap)$/, async (ctx) => {
+    if (!(await requireAuth(ctx))) return;
+    const field = ctx.match![1]!;
+    const s = getSession(ctx.from!.id);
+    const stepMap = {
+      vol: 'await_alert_vol',
+      kol: 'await_alert_kol',
+      fees: 'await_alert_fees',
+      mcap: 'await_alert_mcap',
+      maxmcap: 'await_alert_maxmcap',
+    } as const;
+    s.step = stepMap[field as keyof typeof stepMap];
+    const prompts: Record<string, string> = {
+      vol: 'Alert <b>min 5m volume USD</b> (e.g. <code>300k</code>).',
+      kol: 'Alert <b>min KOL</b> (e.g. <code>3</code>).',
+      fees: 'Alert <b>min fees</b> (e.g. <code>0.5</code>).',
+      mcap: 'Alert <b>min mcap USD</b> (e.g. <code>300k</code>).',
+      maxmcap: 'Alert <b>max mcap USD</b> (e.g. <code>50m</code>). <code>0</code> = no cap.',
+    };
+    await ctx.answerCallbackQuery();
+    await ctx.reply(prompts[field]! + '\n\n/cancel to abort.', { parse_mode: 'HTML' });
+  });
+
+  bot.callbackQuery(/^alert:(on|off)$/, async (ctx) => {
+    if (!(await requireAuth(ctx))) return;
+    const on = ctx.match![1] === 'on';
+    setUserPrefs(ctx.from!.id, { alertEnabled: on });
+    await ctx.answerCallbackQuery({ text: on ? 'Alerts ON' : 'Alerts OFF' });
+    await replyScreenerFilters(ctx, true);
+  });
+
+  bot.callbackQuery('scr:defaults', async (ctx) => {
+    if (!(await requireAuth(ctx))) return;
+    setUserPrefs(ctx.from!.id, {
+      screenerInterval: '6h',
+      screenerMinVolumeUsd: 300_000,
+      screenerMinKol: 10,
+      screenerMinTotalFee: 0.5,
+      screenerMinMcapUsd: 500_000,
+      screenerMaxMcapUsd: 50_000_000,
+      screenerLimit: 20,
+      alertEnabled: true,
+      alertMinVolumeUsd: 300_000,
+      alertMinMcapUsd: 300_000,
+      alertMaxMcapUsd: 50_000_000,
+      alertMinKol: 3,
+      alertMinTotalFee: 0.5,
+    });
+    await ctx.answerCallbackQuery({ text: 'Defaults restored' });
+    await replyScreenerFilters(ctx, true);
+  });
+
+  bot.callbackQuery('scr:run', async (ctx) => {
+    if (!(await requireAuth(ctx))) return;
+    await ctx.answerCallbackQuery({ text: 'Screening…' });
+    await replyScreener(ctx, 0, true, true);
+  });
+
+  bot.callbackQuery(/^scr:mint:(0x[a-fA-F0-9]{40})$/, async (ctx) => {
+    if (!(await requireAuth(ctx))) return;
+    const ca = ctx.match![1] as Address;
+    await ctx.answerCallbackQuery({ text: 'Opening mint…' });
+    const s = syncSessionFromPrefs(ctx.from!.id);
+    try {
+      await startMintFromCa(ctx, s, ca);
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      await ctx.reply(`Mint open failed:\n${msg.slice(0, 400)}`);
+    }
+  });
+
   // Pool pick → confirm with saved settings (width / amount / deposit mode)
   bot.callbackQuery(/^pool:(\d+)$/, async (ctx) => {
     if (!(await requireAuth(ctx))) return;
@@ -2114,8 +2266,8 @@ export function createBot(): Bot {
       prefs.closeSwapTarget === 'off'
         ? `\nAuto-swap after close: OFF`
         : prefs.closeSwapTarget === 'eth'
-          ? `\n⚡ After close: meme → ${CHAINS[s.chainId].nativeSymbol} + stable → ${CHAINS[s.chainId].nativeSymbol}`
-          : `\n⚡ After close: meme → stable`;
+          ? `\n⚡ After close (GMGN): meme+stable → ${CHAINS[s.chainId].nativeSymbol}`
+          : `\n⚡ After close (GMGN): meme → stable`;
 
     const kb = new InlineKeyboard()
       .text('✅ Confirm close', `closego:${protocol}:${dexCode(dex)}:${tokenId}`)
@@ -2216,27 +2368,35 @@ export function createBot(): Bot {
     await executeClosePosition(ctx, s.chainId, protocol, tokenId, prefs, 'uniswap');
   });
 
-  // /tokens → swap to native
+  // /tokens → sell to native via GMGN (hard-require; no Uniswap fallback)
   // Callback encodes token address so buttons survive bot restarts (no session index).
   bot.callbackQuery(/^swap:(0x[a-fA-F0-9]{40})$/, async (ctx) => {
     if (!(await requireAuth(ctx))) return;
     const s = syncSessionFromPrefs(ctx.from!.id);
     const token = ctx.match![1] as Address;
-    await ctx.answerCallbackQuery({ text: 'Building swap…' });
+    await ctx.answerCallbackQuery({ text: 'Loading…' });
     try {
-      const { previewSwapToNative, formatSwapPreview } = await import('../chain/swap.js');
-      const preview = await previewSwapToNative(s.chainId, token);
+      const meta = await getTokenMeta(s.chainId, token);
+      const bal = await getTokenBalance(s.chainId, token);
+      const human = formatUnits(bal, meta.decimals, 6);
+      const px = (await getTokenPriceUsd(s.chainId, token)) ?? 0;
+      const usd =
+        px > 0 ? ` (~${formatUsd(Number(human) * px)})` : '';
+      const native = CHAINS[s.chainId].nativeSymbol;
       const kb = new InlineKeyboard()
-        .text(
-          `✅ Swap all ${preview.symbol} → ${CHAINS[s.chainId].nativeSymbol}`,
-          `swapgo:${token}`,
-        )
+        .text(`✅ Sell all ${meta.symbol} → ${native} (GMGN)`, `swapgo:${token}`)
         .row()
         .text('❌ Cancel', 'swap:cancel');
-      await ctx.reply(formatSwapPreview(preview, s.chainId), { reply_markup: kb });
+      await ctx.reply(
+        `Sell <b>${escapeHtmlBot(meta.symbol)}</b> → <b>${native}</b> via <b>GMGN</b>\n\n` +
+          `Balance: <code>${human}</code>${usd}\n` +
+          `<code>${token}</code>\n\n` +
+          `<i>Requires gmgn-cli + API key. No Uniswap fallback.</i>`,
+        { reply_markup: kb, parse_mode: 'HTML', link_preview_options: { is_disabled: true } },
+      );
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
-      await ctx.reply(`Swap preview failed:\n${msg.slice(0, 400)}`);
+      await ctx.reply(`Preview failed:\n${msg.slice(0, 400)}`);
     }
   });
 
@@ -2244,7 +2404,7 @@ export function createBot(): Bot {
     if (!(await requireAuth(ctx))) return;
     const s = syncSessionFromPrefs(ctx.from!.id);
     const token = ctx.match![1] as Address;
-    await ctx.answerCallbackQuery({ text: 'Swapping…' });
+    await ctx.answerCallbackQuery({ text: 'GMGN sell…' });
     let symbol = token.slice(0, 10);
     try {
       const meta = await getTokenMeta(s.chainId, token);
@@ -2252,24 +2412,32 @@ export function createBot(): Bot {
     } catch {
       /* ok */
     }
+    const native = CHAINS[s.chainId].nativeSymbol;
     try {
-      await ctx.editMessageText(`⏳ Swapping ${symbol} → ${CHAINS[s.chainId].nativeSymbol}…`);
+      await ctx.editMessageText(`⏳ Selling ${symbol} → ${native} via GMGN…`);
     } catch {
       /* ignore */
     }
     try {
-      const { swapTokenToNative } = await import('../chain/swap.js');
-      // Live balance + multi fee-tier + slippage cascade (not session list)
-      const result = await swapTokenToNative(s.chainId, token);
+      const { gmgnSellAll } = await import('../gmgn/swap.js');
+      const result = await gmgnSellAll(s.chainId, token);
+      if (!result) {
+        await ctx.reply(`Nothing to sell for ${symbol} (zero/dust balance).`);
+        return;
+      }
       await ctx.reply(
-        `✅ Swapped ${result.symbol} → ${CHAINS[s.chainId].nativeSymbol}\n` +
+        `✅ GMGN sold ${symbol} → ${native}\n` +
+          `mode: ${result.mode}\n` +
           `tx: ${result.txLink}`,
         { link_preview_options: { is_disabled: true } },
       );
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
-      console.error('[swap failed]', msg);
-      await ctx.reply(`Swap failed:\n${msg.slice(0, 500)}`);
+      console.error('[gmgn sell failed]', msg);
+      await ctx.reply(
+        `GMGN sell failed:\n${msg.slice(0, 500)}\n\n` +
+          `Install/configure gmgn-cli + ~/.config/gmgn API key.`,
+      );
     }
   });
 
@@ -3210,6 +3378,80 @@ export function createBot(): Bot {
       return;
     }
 
+    // Screener + alert filter custom inputs
+    if (
+      s.step === 'await_screener_vol' ||
+      s.step === 'await_screener_kol' ||
+      s.step === 'await_screener_fees' ||
+      s.step === 'await_screener_mcap' ||
+      s.step === 'await_screener_maxmcap' ||
+      s.step === 'await_screener_limit' ||
+      s.step === 'await_alert_vol' ||
+      s.step === 'await_alert_kol' ||
+      s.step === 'await_alert_fees' ||
+      s.step === 'await_alert_mcap' ||
+      s.step === 'await_alert_maxmcap'
+    ) {
+      const raw = text.replace(/[$,_\s]/g, '').toLowerCase();
+      let n: number;
+      if (raw.endsWith('k')) n = Number(raw.slice(0, -1)) * 1_000;
+      else if (raw.endsWith('m')) n = Number(raw.slice(0, -1)) * 1_000_000;
+      else if (raw.endsWith('b')) n = Number(raw.slice(0, -1)) * 1_000_000_000;
+      else n = Number(raw.replace(',', '.'));
+      if (!Number.isFinite(n) || n < 0) {
+        await ctx.reply('Enter a non-negative number (e.g. `300000`, `300k`, `50m`, `0.5`).');
+        return;
+      }
+      if (s.step === 'await_screener_vol') {
+        setUserPrefs(ctx.from!.id, { screenerMinVolumeUsd: n });
+        await ctx.reply(`Screener min vol → <b>$${n.toLocaleString()}</b>.`, { parse_mode: 'HTML' });
+      } else if (s.step === 'await_screener_kol') {
+        setUserPrefs(ctx.from!.id, { screenerMinKol: Math.round(n) });
+        await ctx.reply(`Screener min KOL → <b>${Math.round(n)}</b>.`, { parse_mode: 'HTML' });
+      } else if (s.step === 'await_screener_fees') {
+        setUserPrefs(ctx.from!.id, { screenerMinTotalFee: n });
+        await ctx.reply(`Screener min fees → <b>${n}</b>.`, { parse_mode: 'HTML' });
+      } else if (s.step === 'await_screener_mcap') {
+        setUserPrefs(ctx.from!.id, { screenerMinMcapUsd: n });
+        await ctx.reply(`Screener min mcap → <b>$${n.toLocaleString()}</b>.`, { parse_mode: 'HTML' });
+      } else if (s.step === 'await_screener_maxmcap') {
+        setUserPrefs(ctx.from!.id, { screenerMaxMcapUsd: n });
+        await ctx.reply(
+          n === 0
+            ? 'Screener max mcap → <b>no cap</b>.'
+            : `Screener max mcap → <b>$${n.toLocaleString()}</b>.`,
+          { parse_mode: 'HTML' },
+        );
+      } else if (s.step === 'await_screener_limit') {
+        const lim = Math.min(100, Math.max(1, Math.round(n)));
+        setUserPrefs(ctx.from!.id, { screenerLimit: lim });
+        await ctx.reply(`Display limit → <b>${lim}</b>.`, { parse_mode: 'HTML' });
+      } else if (s.step === 'await_alert_vol') {
+        setUserPrefs(ctx.from!.id, { alertMinVolumeUsd: n });
+        await ctx.reply(`Alert min 5m vol → <b>$${n.toLocaleString()}</b>.`, { parse_mode: 'HTML' });
+      } else if (s.step === 'await_alert_kol') {
+        setUserPrefs(ctx.from!.id, { alertMinKol: Math.round(n) });
+        await ctx.reply(`Alert min KOL → <b>${Math.round(n)}</b>.`, { parse_mode: 'HTML' });
+      } else if (s.step === 'await_alert_fees') {
+        setUserPrefs(ctx.from!.id, { alertMinTotalFee: n });
+        await ctx.reply(`Alert min fees → <b>${n}</b>.`, { parse_mode: 'HTML' });
+      } else if (s.step === 'await_alert_mcap') {
+        setUserPrefs(ctx.from!.id, { alertMinMcapUsd: n });
+        await ctx.reply(`Alert min mcap → <b>$${n.toLocaleString()}</b>.`, { parse_mode: 'HTML' });
+      } else if (s.step === 'await_alert_maxmcap') {
+        setUserPrefs(ctx.from!.id, { alertMaxMcapUsd: n });
+        await ctx.reply(
+          n === 0
+            ? 'Alert max mcap → <b>no cap</b>.'
+            : `Alert max mcap → <b>$${n.toLocaleString()}</b>.`,
+          { parse_mode: 'HTML' },
+        );
+      }
+      s.step = 'idle';
+      await replyScreenerFilters(ctx, false);
+      return;
+    }
+
     // Custom min TVL from /settings
     if (s.step === 'await_settings_mintvl') {
       const n = Number(text.replace(/[$,_\s]/g, '').replace(',', '.').trim());
@@ -3299,7 +3541,101 @@ export function createBot(): Bot {
       return;
     }
 
-    // CA paste → always pick pool first (v3/v4 list)
+    // Targeted pool paste: v4 poolId (0x+64) always; v3 pool (0x+40) tried before token CA
+    if (isV4PoolIdHex(text) || isAddressHex(text)) {
+      const isPoolId = isV4PoolIdHex(text);
+      try {
+        if (isPoolId) {
+          await ctx.reply(
+            `Resolving v4 pool on ${CHAINS[s.chainId].name}…\n` +
+              `(width ${s.widthPercent}% · size ${formatSizePref(s)} · deposit ${s.depositMode})`,
+          );
+        }
+        const resolved = await resolveListedPoolFromPaste(s.chainId, text);
+        if (resolved) {
+          const { pool, memeToken } = resolved;
+          s.tokenCa = memeToken;
+          s.pools = [pool];
+          s.selectedPool = pool;
+          s.depositToken = undefined;
+          s.depositSymbol = undefined;
+          s.depositUserPicked = false;
+          s.createV4Meme = undefined;
+
+          if (!isPoolId) {
+            await ctx.reply(
+              `Resolved v3 pool on ${CHAINS[s.chainId].name}…\n` +
+                `(width ${s.widthPercent}% · size ${formatSizePref(s)} · deposit ${s.depositMode})`,
+            );
+          }
+
+          try {
+            const { resolveDepositForPool } = await import('./quickMint.js');
+            const dep = await resolveDepositForPool(
+              s.chainId,
+              pool,
+              s.depositMode ?? 'auto',
+              undefined,
+              false,
+              memeToken,
+            );
+            s.depositToken = dep.address;
+            s.depositSymbol = dep.symbol;
+            s.depositUserPicked = false;
+            s.step = 'confirm_mint';
+            const built = await buildMintConfirmMessage(s);
+            let body = built.text;
+            if (dep.note) body = `${body}\n\nℹ️ ${dep.note}`;
+            const ver =
+              pool.protocol === 'v4'
+                ? 'v4'
+                : pool.dex === 'pancakeswap'
+                  ? 'PCS v3'
+                  : 'UNI v3';
+            await ctx.reply(
+              `🎯 Targeted pool · ${ver}\n` +
+                `${pool.label}\n` +
+                `meme ${memeToken}\n\n` +
+                body,
+              {
+                reply_markup: mintConfirmKeyboard({
+                  priceMismatch: built.priceMismatch,
+                }),
+              },
+            );
+          } catch (e) {
+            const msg = e instanceof Error ? e.message : String(e);
+            s.step = 'pick_asset';
+            const assets = depositAssets(s.chainId);
+            const kb = new InlineKeyboard();
+            for (const a of assets) {
+              kb.text(a.symbol, `asset:${a.address}`).row();
+            }
+            await ctx.reply(
+              `🎯 Pool: ${pool.label}\n\n` +
+                `Auto deposit failed: ${msg.slice(0, 200)}\n` +
+                `Pick deposit asset:`,
+              { reply_markup: kb },
+            );
+          }
+          return;
+        }
+        // null: 40-hex was not a v3 pool → fall through to token CA path
+        if (isPoolId) {
+          await ctx.reply('Could not resolve that v4 poolId. Try pasting the token CA instead.');
+          return;
+        }
+      } catch (e) {
+        const msg = e instanceof Error ? e.message : String(e);
+        if (isPoolId) {
+          await ctx.reply(`Failed to resolve pool: ${msg.slice(0, 400)}`);
+          return;
+        }
+        // 40-hex failed pool probe — fall through to token CA discovery
+      }
+    }
+
+    // Token CA paste → pick pool first (v3/v4 list)
     if (s.step === 'await_ca' || /^0x[a-fA-F0-9]{40}$/i.test(text)) {
       let ca: Address;
       try {
@@ -3308,64 +3644,8 @@ export function createBot(): Bot {
         if (s.step === 'await_ca') await ctx.reply('Send a valid 0x contract address.');
         return;
       }
-
-      const prefs = getUserPrefs(ctx.from!.id);
-      await ctx.reply(
-        `Fetching Uniswap${s.chainId === 56 ? '/PancakeSwap' : ''} v3/v4 pools on ${CHAINS[s.chainId].name}…\n` +
-          `(width ${s.widthPercent}% · size ${formatSizePref(s)} · deposit ${s.depositMode}` +
-          ` · min TVL $${prefs.minTvlUsd.toLocaleString()})`,
-      );
       try {
-        const pools = await listPoolsForToken(s.chainId, ca, prefs.minTvlUsd);
-        s.tokenCa = ca;
-        if (!pools.length) {
-          const quote =
-            primaryStableAddress(s.chainId) ?? CHAINS[s.chainId].wrapped;
-          const kb = new InlineKeyboard()
-            .text('🆕 Create v4 pool + mint', 'createv4:preview')
-            .row()
-            .text('❌ Cancel', 'createv4:cancel');
-          s.createV4Meme = ca;
-          s.createV4Quote = quote;
-          s.step = 'confirm_create_v4';
-          await ctx.reply(
-            `No Uniswap${s.chainId === 56 ? '/PancakeSwap' : ''} pools with TVL ≥ $${prefs.minTvlUsd.toLocaleString()} ` +
-              `on ${CHAINS[s.chainId].name}.\n\n` +
-              `You can **create a Uniswap v4 pool** (1% fee) initialized **1% below** DexScreener market, ` +
-              `then mint single-sided LP with your deposit settings.`,
-            { reply_markup: kb, parse_mode: 'Markdown' },
-          );
-          return;
-        }
-        s.pools = pools.slice(0, 20);
-        s.selectedPool = undefined;
-        s.depositToken = undefined;
-        s.depositSymbol = undefined;
-        s.depositUserPicked = false;
-        s.createV4Meme = undefined;
-        s.step = 'pick_pool';
-        const kb = new InlineKeyboard();
-        s.pools.forEach((p, i) => {
-          const tvl =
-            p.tvlUsd >= 1000 ? `$${(p.tvlUsd / 1000).toFixed(1)}k` : `$${p.tvlUsd.toFixed(0)}`;
-          const ver =
-            p.protocol === 'v4'
-              ? 'v4'
-              : p.dex === 'pancakeswap'
-                ? 'PCS'
-                : 'UNI';
-          kb.text(
-            `${i + 1}. [${ver}] ${p.otherSymbol} ${((p.fee ?? 0) / 10000).toFixed(2)}% · ${tvl}`,
-            `pool:${i}`,
-          ).row();
-        });
-        kb.text('🆕 Create new v4 pool…', 'createv4:preview').row();
-        s.createV4Meme = ca;
-        s.createV4Quote = primaryStableAddress(s.chainId) ?? CHAINS[s.chainId].wrapped;
-        await ctx.reply(
-          `Found ${s.pools.length} pool(s). Pick one (or create v4):`,
-          { reply_markup: kb },
-        );
+        await startMintFromCa(ctx, s, ca);
       } catch (e) {
         const msg = e instanceof Error ? e.message : String(e);
         await ctx.reply(`Failed to list pools: ${msg}`);
@@ -3612,25 +3892,29 @@ async function executeClosePosition(
           ? CHAINS[chainId].nativeSymbol
           : primaryStableSymbol(chainId);
       try {
-        await ctx.reply(
-          `🔄 Auto-swapping position proceeds → ${dest}…\n_(only this close, not full wallet)_`,
-        );
+        const zapNote =
+          mode === 'usdg'
+            ? `🔄 Zapout → ${dest}: GMGN meme→${CHAINS[chainId].nativeSymbol}, then Uniswap → ${dest}…\n_(GMGN only exits to native)_`
+            : `🔄 Zapout via GMGN → ${dest}…\n_(only this close · needs gmgn-cli + API key)_`;
+        await ctx.reply(zapNote);
         const { swapAfterClose } = await import('../chain/swap.js');
         const { lines } = await swapAfterClose(chainId, mode, [
           { address: result.token0, symbol: result.symbol0, amount: rec0 },
           { address: result.token1, symbol: result.symbol1, amount: rec1 },
         ]);
         if (lines.length) {
-          await ctx.reply(`Auto-swap:\n${lines.join('\n')}`, {
+          await ctx.reply(`Zapout:\n${lines.join('\n')}`, {
             link_preview_options: { is_disabled: true },
           });
         } else {
-          await ctx.reply('Auto-swap: nothing to swap from this position.');
+          await ctx.reply('Zapout: nothing to swap from this position.');
         }
       } catch (e) {
         const msg = e instanceof Error ? e.message : String(e);
         await ctx.reply(
-          `⚠️ Position closed OK, but auto-swap failed (this is swap/liquidity, not close slippage):\n${msg.slice(0, 350)}`,
+          `⚠️ Position closed OK, but GMGN zapout failed:\n${msg.slice(0, 400)}\n\n` +
+            `_Configure gmgn-cli + ~/.config/gmgn API key to sell leftovers._`,
+          { parse_mode: 'Markdown' },
         );
       }
     }
@@ -4630,13 +4914,15 @@ async function replySettings(ctx: Context, edit = false): Promise<void> {
     `  Custom: tap Custom width / Custom% / Custom fix, then type a number\n` +
     `Deposit: ${depLabel}\n` +
     `Min pool TVL: ${prefs.minTvlUsd === 0 ? 'all' : `$${prefs.minTvlUsd.toLocaleString()}`}\n` +
-    `Close auto-swap: ${closeLabel}\n` +
+    `Close auto-swap (GMGN): ${closeLabel}\n` +
     `Close confirm: ${prefs.closeConfirm ? 'ON (ask first)' : 'OFF (instant)'}\n` +
     `Mint ${native}→${stableName}: ${prefs.autoSwapEthToStable ? 'ON' : 'OFF'}\n` +
+    `Screener: ${prefs.screenerInterval} · vol≥$${prefs.screenerMinVolumeUsd.toLocaleString()} · KOL≥${prefs.screenerMinKol} · fees≥${prefs.screenerMinTotalFee} · mc $${prefs.screenerMinMcapUsd.toLocaleString()}–${prefs.screenerMaxMcapUsd > 0 ? '$' + prefs.screenerMaxMcapUsd.toLocaleString() : '∞'}\n` +
+    `5m alerts: ${prefs.alertEnabled ? 'ON' : 'OFF'} · vol≥$${prefs.alertMinVolumeUsd.toLocaleString()} · KOL≥${prefs.alertMinKol} · fees≥${prefs.alertMinTotalFee} · mc $${prefs.alertMinMcapUsd.toLocaleString()}–${prefs.alertMaxMcapUsd > 0 ? '$' + prefs.alertMaxMcapUsd.toLocaleString() : '∞'} (60s)\n` +
     `TP/SL watcher: ${prefs.tpSlEnabled ? 'ON' : 'OFF'} (experimental)\n` +
     `  defaults: TP +${prefs.tpPercent}% · SL -${prefs.slPercent}%\n` +
     `  enroll: /tp #id  ·  /tp #id 10 15  ·  /tp list\n\n` +
-    `Tap to change · then paste a CA to mint.`;
+    `Tap to change · paste a CA or /screener · /alerts`;
 
   const pctPresets = [10, 25, 50, 100] as const;
   const widthPresets = [20, 30, 50] as const;
@@ -4747,6 +5033,9 @@ async function replySettings(ctx: Context, edit = false): Promise<void> {
     .text(`TP +${prefs.tpPercent}%`, 'set:tpsl:tp')
     .text(`SL -${prefs.slPercent}%`, 'set:tpsl:sl')
     .row()
+    .text('📡 Screener', 'scr:run')
+    .text('⚙️ Scr filters', 'scr:filters')
+    .row()
     .text('🔑 Reveal active PK', 'set:pk')
     .text('👛 Wallets', 'wal:menu')
     .row()
@@ -4806,8 +5095,19 @@ async function handleList(ctx: Context, edit = false): Promise<void> {
     }
     const header = await portfolioSummary(s.chainId, live, unclaimed);
     const ts = new Date().toLocaleTimeString('en-US', { hour12: false });
-    let msg = `${header}\nupdated ${ts}\n\n` + chunks.join('\n\n');
-    if (msg.length > 3500) msg = msg.slice(0, 3490) + '\n…';
+    const headerPrefix = `${header}\nupdated ${ts}\n\n`;
+    const MAX_MSG = 4000; // Telegram limit is 4096
+    let msg = headerPrefix;
+    let shown = 0;
+    for (const c of chunks) {
+      const candidate = msg + (shown > 0 ? '\n\n' : '') + c;
+      if (candidate.length > MAX_MSG) break;
+      msg = candidate;
+      shown++;
+    }
+    if (shown < chunks.length) {
+      msg += `\n\n(showing ${shown} of ${chunks.length} positions)`;
+    }
 
     const kb = new InlineKeyboard();
     kb.text('🔄 Refresh', 'list:refresh').row();
@@ -5093,6 +5393,38 @@ async function handleGenerate(ctx: Context): Promise<void> {
       } catch (e) {
         console.warn('[generate] live mark failed', e);
       }
+
+      // Fallback: direct position query when listPositions misses it (e.g. v4)
+      if (!live) {
+        try {
+          const chainId = pos.chainId as SupportedChainId;
+          if (pos.protocol === 'v4') {
+            const { getV4Position } = await import('../chain/v4.js');
+            const p = await getV4Position(chainId, BigInt(pos.tokenId));
+            if (p) {
+              await formatPositionLine(p);
+              live = { valueUsd: p.valueUsd, unclaimedFeesUsd: p.unclaimedFeesUsd };
+            }
+          } else {
+            const { getPosition } = await import('../chain/positions.js');
+            const p = await getPosition(chainId, BigInt(pos.tokenId));
+            if (p) {
+              await formatPositionLine(p);
+              live = { valueUsd: p.valueUsd, unclaimedFeesUsd: p.unclaimedFeesUsd };
+            }
+          }
+        } catch (e) {
+          console.warn('[generate] direct position fallback failed', e);
+        }
+
+        // If still not found, position was closed/transferred outside the bot
+        // Auto-close it in the ledger so it won't show as -100%
+        if (!live) {
+          console.warn(`[generate] #${tokenId} not found on-chain, auto-marking closed`);
+          markClosed(pos.chainId as SupportedChainId, pos.tokenId);
+          pos.status = 'closed';
+        }
+      }
     }
 
     const pnl = await computePositionPnl(
@@ -5135,7 +5467,7 @@ async function handleGenerate(ctx: Context): Promise<void> {
   }
 }
 
-/** Closed + open per-position PnL from local ledger DB (compact, max 10). */
+/** Closed + open per-position PnL from local ledger DB (compact, max 20). */
 async function handleHistory(ctx: Context): Promise<void> {
   const s = syncSessionFromPrefs(ctx.from!.id);
   try {
@@ -5157,10 +5489,41 @@ async function handleHistory(ctx: Context): Promise<void> {
       console.warn('[history] live positions unavailable', e);
     }
 
+    // Fallback: direct query for v4 positions missed by listPositions
+    const trackedOpen = listTrackedPositions(s.chainId, 'open');
+    for (const t of trackedOpen) {
+      if (liveByTokenId.has(t.tokenId)) continue;
+      try {
+        if (t.protocol === 'v4') {
+          const { getV4Position } = await import('../chain/v4.js');
+          const p = await getV4Position(s.chainId, BigInt(t.tokenId));
+          if (p) {
+            await formatPositionLine(p);
+            liveByTokenId.set(t.tokenId, {
+              valueUsd: p.valueUsd,
+              unclaimedFeesUsd: p.unclaimedFeesUsd,
+            });
+          }
+        } else {
+          const { getPosition } = await import('../chain/positions.js');
+          const p = await getPosition(s.chainId, BigInt(t.tokenId));
+          if (p) {
+            await formatPositionLine(p);
+            liveByTokenId.set(t.tokenId, {
+              valueUsd: p.valueUsd,
+              unclaimedFeesUsd: p.unclaimedFeesUsd,
+            });
+          }
+        }
+      } catch {
+        /* skip */
+      }
+    }
+
     const msg = await buildPositionHistory({
       chainId: s.chainId,
       liveByTokenId,
-      limit: 10,
+      limit: 20,
     });
     await ctx.reply(msg);
   } catch (e) {
@@ -5259,4 +5622,255 @@ async function executeUnwrap(
       `tx: ${txUrl(chainId, r.hash)}`,
     { link_preview_options: { is_disabled: true } },
   );
+}
+
+// ── Screener + mint helpers ────────────────────────────────────────────────
+
+function escapeHtmlBot(s: string): string {
+  return s
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+/** Rows per page in the rich-message table (keep message snappy on mobile). */
+const SCREENER_PAGE_SIZE = 8;
+
+/**
+ * Shared CA → pool picker path used by paste-CA and /screener 🚀 Mint.
+ */
+async function startMintFromCa(
+  ctx: Context,
+  s: UserSession,
+  ca: Address,
+): Promise<void> {
+  const prefs = getUserPrefs(ctx.from!.id);
+  await ctx.reply(
+    `Fetching Uniswap${s.chainId === 56 ? '/PancakeSwap' : ''} v3/v4 pools on ${CHAINS[s.chainId].name}…\n` +
+      `(width ${s.widthPercent}% · size ${formatSizePref(s)} · deposit ${s.depositMode}` +
+      ` · min TVL $${prefs.minTvlUsd.toLocaleString()})`,
+  );
+  const pools = await listPoolsForToken(s.chainId, ca, prefs.minTvlUsd);
+  s.tokenCa = ca;
+  if (!pools.length) {
+    const quote = primaryStableAddress(s.chainId) ?? CHAINS[s.chainId].wrapped;
+    const kb = new InlineKeyboard()
+      .text('🆕 Create v4 pool + mint', 'createv4:preview')
+      .row()
+      .text('❌ Cancel', 'createv4:cancel');
+    s.createV4Meme = ca;
+    s.createV4Quote = quote;
+    s.step = 'confirm_create_v4';
+    await ctx.reply(
+      `No Uniswap${s.chainId === 56 ? '/PancakeSwap' : ''} pools with TVL ≥ $${prefs.minTvlUsd.toLocaleString()} ` +
+        `on ${CHAINS[s.chainId].name}.\n\n` +
+        `You can <b>create a Uniswap v4 pool</b> (1% fee) initialized <b>1% below</b> DexScreener market, ` +
+        `then mint single-sided LP with your deposit settings.`,
+      { reply_markup: kb, parse_mode: 'HTML' },
+    );
+    return;
+  }
+  s.pools = pools.slice(0, 20);
+  s.selectedPool = undefined;
+  s.depositToken = undefined;
+  s.depositSymbol = undefined;
+  s.depositUserPicked = false;
+  s.createV4Meme = undefined;
+  s.step = 'pick_pool';
+  const kb = new InlineKeyboard();
+  s.pools.forEach((p, i) => {
+    const tvl =
+      p.tvlUsd >= 1000 ? `$${(p.tvlUsd / 1000).toFixed(1)}k` : `$${p.tvlUsd.toFixed(0)}`;
+    const ver =
+      p.protocol === 'v4' ? 'v4' : p.dex === 'pancakeswap' ? 'PCS' : 'UNI';
+    kb.text(
+      `${i + 1}. [${ver}] ${p.otherSymbol} ${((p.fee ?? 0) / 10000).toFixed(2)}% · ${tvl}`,
+      `pool:${i}`,
+    ).row();
+  });
+  kb.text('🆕 Create new v4 pool…', 'createv4:preview').row();
+  s.createV4Meme = ca;
+  s.createV4Quote = primaryStableAddress(s.chainId) ?? CHAINS[s.chainId].wrapped;
+  await ctx.reply(`Found ${s.pools.length} pool(s). Pick one (or create v4):`, {
+    reply_markup: kb,
+  });
+}
+
+/** Send or edit a Telegram Rich Message (tables, headings, details). */
+async function sendOrEditRich(
+  ctx: Context,
+  html: string,
+  kb: InlineKeyboard,
+  edit: boolean,
+): Promise<void> {
+  const rich = { html, skip_entity_detection: true as const };
+  if (edit && ctx.callbackQuery) {
+    try {
+      // grammY: pass InputRichMessage as first arg → rich_message path
+      await ctx.editMessageText(rich, { reply_markup: kb });
+      return;
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      // Can't convert plain text ↔ rich in place, or content unchanged
+      if (!/message is not modified/i.test(msg)) {
+        console.warn('[screener rich edit]', msg.slice(0, 200));
+      }
+      // Fall through to a fresh rich message
+    }
+  }
+  try {
+    await ctx.replyWithRichMessage(rich, { reply_markup: kb });
+  } catch (e) {
+    // Older clients / API edge: degrade to plain HTML text
+    const msg = e instanceof Error ? e.message : String(e);
+    console.warn('[screener rich send fallback]', msg.slice(0, 240));
+    const plain = html
+      .replace(/<\/?(h[1-6]|p|blockquote|footer|hr|table|tr|td|th|caption|details|summary|ol|ul|li)[^>]*>/gi, '\n')
+      .replace(/<br\s*\/?>/gi, '\n')
+      .replace(/<[^>]+>/g, '')
+      .replace(/\n{3,}/g, '\n\n')
+      .trim()
+      .slice(0, 4000);
+    await ctx.reply(plain || 'Screener (rich message unsupported on this client).', {
+      reply_markup: kb,
+    });
+  }
+}
+
+async function replyScreener(
+  ctx: Context,
+  page: number,
+  edit: boolean,
+  forceRefresh = false,
+): Promise<void> {
+  const s = syncSessionFromPrefs(ctx.from!.id);
+  const prefs = getUserPrefs(ctx.from!.id);
+  const {
+    fetchScreenerTokens,
+    formatScreenerRichHtml,
+    formatFilterSummary,
+    gmgnTokenUrl,
+  } = await import('../gmgn/screener.js');
+
+  let tokens = s.screenerTokens;
+  if (forceRefresh || !tokens?.length) {
+    const status = edit
+      ? null
+      : await ctx.reply(
+          `📡 Screening <b>${escapeHtmlBot(CHAINS[s.chainId].name)}</b>…\n` +
+            `<i>${escapeHtmlBot(formatFilterSummary(prefs))}</i>`,
+          { parse_mode: 'HTML' },
+        );
+    try {
+      tokens = await fetchScreenerTokens(s.chainId, prefs);
+      s.screenerTokens = tokens;
+      s.screenerPage = 0;
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      const errHtml =
+        `<h3>⚠️ Screener failed</h3>` +
+        `<pre>${escapeHtmlBot(msg.slice(0, 450))}</pre>` +
+        `<p><i>Needs gmgn-cli + GMGN API key in ~/.config/gmgn/</i></p>`;
+      if (status) {
+        try {
+          await ctx.api.deleteMessage(status.chat.id, status.message_id);
+        } catch {
+          /* ignore */
+        }
+      }
+      await sendOrEditRich(ctx, errHtml, new InlineKeyboard().text('🔄 Retry', 'scr:refresh'), false);
+      return;
+    }
+    if (status) {
+      try {
+        await ctx.api.deleteMessage(status.chat.id, status.message_id);
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+
+  const { html, page: p, totalPages, pageTokens } = formatScreenerRichHtml(
+    s.chainId,
+    prefs,
+    tokens ?? [],
+    page,
+    SCREENER_PAGE_SIZE,
+  );
+  s.screenerPage = p;
+
+  const kb = new InlineKeyboard();
+  // Compact mint grid: 2 per row
+  for (let i = 0; i < pageTokens.length; i++) {
+    const t = pageTokens[i]!;
+    const label = `🚀 $${t.symbol}`.slice(0, 28);
+    kb.text(label, `scr:mint:${t.address}`);
+    if (i % 2 === 1 || i === pageTokens.length - 1) kb.row();
+  }
+  if (totalPages > 1) {
+    if (p > 0) kb.text('◀ Prev', `scr:page:${p - 1}`);
+    kb.text(`${p + 1}/${totalPages}`, 'scr:refresh');
+    if (p < totalPages - 1) kb.text('Next ▶', `scr:page:${p + 1}`);
+    kb.row();
+  }
+  kb.text('🔄 Refresh', 'scr:refresh')
+    .text('⚙️ Filters', 'scr:filters')
+    .row();
+
+  if (pageTokens[0]) {
+    kb.url('🔗 GMGN #1', gmgnTokenUrl(s.chainId, pageTokens[0].address));
+    if (pageTokens[1]) kb.url('🔗 #2', gmgnTokenUrl(s.chainId, pageTokens[1].address));
+    if (pageTokens[2]) kb.url('🔗 #3', gmgnTokenUrl(s.chainId, pageTokens[2].address));
+    kb.row();
+  }
+
+  // After refresh, always send a new rich message (cleaner than editing plain→rich)
+  await sendOrEditRich(ctx, html, kb, edit && !forceRefresh);
+}
+
+async function replyScreenerFilters(ctx: Context, edit: boolean): Promise<void> {
+  const prefs = getUserPrefs(ctx.from!.id);
+  const s = syncSessionFromPrefs(ctx.from!.id);
+  const { formatScreenerFiltersRichHtml, usdCompact } = await import('../gmgn/screener.js');
+  const html = formatScreenerFiltersRichHtml(s.chainId, prefs);
+
+  const markIv = (iv: string) =>
+    prefs.screenerInterval === iv ? `✓ ${iv}` : iv;
+  const maxMc =
+    prefs.screenerMaxMcapUsd > 0 ? usdCompact(prefs.screenerMaxMcapUsd) : '∞';
+  const aMax =
+    prefs.alertMaxMcapUsd > 0 ? usdCompact(prefs.alertMaxMcapUsd) : '∞';
+
+  const kb = new InlineKeyboard()
+    // Screener interval
+    .text(markIv('1m'), 'scr:iv:1m')
+    .text(markIv('5m'), 'scr:iv:5m')
+    .text(markIv('1h'), 'scr:iv:1h')
+    .text(markIv('6h'), 'scr:iv:6h')
+    .text(markIv('24h'), 'scr:iv:24h')
+    .row()
+    .text(`Vol≥${usdCompact(prefs.screenerMinVolumeUsd)}`, 'scr:edit:vol')
+    .text(`KOL≥${prefs.screenerMinKol}`, 'scr:edit:kol')
+    .text(`Fee≥${prefs.screenerMinTotalFee}`, 'scr:edit:fees')
+    .row()
+    .text(`MC≥${usdCompact(prefs.screenerMinMcapUsd)}`, 'scr:edit:mcap')
+    .text(`MC≤${maxMc}`, 'scr:edit:maxmcap')
+    .text(`Lim ${prefs.screenerLimit}`, 'scr:edit:limit')
+    .row()
+    // Alerts
+    .text(prefs.alertEnabled ? '✓ Alerts ON' : 'Alerts OFF', `alert:${prefs.alertEnabled ? 'off' : 'on'}`)
+    .row()
+    .text(`A-Vol≥${usdCompact(prefs.alertMinVolumeUsd)}`, 'alert:edit:vol')
+    .text(`A-KOL≥${prefs.alertMinKol}`, 'alert:edit:kol')
+    .text(`A-Fee≥${prefs.alertMinTotalFee}`, 'alert:edit:fees')
+    .row()
+    .text(`A-MC≥${usdCompact(prefs.alertMinMcapUsd)}`, 'alert:edit:mcap')
+    .text(`A-MC≤${aMax}`, 'alert:edit:maxmcap')
+    .row()
+    .text('↩ Defaults', 'scr:defaults')
+    .text('📡 Run screener', 'scr:run')
+    .row();
+
+  await sendOrEditRich(ctx, html, kb, edit);
 }

@@ -4,6 +4,10 @@ import { getHotWalletAddress } from './chain/clients.js';
 import { listWallets, getActiveWallet } from './wallet/keys.js';
 import { createBot } from './bot/bot.js';
 import { startTpslWatcher, stopTpslWatcher } from './bot/tpslWatcher.js';
+import {
+  startVolumeAlertWatcher,
+  stopVolumeAlertWatcher,
+} from './bot/volumeAlertWatcher.js';
 
 async function main() {
   getDb();
@@ -44,6 +48,8 @@ async function main() {
       { command: 'start', description: 'Help + settings' },
       { command: 'help', description: 'Show help' },
       { command: 'settings', description: 'Chain, width, amount, auto-swaps, TP/SL' },
+      { command: 'screener', description: 'GMGN trending table · filters · mint' },
+      { command: 'alerts', description: '5m vol alerts ON/OFF · filters' },
       { command: 'wallet', description: 'Multi-wallet · balances · transfer' },
       { command: 'bridge', description: 'Bridge RH ↔ BSC ↔ Base (best quote)' },
       { command: 'swap', description: 'Swap native↔stable or custom CA' },
@@ -67,6 +73,8 @@ async function main() {
 
   // Experimental TP/SL background poller (30s / 5s confirm)
   startTpslWatcher(bot);
+  // 5m volume spike alerts (60s poll)
+  startVolumeAlertWatcher(bot);
 
   bot.start({
     allowed_updates: ['message', 'callback_query'],
@@ -79,10 +87,12 @@ async function main() {
   // Keep process alive; surface unhandled poll errors
   process.once('SIGINT', () => {
     stopTpslWatcher();
+    stopVolumeAlertWatcher();
     bot.stop();
   });
   process.once('SIGTERM', () => {
     stopTpslWatcher();
+    stopVolumeAlertWatcher();
     bot.stop();
   });
 }

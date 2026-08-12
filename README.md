@@ -9,18 +9,20 @@ Paste a token CA → confirm → mint. Manage positions, close LP, and swap left
 | Feature | Description |
 |---------|-------------|
 | **Quick mint** | Paste CA → auto top-TVL **v3 or v4** pool → confirm (uses saved settings) |
-| **PancakeSwap V3 (BSC)** | Auto-merged with Uniswap by TVL · mint / list / claim / close · leftover swaps via PCS router |
+| **Screener** | `/screener` — GMGN market trending · configurable filters · tap 🚀 Mint |
+| **PancakeSwap V3 (BSC)** | Auto-merged with Uniswap by TVL · mint / list / claim / close |
 | **v4 pools** | DexScreener discovery · PositionManager mint/burn · StateView reads |
-| **Settings** | Full inline menu: chain, range width, amount %, deposit mode |
+| **Settings** | Full inline menu: chain, range width, amount %, deposit mode, close zapout |
 | **Single-sided LP** | Correct Uniswap orientation (token0 above market / token1 below) |
 | **Auto-wrap** | Native → WETH/WBNB when depositing wrapped |
 | **List / close** | Compact positions + close buttons (v3 NPM + v4 POSM) |
+| **Zapout (GMGN)** | After close: meme legs → native/stable via `gmgn-cli` (hard-required) |
 | **PnL** | Deposit / withdrawal ledger + live mark (DexScreener) |
-| **Tokens** | List non-core ERC-20s (Alchemy) · swap → ETH via SwapRouter02 |
-| **Bridge** | Robinhood ↔ BSC ↔ Base — best quote from [Relay](https://relay.link) + [Across](https://across.to) (USDG/ETH/WETH · USDT/BNB/WBNB · USDC/ETH/WETH) |
+| **Tokens** | List non-core ERC-20s · sell → native via GMGN |
+| **Bridge** | Robinhood ↔ BSC ↔ Base — best quote from [Relay](https://relay.link) + [Across](https://across.to) |
 | **Swap** | `/swap` same-chain native ↔ stable (Relay + Across) · custom CA via Uniswap |
-| **Revoke** | `/revoke` zeros unlimited ERC-20/Permit2 allowances (Uniswap · Permit2 · Relay · Across) |
-| **Multi-wallet** | Generate / import PK · select active · transfer native or deposit tokens between wallets |
+| **Revoke** | `/revoke` zeros unlimited ERC-20/Permit2 allowances |
+| **Multi-wallet** | Generate / import PK · select active · transfer between wallets |
 
 ## Stack
 
@@ -57,7 +59,19 @@ npm run dev
 | `RELAY_API_KEY` | Optional; higher rate limits for `/bridge` ([get key](https://docs.relay.link/references/api/api-keys)) |
 | `ACROSS_API_KEY` | Optional; Across Swap API for best-quote aggregation with Relay ([docs](https://docs.across.to/api-reference)) |
 | `ACROSS_INTEGRATOR_ID` | Optional; Across integrator id (required with `ACROSS_API_KEY`) |
-| `UNISWAP_API_KEY` | Optional; Uniswap Trading API for multi-hop v2/v3/v4 auto-swaps after close ([portal](https://developers.uniswap.org/)) |
+| `UNISWAP_API_KEY` | Optional; Uniswap Trading API for `/swap` custom CA ([portal](https://developers.uniswap.org/)) — **not** used for close zapout |
+| `GMGN_CLI_PATH` | Optional; path to `gmgn-cli` (default: `gmgn-cli` on PATH) |
+| `GMGN_SLIPPAGE_PCT` | Optional; zapout / meme-sell slippage percent (default `15`) |
+| `GMGN_SWAP_MODE` | Optional; `local` (default) or `managed` — see SECURITY.md |
+
+**GMGN setup (required for zapout, `/tokens` sell, `/screener`):**
+
+```bash
+# install gmgn-cli, then:
+gmgn-cli config   # writes keypair / opens API key flow → ~/.config/gmgn/
+```
+
+Without a GMGN API key, positions still close but auto-swap (zapout) and screener fail clearly.
 
 ## Security (read this)
 
@@ -88,19 +102,32 @@ This bot is **custodial** (hot wallet keys stored locally). Manage multiple wall
 | Command | Action |
 |---------|--------|
 | `/start` | Help + settings menu |
-| `/settings` | Chain, width %, amount %, deposit mode (inline, persistent) |
+| `/settings` | Chain, width %, amount %, deposit mode, close zapout (inline) |
+| `/screener` | GMGN trending with filters · tap **Mint** |
 | `/wallet` | Multi-wallet: balances · select · generate · import PK · transfer |
 | `/bridge` | Bridge Robinhood ↔ BSC ↔ Base (Relay + Across) |
 | `/swap` | Same-chain native ↔ stable (Relay) |
 | `/revoke` | Scan & revoke unlimited token approvals |
 | `/list` | Positions + **Close** buttons |
 | `/close` | Close menu |
-| `/tokens` | Non-core tokens · swap → native |
+| `/tokens` | Non-core tokens · sell → native via GMGN |
 | `/pnl` | Portfolio summary |
 | `/add` | Full mint wizard (pick pool) |
 | `/cancel` | Reset flow |
 
-**Quick mint:** set `/settings` once → paste token CA → Confirm.
+**Quick mint:** set `/settings` once → paste token CA (or `/screener` → Mint) → Confirm.
+
+### Screener defaults
+
+| Filter | Default | CLI flag |
+|--------|---------|----------|
+| Interval | `6h` | `--interval` |
+| Min volume | `$300k` | `--min-volume` |
+| Min KOL | `10` | `--min-renowned-count` |
+| Min total fees | `0.5` | `--min-gas-fee` |
+| Min market cap | `$500k` | `--min-marketcap` |
+
+Uses the **active settings chain**. Edit via ⚙️ Filters on the screener message.
 
 ## Config notes
 

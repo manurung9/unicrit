@@ -35,7 +35,18 @@ export type FlowStep =
   | 'await_import_pk'
   | 'await_wallet_label'
   | 'await_transfer_amount'
-  | 'await_wallet_rename';
+  | 'await_wallet_rename'
+  | 'await_screener_vol'
+  | 'await_screener_kol'
+  | 'await_screener_fees'
+  | 'await_screener_mcap'
+  | 'await_screener_maxmcap'
+  | 'await_screener_limit'
+  | 'await_alert_vol'
+  | 'await_alert_kol'
+  | 'await_alert_fees'
+  | 'await_alert_mcap'
+  | 'await_alert_maxmcap';
 
 /** /swap: Relay listed pairs vs Uniswap custom CA */
 export type SwapKind = 'relay' | 'token';
@@ -107,6 +118,22 @@ export type UserSession = {
   transferAsset?: 'native' | Address;
   transferSymbol?: string;
   transferAmount?: bigint;
+  /** /screener last result (pagination / mint buttons) */
+  screenerTokens?: {
+    address: Address;
+    symbol: string;
+    name: string;
+    price: number;
+    priceChangePct: number;
+    volumeUsd: number;
+    liquidityUsd: number;
+    mcapUsd: number;
+    holders: number;
+    kol: number;
+    totalFee: number;
+    rank: number;
+  }[];
+  screenerPage?: number;
 };
 
 const sessions = new Map<number, UserSession>();

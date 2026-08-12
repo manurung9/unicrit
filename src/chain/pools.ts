@@ -7,15 +7,22 @@ import {
   resolveV3Contracts,
   type SupportedChainId,
 } from '../config.js';
-import { factoryAbi, poolAbi } from './abis.js';
+import { factoryAbi, poolAbi, stateViewAbi } from './abis.js';
 import { getPublicClient } from './clients.js';
 import {
+  fetchPairByAddress,
   fetchV3PoolsForToken,
   pairDexId,
   type DexPair,
 } from '../price/dexscreener.js';
 import { getTokenMeta, type TokenMeta } from './tokens.js';
-import { listV4PoolsForToken, type ListedV4Pool, type V4PoolKey } from './v4.js';
+import {
+  listV4PoolsForToken,
+  resolveV4PoolKey,
+  resolveV4PoolKeyFromId,
+  type ListedV4Pool,
+  type V4PoolKey,
+} from './v4.js';
 
 /** Default min TVL when prefs not passed (USD) */
 export const MIN_POOL_TVL_USD = 2_000;
@@ -207,6 +214,273 @@ export async function loadPool(
     baseSymbol: token0.symbol,
     quoteSymbol: token1.symbol,
   };
+}
+
+/** True for Uniswap v4 poolId (bytes32). Token/v3 pool addresses are 20 bytes. */
+export function isV4PoolIdHex(text: string): boolean {
+  return /^0x[a-fA-F0-9]{64}$/i.test(text.trim());
+}
+
+export function isAddressHex(text: string): boolean {
+  return /^0x[a-fA-F0-9]{40}$/i.test(text.trim());
+}
+
+const CORE_SYMBOLS = new Set([
+  'WETH',
+  'WBNB',
+  'ETH',
+  'BNB',
+  'USDC',
+  'USDG',
+  'USDT',
+  'DAI',
+]);
+
+function isCoreSymbol(sym: string): boolean {
+  return CORE_SYMBOLS.has(sym.toUpperCase());
+}
+
+/**
+ * Resolve a pasted pool identifier into a ListedPool for the mint flow.
+ * - v4: 0x + 64 hex poolId (always attempted)
+ * - v3: 0x + 40 hex only when DexScreener (or on-chain) recognizes a pool contract
+ * Returns null when input is not a known pool (caller may treat 40-hex as token CA).
+ */
+export async function resolveListedPoolFromPaste(
+  chainId: SupportedChainId,
+  raw: string,
+): Promise<{ pool: ListedPool; memeToken: Address } | null> {
+  const text = raw.trim();
+  if (isV4PoolIdHex(text)) {
+    return resolveV4PoolFromId(chainId, text as Hex);
+  }
+  if (isAddressHex(text)) {
+    // Cheap gate: only probe on-chain if DexScreener knows this pair address
+    // (avoids RPC on every token-CA paste). Still allow pure on-chain fallback
+    // when DexScreener is down but factory has the pool — skip for speed.
+    const ds = await fetchPairByAddress(chainId, text).catch(() => null);
+    if (!ds) return null;
+    const labels = (ds.labels ?? []).map((l) => l.toLowerCase());
+    if (labels.includes('v4') || labels.includes('v2')) return null;
+    if ((ds.pairAddress?.length ?? 0) > 42) return null;
+    return resolveV3PoolFromAddress(chainId, text as Address);
+  }
+  return null;
+}
+
+async function resolveV4PoolFromId(
+  chainId: SupportedChainId,
+  poolId: Hex,
+): Promise<{ pool: ListedPool; memeToken: Address } | null> {
+  const client = getPublicClient(chainId);
+  const wrapped = CHAINS[chainId].wrapped;
+  const slug = CHAINS[chainId].dexscreenerSlug;
+
+  const dsPair = await fetchPairByAddress(chainId, poolId).catch(() => null);
+
+  let poolKey = await resolveV4PoolKeyFromId(chainId, poolId);
+  if (!poolKey && dsPair) {
+    const base = dsPair.baseToken.address as Address;
+    const quote = dsPair.quoteToken.address as Address;
+    poolKey = await resolveV4PoolKey(chainId, poolId, base, quote);
+  }
+  if (!poolKey) {
+    throw new Error(
+      'Could not resolve v4 PoolKey for this poolId (POSM cache empty & no DexScreener pair). ' +
+        'Mint once on Uniswap UI or paste the meme token CA instead.',
+    );
+  }
+
+  // Must be initialized
+  const slot0 = await client.readContract({
+    address: CHAINS[chainId].v4StateView,
+    abi: stateViewAbi,
+    functionName: 'getSlot0',
+    args: [poolId],
+  });
+  if ((slot0[0] as bigint) === 0n) {
+    throw new Error('v4 pool is not initialized (sqrtPrice = 0)');
+  }
+
+  const t0Addr =
+    poolKey.currency0.toLowerCase() === ZERO ? wrapped : (poolKey.currency0 as Address);
+  const t1Addr =
+    poolKey.currency1.toLowerCase() === ZERO ? wrapped : (poolKey.currency1 as Address);
+
+  const [meta0, meta1] = await Promise.all([
+    getTokenMeta(chainId, t0Addr),
+    getTokenMeta(chainId, t1Addr),
+  ]);
+
+  // Meme = non-core side (prefer DexScreener base when it is non-core)
+  let memeToken: Address = t0Addr;
+  let otherAddress: Address = t1Addr;
+  let otherSymbol = meta1.symbol;
+  if (dsPair) {
+    const base = dsPair.baseToken.address.toLowerCase();
+    const quote = dsPair.quoteToken.address.toLowerCase();
+    if (base === t0Addr.toLowerCase() || base === poolKey.currency0.toLowerCase()) {
+      memeToken = t0Addr;
+      otherAddress = t1Addr;
+      otherSymbol = dsPair.quoteToken.symbol || meta1.symbol;
+    } else if (base === t1Addr.toLowerCase() || base === poolKey.currency1.toLowerCase()) {
+      memeToken = t1Addr;
+      otherAddress = t0Addr;
+      otherSymbol = dsPair.quoteToken.symbol || meta0.symbol;
+    }
+    // If DexScreener base is a core asset (stable/ETH), flip
+    if (isCoreSymbol(dsPair.baseToken.symbol) && !isCoreSymbol(dsPair.quoteToken.symbol)) {
+      if (quote === t0Addr.toLowerCase()) {
+        memeToken = t0Addr;
+        otherAddress = t1Addr;
+        otherSymbol = dsPair.baseToken.symbol || meta1.symbol;
+      } else {
+        memeToken = t1Addr;
+        otherAddress = t0Addr;
+        otherSymbol = dsPair.baseToken.symbol || meta0.symbol;
+      }
+    }
+  } else if (isCoreSymbol(meta0.symbol) && !isCoreSymbol(meta1.symbol)) {
+    memeToken = t1Addr;
+    otherAddress = t0Addr;
+    otherSymbol = meta0.symbol;
+  } else if (!isCoreSymbol(meta0.symbol) && isCoreSymbol(meta1.symbol)) {
+    memeToken = t0Addr;
+    otherAddress = t1Addr;
+    otherSymbol = meta1.symbol;
+  }
+
+  if (otherAddress.toLowerCase() === wrapped.toLowerCase()) {
+    otherSymbol = CHAINS[chainId].wrappedSymbol;
+  }
+
+  const tvlUsd = dsPair?.liquidity?.usd ?? 0;
+  const feeLabel = `${(poolKey.fee / 10000).toFixed(2)}%`;
+  const pair: DexPair = dsPair ?? {
+    chainId: slug,
+    dexId: 'uniswap',
+    pairAddress: poolId,
+    labels: ['v4'],
+    baseToken: {
+      address: memeToken,
+      symbol: memeToken.toLowerCase() === t0Addr.toLowerCase() ? meta0.symbol : meta1.symbol,
+      name: memeToken.toLowerCase() === t0Addr.toLowerCase() ? meta0.symbol : meta1.symbol,
+    },
+    quoteToken: {
+      address: otherAddress,
+      symbol: otherSymbol,
+      name: otherSymbol,
+    },
+    liquidity: { usd: tvlUsd },
+  };
+
+  const pool: ListedPool = {
+    protocol: 'v4',
+    dex: 'uniswap',
+    pair,
+    poolAddress: poolId,
+    fee: poolKey.fee,
+    tvlUsd,
+    token0: poolKey.currency0,
+    token1: poolKey.currency1,
+    otherSymbol,
+    otherAddress,
+    label: `v4 · ${otherSymbol} · fee ${feeLabel} · TVL $${tvlUsd.toFixed(0)}`,
+    poolId,
+    poolKey,
+  };
+
+  return { pool, memeToken };
+}
+
+async function resolveV3PoolFromAddress(
+  chainId: SupportedChainId,
+  poolAddress: Address,
+): Promise<{ pool: ListedPool; memeToken: Address } | null> {
+  let info: PoolInfo;
+  try {
+    info = await loadPool(chainId, poolAddress);
+  } catch {
+    return null; // not a v3 pool contract
+  }
+
+  const dexes = chainId === 56 ? (['uniswap', 'pancakeswap'] as DexId[]) : (['uniswap'] as DexId[]);
+  let dex: DexId = 'uniswap';
+  // Prefer venue whose factory reports this pool
+  for (const d of dexes) {
+    try {
+      const resolved = await resolvePoolFromFactory(
+        chainId,
+        info.token0.address,
+        info.token1.address,
+        info.fee,
+        d,
+      );
+      if (resolved && resolved.toLowerCase() === poolAddress.toLowerCase()) {
+        dex = d;
+        break;
+      }
+    } catch {
+      /* ignore */
+    }
+  }
+
+  const dsPair = await fetchPairByAddress(chainId, poolAddress).catch(() => null);
+  const tvlUsd = dsPair?.liquidity?.usd ?? 0;
+
+  let memeToken = info.token0.address;
+  let otherAddress = info.token1.address;
+  let otherSymbol = info.token1.symbol;
+  if (isCoreSymbol(info.token0.symbol) && !isCoreSymbol(info.token1.symbol)) {
+    memeToken = info.token1.address;
+    otherAddress = info.token0.address;
+    otherSymbol = info.token0.symbol;
+  } else if (!isCoreSymbol(info.token0.symbol) && isCoreSymbol(info.token1.symbol)) {
+    memeToken = info.token0.address;
+    otherAddress = info.token1.address;
+    otherSymbol = info.token1.symbol;
+  } else if (dsPair) {
+    const base = dsPair.baseToken.address.toLowerCase();
+    if (base === info.token1.address.toLowerCase()) {
+      memeToken = info.token1.address;
+      otherAddress = info.token0.address;
+      otherSymbol = info.token0.symbol;
+    }
+  }
+
+  const feeLabel = `${(info.fee / 10000).toFixed(2)}%`;
+  const venue = dexLabel(dex);
+  const pair: DexPair = dsPair ?? {
+    chainId: CHAINS[chainId].dexscreenerSlug,
+    dexId: dex === 'pancakeswap' ? 'pancakeswap' : 'uniswap',
+    pairAddress: poolAddress,
+    labels: ['v3'],
+    baseToken: {
+      address: memeToken,
+      symbol: memeToken.toLowerCase() === info.token0.address.toLowerCase()
+        ? info.token0.symbol
+        : info.token1.symbol,
+      name: '',
+    },
+    quoteToken: { address: otherAddress, symbol: otherSymbol, name: otherSymbol },
+    liquidity: { usd: tvlUsd },
+  };
+
+  const pool: ListedPool = {
+    protocol: 'v3',
+    dex,
+    pair,
+    poolAddress,
+    fee: info.fee,
+    tvlUsd,
+    token0: info.token0.address,
+    token1: info.token1.address,
+    otherSymbol,
+    otherAddress,
+    label: `${venue} v3 · ${otherSymbol} · fee ${feeLabel} · TVL $${tvlUsd.toFixed(0)}`,
+  };
+
+  return { pool, memeToken };
 }
 
 export async function resolvePoolFromFactory(

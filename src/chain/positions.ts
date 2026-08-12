@@ -524,6 +524,21 @@ export async function getPosition(
 ): Promise<OnChainPosition | null> {
   const client = getPublicClient(chainId);
   const { npm } = resolveV3Contracts(chainId, dex);
+  const hot = getHotWalletAddress().toLowerCase();
+
+  // Ownership first — DB may still list positions from a previous wallet
+  try {
+    const owner = await client.readContract({
+      address: npm,
+      abi: npmAbi,
+      functionName: 'ownerOf',
+      args: [tokenId],
+    });
+    if ((owner as string).toLowerCase() !== hot) return null;
+  } catch {
+    return null; // burned / not minted
+  }
+
   const pos = await client.readContract({
     address: npm,
     abi: npmAbi,
@@ -730,57 +745,51 @@ export async function listPositionsFast(
     }
   }
 
-  // Round 1: query known v3 positions via getPosition
+  // Track RPC failures separately so we don't zombie-close on transient errors
+  const rpcUncertain = new Set<string>();
+
+  // Round 1: query known v3 positions via getPosition (ownership-checked inside)
   const v3Results = await Promise.all(
     [...v3DbIds, ...unknownIds].map(async (tokenIdStr) => {
       const tokenId = BigInt(tokenIdStr);
+      let sawRpcError = false;
       for (const dex of dexes) {
         try {
           const pos = await getPosition(chainId, tokenId, dex);
           if (pos) return pos;
-        } catch { /* try next dex */ }
+        } catch (e) {
+          sawRpcError = true;
+          console.warn(
+            `[list-fast] v3 getPosition #${tokenIdStr} dex=${dex}:`,
+            e instanceof Error ? e.message : e,
+          );
+        }
       }
+      // null = not owned / empty on all dexes; only mark uncertain if every attempt errored
+      if (sawRpcError) rpcUncertain.add(tokenIdStr);
       return null;
     }),
   );
   const activeV3 = v3Results.filter((p): p is OnChainPosition => p !== null);
   const v3FoundIds = new Set(activeV3.map((p) => p.tokenId.toString()));
 
-  // Round 2: query known v4 positions + unknown leftovers via getV4Position
+  // Round 2: query known v4 positions — getV4Position checks ownerOf == hot wallet
   const v4Candidates = [...v4DbIds, ...unknownIds.filter((id) => !v3FoundIds.has(id))];
   let activeV4: OnChainPosition[] = [];
   if (v4Candidates.length > 0) {
     const { getV4Position } = await import('./v4.js');
-    const recipient = getHotWalletAddress();
-    const { getPublicClient } = await import('./clients.js');
-    const { CHAINS } = await import('../config.js');
-    const { v4PositionManagerAbi } = await import('./abis.js');
-
     const v4Results = await Promise.all(
       v4Candidates.map(async (tokenIdStr) => {
         try {
-          // Ownership guard: skip positions not owned by bot wallet
-          const posm = CHAINS[chainId].v4PositionManager;
-          const client = getPublicClient(chainId);
-          try {
-            const owner = await client.readContract({
-              address: posm,
-              abi: v4PositionManagerAbi,
-              functionName: 'ownerOf',
-              args: [BigInt(tokenIdStr)],
-            });
-            if ((owner as string).toLowerCase() !== recipient.toLowerCase()) {
-              return null; // silently skip — not our position
-            }
-          } catch { /* ownerOf may not exist — proceed */ }
-
           return await getV4Position(chainId, BigInt(tokenIdStr));
-        } catch {
-          // Retry once — Alchemy free tier intermittent failures cause
-          // false zombie marking which triggers 10s+ full scan
-          try {
-            return await getV4Position(chainId, BigInt(tokenIdStr));
-          } catch { return null; }
+        } catch (e) {
+          // RPC / rate-limit — keep DB open; don't treat as not-owned
+          rpcUncertain.add(tokenIdStr);
+          console.warn(
+            `[list-fast] v4 getV4Position #${tokenIdStr}:`,
+            e instanceof Error ? e.message : e,
+          );
+          return null;
         }
       }),
     );
@@ -788,30 +797,62 @@ export async function listPositionsFast(
   }
 
   const allActive = [...activeV3, ...activeV4];
-  const activeTokenIdSet = new Set(allActive.map((p) => p.tokenId.toString()));
+  // Keep open: live positions + ones we couldn't verify (RPC fail)
+  const keepOpen = new Set([
+    ...allActive.map((p) => p.tokenId.toString()),
+    ...rpcUncertain,
+  ]);
 
-  // Zombie cleanup
-  const zombiesCleaned = markZombieClosed(chainId, activeTokenIdSet);
+  // Zombie cleanup: only confirmed not-owned / empty (not in keepOpen)
+  const zombiesCleaned = markZombieClosed(chainId, keepOpen);
   if (zombiesCleaned > 0) {
     console.log(`[list-fast] chain=${chainId} zombies cleaned=${zombiesCleaned}`);
   }
 
-  // TRUSTED EARLY EXIT: targeted query found positions — return them.
-  // The targeted query is MORE reliable than full scan (which hits rate limits).
-  // Full scan is only for catching positions opened externally (rare).
-  if (allActive.length > 0) {
+  // Completeness check: DB targeted path misses externally-minted v4 NFTs and
+  // positions wrongly marked empty-shell. POSM balanceOf includes empty shells;
+  // if wallet holds more NFTs than live v4 we found, full discover (which
+  // re-probes shells for liquidity).
+  let needFullScan = allActive.length === 0 || rpcUncertain.size > 0;
+  if (!needFullScan) {
+    try {
+      const { CHAINS } = await import('../config.js');
+      const { getHotWalletAddress, getPublicClient } = await import('./clients.js');
+      const { v4PositionManagerAbi } = await import('./abis.js');
+      const client = getPublicClient(chainId);
+      const bal = (await client.readContract({
+        address: CHAINS[chainId].v4PositionManager,
+        abi: v4PositionManagerAbi,
+        functionName: 'balanceOf',
+        args: [getHotWalletAddress()],
+      })) as bigint;
+      if (Number(bal) > activeV4.length) {
+        needFullScan = true;
+        console.log(
+          `[list-fast] chain=${chainId} incomplete bal=${bal} activeV4=${activeV4.length} → full scan`,
+        );
+      }
+    } catch (e) {
+      needFullScan = true;
+      console.warn(
+        '[list-fast] balanceOf check failed',
+        e instanceof Error ? e.message : e,
+      );
+    }
+  }
+
+  if (!needFullScan) {
     console.log(
-      `[list-fast] chain=${chainId} targeted=${allActive.length} v3=${activeV3.length} v4=${activeV4.length} ${Date.now() - t0}ms`,
+      `[list-fast] chain=${chainId} targeted=${allActive.length} v3=${activeV3.length} v4=${activeV4.length} zombies=${zombiesCleaned} uncertain=${rpcUncertain.size} ${Date.now() - t0}ms`,
     );
     return allActive;
   }
 
-  // Nothing found via targeted → may have external positions → full scan
   console.log(
-    `[list-fast] chain=${chainId} targeted=0/${dbOpenIds.length} → full scan`,
+    `[list-fast] chain=${chainId} targeted=${allActive.length}/${dbOpenIds.length} → full scan`,
   );
   const full = await listPositions(chainId);
-  console.log(`[list-fast] chain=${chainId} full+targeted total=${full.length} ${Date.now() - t0}ms`);
+  console.log(`[list-fast] chain=${chainId} full total=${full.length} ${Date.now() - t0}ms`);
   return full;
 }
 

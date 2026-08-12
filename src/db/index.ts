@@ -20,6 +20,11 @@ export type SizeMode = 'percent' | 'fixed';
 
 export const FIXED_AMOUNT_PRESETS = [0.05, 0.1, 0.25, 0.5] as const;
 
+/** GMGN market trending interval */
+export type ScreenerInterval = '1m' | '5m' | '1h' | '6h' | '24h';
+
+export const SCREENER_INTERVALS = ['1m', '5m', '1h', '6h', '24h'] as const;
+
 export type UserPrefs = {
   chainId: SupportedChainId;
   /** Range width % (1–99). Presets 20/30/50 or custom. */
@@ -32,10 +37,10 @@ export type UserPrefs = {
   /** auto = WETH if in pool else stable; wrapped = WETH/WBNB; stable = USDG/USDC */
   depositMode: DepositMode;
   /**
-   * After close auto-swap:
+   * After close auto-swap (via GMGN — requires gmgn-cli + API key):
    * - off: leave tokens as received
    * - eth: memes → ETH + any USDG/USDC → ETH
-   * - usdg: memes → USDG/USDC (stable left alone, WETH left alone)
+   * - usdg: memes → USDG/USDC (stable left alone)
    */
   closeSwapTarget: CloseSwapTarget;
   /** Before mint: if deposit is USDG/USDC and short, swap ETH/WETH → stable */
@@ -56,6 +61,30 @@ export type UserPrefs = {
    * Default 2000.
    */
   minTvlUsd: number;
+  // ── GMGN screener filters ──────────────────────────────────────────────
+  /** market trending interval (default 6h) */
+  screenerInterval: ScreenerInterval;
+  /** min volume USD over the interval (default 300_000) */
+  screenerMinVolumeUsd: number;
+  /** min KOL / renowned wallet count (default 10) */
+  screenerMinKol: number;
+  /** min total fees / gas_fee (native units, default 0.5) */
+  screenerMinTotalFee: number;
+  /** min market cap USD (default 500_000) */
+  screenerMinMcapUsd: number;
+  /** max market cap USD (default 50_000_000; 0 = no cap) */
+  screenerMaxMcapUsd: number;
+  /** max tokens to show (default 20, API max 100) */
+  screenerLimit: number;
+  // ── 5m volume alerts (poll 60s) ─────────────────────────────────────────
+  /** push Telegram alert when a new token hits 5m vol filters */
+  alertEnabled: boolean;
+  alertMinVolumeUsd: number;
+  alertMinMcapUsd: number;
+  /** 0 = no cap; default 50M */
+  alertMaxMcapUsd: number;
+  alertMinKol: number;
+  alertMinTotalFee: number;
 };
 
 type PositionRow = {
@@ -141,6 +170,19 @@ export const DEFAULT_PREFS: UserPrefs = {
   slPercent: 15,
   closeConfirm: true,
   minTvlUsd: 2_000,
+  screenerInterval: '6h',
+  screenerMinVolumeUsd: 300_000,
+  screenerMinKol: 10,
+  screenerMinTotalFee: 0.5,
+  screenerMinMcapUsd: 500_000,
+  screenerMaxMcapUsd: 50_000_000,
+  screenerLimit: 20,
+  alertEnabled: true,
+  alertMinVolumeUsd: 300_000,
+  alertMinMcapUsd: 300_000,
+  alertMaxMcapUsd: 50_000_000,
+  alertMinKol: 3,
+  alertMinTotalFee: 0.5,
 };
 
 export const MIN_TVL_PRESETS = [0, 500, 2_000, 5_000, 10_000] as const;
@@ -200,6 +242,19 @@ function parseFixedAmount(v: unknown): number {
   return DEFAULT_PREFS.fixedAmountHuman;
 }
 
+function parseScreenerInterval(v: unknown): ScreenerInterval {
+  if (typeof v === 'string' && (SCREENER_INTERVALS as readonly string[]).includes(v)) {
+    return v as ScreenerInterval;
+  }
+  return DEFAULT_PREFS.screenerInterval;
+}
+
+function parseNonNeg(v: unknown, fallback: number, max = 1e15): number {
+  const n = Number(v);
+  if (!Number.isFinite(n) || n < 0 || n > max) return fallback;
+  return n;
+}
+
 export function getUserPrefs(telegramUserId: number): UserPrefs {
   const s = load();
   const p = s.prefs[String(telegramUserId)] as Partial<UserPrefs> | undefined;
@@ -221,7 +276,50 @@ export function getUserPrefs(telegramUserId: number): UserPrefs {
     slPercent: parseTpSlPercent(p.slPercent, DEFAULT_PREFS.slPercent),
     closeConfirm: parseBool(p.closeConfirm, true),
     minTvlUsd: parseMinTvlUsd(p.minTvlUsd, DEFAULT_PREFS.minTvlUsd),
+    screenerInterval: parseScreenerInterval(p.screenerInterval),
+    screenerMinVolumeUsd: parseNonNeg(
+      p.screenerMinVolumeUsd,
+      DEFAULT_PREFS.screenerMinVolumeUsd,
+    ),
+    screenerMinKol: Math.round(
+      parseNonNeg(p.screenerMinKol, DEFAULT_PREFS.screenerMinKol, 10_000),
+    ),
+    screenerMinTotalFee: parseNonNeg(
+      p.screenerMinTotalFee,
+      DEFAULT_PREFS.screenerMinTotalFee,
+      1e9,
+    ),
+    screenerMinMcapUsd: parseNonNeg(p.screenerMinMcapUsd, DEFAULT_PREFS.screenerMinMcapUsd),
+    screenerMaxMcapUsd: parseNonNeg(
+      p.screenerMaxMcapUsd,
+      DEFAULT_PREFS.screenerMaxMcapUsd,
+    ),
+    screenerLimit: Math.min(
+      100,
+      Math.max(1, Math.round(parseNonNeg(p.screenerLimit, DEFAULT_PREFS.screenerLimit, 100))),
+    ),
+    alertEnabled: parseBool(p.alertEnabled, DEFAULT_PREFS.alertEnabled),
+    alertMinVolumeUsd: parseNonNeg(p.alertMinVolumeUsd, DEFAULT_PREFS.alertMinVolumeUsd),
+    alertMinMcapUsd: parseNonNeg(p.alertMinMcapUsd, DEFAULT_PREFS.alertMinMcapUsd),
+    alertMaxMcapUsd: parseNonNeg(p.alertMaxMcapUsd, DEFAULT_PREFS.alertMaxMcapUsd),
+    alertMinKol: Math.round(
+      parseNonNeg(p.alertMinKol, DEFAULT_PREFS.alertMinKol, 10_000),
+    ),
+    alertMinTotalFee: parseNonNeg(p.alertMinTotalFee, DEFAULT_PREFS.alertMinTotalFee, 1e9),
   };
+}
+
+/** Users who have 5m volume alerts enabled (for the background poller). */
+export function listPrefsWithAlertsEnabled(): { userId: number; prefs: UserPrefs }[] {
+  const s = load();
+  const out: { userId: number; prefs: UserPrefs }[] = [];
+  for (const key of Object.keys(s.prefs ?? {})) {
+    const id = Number(key);
+    if (!Number.isFinite(id)) continue;
+    const prefs = getUserPrefs(id);
+    if (prefs.alertEnabled) out.push({ userId: id, prefs });
+  }
+  return out;
 }
 
 /** Human-readable size line for settings / previews */
@@ -294,8 +392,12 @@ export function recordOpenPosition(row: {
       (p.dex ?? 'uniswap') === dex,
   );
   if (existing) {
-    existing.status = 'open';
-    existing.closed_at = null;
+    // Don't re-open a position that was already closed — it may just be an NFT
+    // the wallet still holds but with no active liquidity.  If the position was
+    // re-minted later (new deposit), the mint handler will re-open it with a
+    // fresh opened_at.  Auto-discovery only adds new positions.
+    if (existing.status === 'closed' && existing.closed_at != null) return;
+    // Update stale metadata (tick/pool) but keep existing status
     existing.pool_address = row.poolAddress;
     existing.tick_lower = row.tickLower;
     existing.tick_upper = row.tickUpper;
