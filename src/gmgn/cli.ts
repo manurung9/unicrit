@@ -431,13 +431,6 @@ export type GmgnMarketTrendingParams = {
   chainId: SupportedChainId;
   interval: GmgnTrendingInterval;
   limit?: number;
-  minVolumeUsd?: number;
-  maxVolumeUsd?: number;
-  minMarketcapUsd?: number;
-  maxMarketcapUsd?: number;
-  minRenownedCount?: number;
-  /** Maps to --min-gas-fee (total fees metric) */
-  minGasFee?: number;
   orderBy?: string;
   direction?: 'asc' | 'desc';
 };
@@ -461,19 +454,9 @@ export async function gmgnMarketTrending(
     '--raw',
   ];
 
-  const pushNum = (flag: string, v: number | undefined) => {
-    if (v == null || !Number.isFinite(v) || v < 0) return;
-    // 0 max = “no cap” — skip
-    if (v === 0 && flag.startsWith('--max-')) return;
-    args.push(flag, String(v));
-  };
-
-  pushNum('--min-volume', params.minVolumeUsd);
-  pushNum('--max-volume', params.maxVolumeUsd);
-  pushNum('--min-marketcap', params.minMarketcapUsd);
-  pushNum('--max-marketcap', params.maxMarketcapUsd);
-  pushNum('--min-renowned-count', params.minRenownedCount);
-  pushNum('--min-gas-fee', params.minGasFee);
+  // NOTE: gmgn-cli `market trending` has NO numeric threshold flags
+  // (no --min-volume / --min-marketcap / --min-renowned-count / --min-gas-fee).
+  // Those thresholds are applied client-side in screener.ts (applyClientFilters).
 
   if (params.orderBy && /^[a-z0-9_]+$/i.test(params.orderBy)) {
     args.push('--order-by', params.orderBy);

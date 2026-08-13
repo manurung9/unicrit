@@ -167,12 +167,22 @@ function mapToken(raw: GmgnTrendingToken, idx: number): ScreenerToken | null {
 
 function applyClientFilters(
   tokens: ScreenerToken[],
-  opts: { maxMcapUsd?: number; minMcapUsd?: number; limit: number },
+  opts: {
+    minVolumeUsd?: number;
+    minMcapUsd?: number;
+    maxMcapUsd?: number;
+    minKol?: number;
+    minTotalFee?: number;
+    limit: number;
+  },
 ): ScreenerToken[] {
   const out: ScreenerToken[] = [];
   for (const t of tokens) {
+    if (opts.minVolumeUsd && opts.minVolumeUsd > 0 && t.volumeUsd < opts.minVolumeUsd) continue;
     if (opts.minMcapUsd && opts.minMcapUsd > 0 && t.mcapUsd < opts.minMcapUsd) continue;
     if (opts.maxMcapUsd && opts.maxMcapUsd > 0 && t.mcapUsd > opts.maxMcapUsd) continue;
+    if (opts.minKol && opts.minKol > 0 && t.kol < opts.minKol) continue;
+    if (opts.minTotalFee && opts.minTotalFee > 0 && t.totalFee < opts.minTotalFee) continue;
     out.push(t);
     if (out.length >= opts.limit) break;
   }
@@ -192,11 +202,6 @@ export async function fetchScreenerTokens(
     chainId,
     interval,
     limit: Math.min(100, Math.max(limit, 50)),
-    minVolumeUsd: prefs.screenerMinVolumeUsd,
-    minMarketcapUsd: prefs.screenerMinMcapUsd,
-    maxMarketcapUsd: prefs.screenerMaxMcapUsd > 0 ? prefs.screenerMaxMcapUsd : undefined,
-    minRenownedCount: prefs.screenerMinKol,
-    minGasFee: prefs.screenerMinTotalFee,
     orderBy: 'volume',
     direction: 'desc',
   });
@@ -207,8 +212,11 @@ export async function fetchScreenerTokens(
     if (t) mapped.push(t);
   }
   return applyClientFilters(mapped, {
+    minVolumeUsd: prefs.screenerMinVolumeUsd,
     minMcapUsd: prefs.screenerMinMcapUsd,
     maxMcapUsd: prefs.screenerMaxMcapUsd,
+    minKol: prefs.screenerMinKol,
+    minTotalFee: prefs.screenerMinTotalFee,
     limit,
   });
 }
@@ -222,11 +230,6 @@ export async function fetchAlertTokens(
     chainId,
     interval: '5m',
     limit: 100,
-    minVolumeUsd: prefs.alertMinVolumeUsd,
-    minMarketcapUsd: prefs.alertMinMcapUsd,
-    maxMarketcapUsd: prefs.alertMaxMcapUsd > 0 ? prefs.alertMaxMcapUsd : undefined,
-    minRenownedCount: prefs.alertMinKol,
-    minGasFee: prefs.alertMinTotalFee,
     orderBy: 'volume',
     direction: 'desc',
   });
@@ -237,8 +240,11 @@ export async function fetchAlertTokens(
     if (t) mapped.push(t);
   }
   return applyClientFilters(mapped, {
+    minVolumeUsd: prefs.alertMinVolumeUsd,
     minMcapUsd: prefs.alertMinMcapUsd,
     maxMcapUsd: prefs.alertMaxMcapUsd,
+    minKol: prefs.alertMinKol,
+    minTotalFee: prefs.alertMinTotalFee,
     limit: 30,
   });
 }
