@@ -8,8 +8,9 @@ import {
   type SupportedChainId,
 } from '../config.js';
 import type { LiquidityStrategy } from '../chain/ladder.js';
+import type { AskWidthMode } from '../chain/flip.js';
 
-export type { LiquidityStrategy };
+export type { LiquidityStrategy, AskWidthMode };
 
 export type LedgerKind = 'deposit' | 'withdrawal' | 'fee_claim';
 
@@ -47,10 +48,16 @@ export type UserPrefs = {
    */
   strategy: LiquidityStrategy;
   /**
-   * Range width % for the ask ladder minted by a flip. The bid side sizes the
-   * drawdown you are willing to buy into; the ask side sizes the rip you want to
-   * sell into, and they are rarely the same number.
+   * How the ask ladder's range is chosen when a flip mints it.
+   *
+   * - mirror (default): retrace the bid. Same tick span, anchored at the bid's floor
+   *   when price has traded below it — so a 50% bid becomes a 100% ask reaching back to
+   *   where the bid started. This is the only setting that guarantees the sell ladder can
+   *   reach your entry.
+   * - fixed: a literal upside from spot, `askWidthPercent` above it.
    */
+  askWidthMode: AskWidthMode;
+  /** literal upside % for the ask ladder when askWidthMode is 'fixed' */
   askWidthPercent: number;
   /**
    * Auto-flip a bid ladder to the ask side once it is filled past
@@ -250,6 +257,10 @@ type PendingFlipRow = {
   fees_usd: number;
   filled: number;
   ask_width_percent: number;
+  ask_width_mode?: AskWidthMode;
+  /** resolved range, so a retry rebuilds the same ladder rather than re-deriving it */
+  ask_resolved_width_percent?: number;
+  ask_anchor_tick?: number;
   label?: string | null;
   tp_sl_enabled?: boolean;
   tp_percent?: number | null;
@@ -281,6 +292,7 @@ export const DEFAULT_PREFS: UserPrefs = {
   chainId: 4663,
   widthPercent: 20,
   strategy: 'spot',
+  askWidthMode: 'mirror',
   askWidthPercent: 30,
   autoFlip: false,
   autoFlipFillPercent: 100,
@@ -395,6 +407,7 @@ export function getUserPrefs(telegramUserId: number): UserPrefs {
     chainId: (isSupportedChainId(Number(p.chainId)) ? (p.chainId as SupportedChainId) : 4663),
     widthPercent: parseWidthPercent(p.widthPercent, 20),
     strategy: p.strategy === 'bidask' ? 'bidask' : 'spot',
+    askWidthMode: p.askWidthMode === 'fixed' ? 'fixed' : 'mirror',
     askWidthPercent: parseWidthPercent(p.askWidthPercent, DEFAULT_PREFS.askWidthPercent),
     autoFlip: parseBool(p.autoFlip, DEFAULT_PREFS.autoFlip),
     autoFlipFillPercent: parseFillPercent(
@@ -1039,6 +1052,9 @@ export type PendingFlip = {
   feesUsd: number;
   filled: number;
   askWidthPercent: number;
+  askWidthMode: AskWidthMode;
+  askResolvedWidthPercent: number | null;
+  askAnchorTick: number | null;
   label: string | null;
   tpSlEnabled: boolean;
   tpPercent: number | null;
@@ -1070,6 +1086,9 @@ function mapPendingFlip(r: PendingFlipRow): PendingFlip {
     feesUsd: r.fees_usd,
     filled: r.filled,
     askWidthPercent: r.ask_width_percent,
+    askWidthMode: r.ask_width_mode === 'fixed' ? 'fixed' : 'mirror',
+    askResolvedWidthPercent: r.ask_resolved_width_percent ?? null,
+    askAnchorTick: r.ask_anchor_tick ?? null,
     label: r.label ?? null,
     tpSlEnabled: !!r.tp_sl_enabled,
     tpPercent: r.tp_percent ?? null,
@@ -1110,6 +1129,9 @@ export function recordPendingFlip(
     fees_usd: p.feesUsd,
     filled: p.filled,
     ask_width_percent: p.askWidthPercent,
+    ask_width_mode: p.askWidthMode,
+    ask_resolved_width_percent: p.askResolvedWidthPercent ?? undefined,
+    ask_anchor_tick: p.askAnchorTick ?? undefined,
     label: p.label,
     tp_sl_enabled: p.tpSlEnabled,
     tp_percent: p.tpPercent,

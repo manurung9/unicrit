@@ -31,10 +31,13 @@ import { getTokenBalance, getTokenMeta, humanToFloat } from '../chain/tokens.js'
 import { formatUsd, getTokenPriceUsd } from '../price/dexscreener.js';
 import {
   ASK_MINT_ATTEMPTS,
+  askUpsideToWidthPercent,
   carriedBasisUsd,
   flipLadderToAsk,
   FlipMintError,
   mintAskLadder,
+  resolveAskRange,
+  type AskWidthMode,
 } from '../chain/flip.js';
 import type { MintResult } from '../chain/mint.js';
 import type { Address } from 'viem';
@@ -161,10 +164,11 @@ export async function executeFlipLadder(params: {
   tokenId: bigint;
   protocol: 'v3' | 'v4';
   dex: DexId;
+  askWidthMode: AskWidthMode;
   askWidthPercent: number;
   notify: (text: string) => Promise<void>;
 }): Promise<FlipOutcome> {
-  const { chainId, tokenId, protocol, dex, askWidthPercent, notify } = params;
+  const { chainId, tokenId, protocol, dex, askWidthMode, askWidthPercent, notify } = params;
 
   const ladderId = getLadderIdFor(chainId, tokenId.toString());
   if (!ladderId) {
@@ -211,6 +215,7 @@ export async function executeFlipLadder(params: {
       members,
       protocol,
       dex,
+      askWidthMode,
       askWidthPercent,
       poolKey: head.poolKey,
       poolId: head.poolId,
@@ -247,6 +252,15 @@ export async function executeFlipLadder(params: {
         markClosed(chainId, c.tokenId.toString());
       }
 
+      // Resolve the range now, from the bid's own ticks, so a retry hours later still
+      // anchors at that bid's floor rather than at whatever spot happens to be then.
+      const plan = resolveAskRange({
+        mode: askWidthMode,
+        askWidthPercent,
+        currentTick: head.currentTick,
+        bidRungs: rungs,
+        askIsToken0: e.baseToken.toLowerCase() === head.token0.toLowerCase(),
+      });
       const tpSl = getPositionTpSl(chainId, rungs[0].tokenId);
       const pending =
         e.baseRecovered > 0n
@@ -278,6 +292,9 @@ export async function executeFlipLadder(params: {
               feesUsd: closeFees,
               filled: 0,
               askWidthPercent,
+              askWidthMode,
+              askResolvedWidthPercent: plan.widthPercent,
+              askAnchorTick: plan.anchorTick ?? null,
               label: rungs[0]?.label ?? null,
               tpSlEnabled: !!tpSl?.tpSlEnabled,
               tpPercent: tpSl?.tpPercent ?? null,
@@ -415,8 +432,15 @@ export async function executeFlipLadder(params: {
 
   await notify(
     `🔁 Flipped to ask · gen ${generation + 1}\n` +
-      `Sold-side ladder: ${rungCount} rungs, ceiling +${askWidthPercent}% from spot, ` +
-      `weighted toward the top\n` +
+      `Sold-side ladder: ${rungCount} rungs, ` +
+      (flip.askPlan.mode === 'mirror'
+        ? `retracing the bid` +
+          (flip.askPlan.anchoredBelowSpot
+            ? ` from its floor (price is below it, so the ask starts there, not at spot)`
+            : ` from spot`) +
+          ` up to +${((flip.askPlan.ceilingRatio - 1) * 100).toFixed(0)}%`
+        : `ceiling +${askWidthPercent}% from spot`) +
+      `, weighted toward the top\n` +
       `Redeployed ${baseHuman.toFixed(6)} ${baseMeta.symbol} (bid was ${(flip.filled * 100).toFixed(0)}% filled)\n` +
       `Cost basis carried: ${formatUsd(basis)} — PnL stays continuous across the flip` +
       partial +
@@ -473,7 +497,9 @@ export async function resumePendingFlip(params: {
       poolAddress: pending.poolAddress,
       depositToken: pending.baseToken as Address,
       amount,
-      askWidthPercent: pending.askWidthPercent,
+      widthPercent:
+        pending.askResolvedWidthPercent ?? askUpsideToWidthPercent(pending.askWidthPercent),
+      anchorTick: pending.askAnchorTick ?? undefined,
       protocol: pending.protocol,
       dex: pending.dex,
       poolKey: pending.poolKey as Parameters<typeof mintAskLadder>[0]['poolKey'],
@@ -543,7 +569,7 @@ export async function resumePendingFlip(params: {
 
   await notify(
     `🔁 Ask ladder recovered · gen ${pending.generation + 1}\n` +
-      `${rungCount} rungs, ceiling +${pending.askWidthPercent}% above market\n` +
+      `${rungCount} rungs, ${pending.askWidthMode === 'mirror' ? 'retracing the bid' : `ceiling +${pending.askWidthPercent}%`}\n` +
       `Redeployed ${humanToFloat(amount, meta.decimals).toFixed(6)} ${meta.symbol}` +
       (amount < parked ? ` (wallet held less than parked — basis prorated)` : '') +
       `\nCost basis ${formatUsd(basis)} carried\n` +

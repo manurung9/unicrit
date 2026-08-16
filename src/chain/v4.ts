@@ -1220,6 +1220,16 @@ export type V4MintParams = {
    * 18-decimal balance and leave the last rung unfundable.
    */
   depositAmountRaw?: bigint;
+  /**
+   * Build the range from this tick instead of the live pool tick.
+   *
+   * Used by the flip to anchor an ask ladder at the bid's floor when price has traded
+   * below it — starting the sell ladder at a flush low would lock in the drawdown the bid
+   * just absorbed. Clamped toward market each time the range is rebuilt, so it can only
+   * ever push the range *further* from spot, never into it, and it quietly stops applying
+   * once price recovers past the anchor.
+   */
+  rangeAnchorTick?: number;
 };
 
 export type V4MintResult = {
@@ -1358,6 +1368,17 @@ export async function mintV4SingleSided(params: V4MintParams): Promise<V4MintRes
 
   const strategy: LiquidityStrategy = params.strategy ?? 'spot';
 
+  /**
+   * Clamp the requested anchor toward market: the range may start further from spot than
+   * the live tick, never closer. Direction depends on token order — an anchor is "further"
+   * when the deposited token is worth more there.
+   */
+  const anchoredTick = (liveTick: number): number => {
+    const a = params.rangeAnchorTick;
+    if (a == null) return liveTick;
+    return isToken0 ? Math.max(liveTick, a) : Math.min(liveTick, a);
+  };
+
   // One position for 'spot'; LADDER_RUNGS stacked positions sharing a far edge for 'bidask'.
   const buildRungs = (currentTick: number): LadderRung[] => {
     if (strategy === 'bidask') {
@@ -1389,7 +1410,7 @@ export async function mintV4SingleSided(params: V4MintParams): Promise<V4MintRes
     ];
   };
 
-  let rungs = buildRungs(pool.tick);
+  let rungs = buildRungs(anchoredTick(pool.tick));
 
   console.log(
     `[v4 mint] tick=${pool.tick} spacing=${pool.tickSpacing} strategy=${strategy} ` +
@@ -1476,7 +1497,7 @@ export async function mintV4SingleSided(params: V4MintParams): Promise<V4MintRes
       });
     }
   } catch {
-    rungs = buildRungs(pool.tick);
+    rungs = buildRungs(anchoredTick(pool.tick));
   }
 
   const legs = toLegs(rungs);

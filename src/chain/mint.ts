@@ -119,6 +119,8 @@ export type MintParamsWithProtocol = MintParams & {
   dex?: DexId;
   /** exact raw deposit, bypassing size prefs (v4 only; used by the flip) */
   depositAmountRaw?: bigint;
+  /** build the range from this tick instead of live spot (v4 only; used by the flip) */
+  rangeAnchorTick?: number;
   poolKey?: import('./v4.js').V4PoolKey;
   poolId?: import('viem').Hex;
 };
@@ -208,6 +210,7 @@ export async function mintSingleSided(params: MintParamsWithProtocol): Promise<M
       edgeBufferPercent: params.edgeBufferPercent,
       strategy: params.strategy,
       depositAmountRaw: params.depositAmountRaw,
+      rangeAnchorTick: params.rangeAnchorTick,
     });
     return {
       hash: r.hash,

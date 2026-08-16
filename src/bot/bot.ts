@@ -97,7 +97,7 @@ import {
   type LiquidityStrategy,
 } from '../db/index.js';
 import { LADDER_RUNGS } from '../chain/ladder.js';
-import { computeLadderFill, ladderAvgPriceUsd } from '../chain/flip.js';
+import { computeLadderFill, ladderAvgPriceUsd, resolveAskRange } from '../chain/flip.js';
 import {
   executeFlipLadder,
   findPendingFlip,
@@ -359,6 +359,16 @@ export function createBot(): Bot {
     }
     setUserPrefs(ctx.from!.id, { askWidthPercent: w });
     await ctx.answerCallbackQuery({ text: `Ask width ${w}% ✓` });
+    await replySettings(ctx, true);
+  });
+
+  bot.callbackQuery(/^set:askmode:(mirror|fixed)$/, async (ctx) => {
+    if (!(await requireAuth(ctx))) return;
+    const mode = ctx.match![1] as 'mirror' | 'fixed';
+    setUserPrefs(ctx.from!.id, { askWidthMode: mode });
+    await ctx.answerCallbackQuery({
+      text: mode === 'mirror' ? 'Ask retraces the bid ✓' : 'Ask uses a fixed % ✓',
+    });
     await replySettings(ctx, true);
   });
 
@@ -2476,6 +2486,11 @@ export function createBot(): Bot {
     await ctx.answerCallbackQuery();
 
     let fillLine = '';
+    // Show the range the flip will actually mint, not the pref — under Mirror the anchor
+    // and ceiling both depend on where price sits relative to the bid's floor.
+    let askPlanLine =
+      `New ladder: ${LADDER_RUNGS} rungs, ` +
+      (prefs.askWidthMode === 'mirror' ? `retracing the bid.\n` : `+${prefs.askWidthPercent}% above spot.\n`);
     try {
       const ladderId = getLadderIdFor(s.chainId, tokenId.toString());
       const rungs = ladderId ? listLadderPositions(s.chainId, ladderId, 'open') : [];
@@ -2496,6 +2511,24 @@ export function createBot(): Bot {
           fillLine +=
             `The unfilled quote goes back to your wallet — only the bag gets redeployed.\n`;
         }
+
+        const head = members[0];
+        const plan = resolveAskRange({
+          mode: prefs.askWidthMode,
+          askWidthPercent: prefs.askWidthPercent,
+          currentTick: head.currentTick,
+          bidRungs: rungs,
+          askIsToken0: fill.baseToken.toLowerCase() === head.token0.toLowerCase(),
+        });
+        const up = ((plan.ceilingRatio - 1) * 100).toFixed(0);
+        askPlanLine =
+          `New ladder: ${LADDER_RUNGS} rungs, ` +
+          (plan.mode === 'mirror'
+            ? plan.anchoredBelowSpot
+              ? `starting at the bid's floor (price is below it) and retracing ` +
+                `its full range — +${up}% from there.\n`
+              : `from spot up to +${up}%, retracing the bid.\n`
+            : `from spot up to +${prefs.askWidthPercent}%.\n`);
       }
     } catch {
       /* preview optional */
@@ -2508,8 +2541,8 @@ export function createBot(): Bot {
     const text =
       `🔁 Flip bid → ask?\n\n` +
       fillLine +
-      `New ladder: ${LADDER_RUNGS} rungs from spot up to +${prefs.askWidthPercent}%, ` +
-      `weighted toward the top — sells thin into the first bounce, heavy into a rip.\n\n` +
+      askPlanLine +
+      `Weighted toward the top — sells thin into the first bounce, heavy into a rip.\n\n` +
       `Cost basis carries over, so PnL stays continuous instead of resetting to spot.`;
     try {
       await ctx.editMessageText(text, { reply_markup: kb });
@@ -2536,6 +2569,7 @@ export function createBot(): Bot {
       tokenId,
       protocol,
       dex,
+      askWidthMode: prefs.askWidthMode,
       askWidthPercent: prefs.askWidthPercent,
       notify: async (t) => {
         await ctx.reply(t, { link_preview_options: { is_disabled: true } });
@@ -5216,9 +5250,15 @@ async function replySettings(ctx: Context, edit = false): Promise<void> {
     `Strategy: ${prefs.strategy === 'bidask' ? `Bid-Ask (${LADDER_RUNGS} rungs, v4 only)` : 'Spot (1 position)'}\n` +
     `  Bid-Ask stacks ${LADDER_RUNGS} positions weighted toward the far edge —\n` +
     `  buys slowly near spot, heavily into a deep flush. v3 pools stay Spot.\n` +
-    `Ask width (flip): ${prefs.askWidthPercent}% (ceiling ~+${prefs.askWidthPercent}% from spot)\n` +
-    `  Range above market for the ask ladder a flip mints — weighted toward the top,\n` +
-    `  so it sells thin into the first bounce and heavy into a rip.\n` +
+    `Ask range (flip): ${
+      prefs.askWidthMode === 'mirror'
+        ? `Mirror — retrace the bid (${prefs.widthPercent}% bid → +${(100 / (1 - prefs.widthPercent / 100) - 100).toFixed(0)}% ask)`
+        : `Fixed +${prefs.askWidthPercent}% from spot`
+    }\n` +
+    `  Mirror anchors the sell ladder at the bid's floor when price is below it, and\n` +
+    `  spans the same range back up — so it can always reach your entry. Fixed sells a\n` +
+    `  set % above spot, which after a deep fill may top out under your entry.\n` +
+    `  Either way it is weighted toward the top: thin into a bounce, heavy into a rip.\n` +
     `Auto-flip: ${prefs.autoFlip ? `ON at ${prefs.autoFlipFillPercent}% filled` : 'OFF (tap 🔁 Flip in /list)'}\n` +
     `Size: ${sizeLine}\n` +
     `  (% of balance OR fixed deposit-token amount)\n` +
@@ -5274,6 +5314,9 @@ async function replySettings(ctx: Context, edit = false): Promise<void> {
     .text(mark(prefs.strategy === 'bidask', 'Bid-Ask'), 'set:strategy:bidask')
     .row()
     // Ask side (flip)
+    .text(mark(prefs.askWidthMode === 'mirror', 'Ask: Mirror bid'), 'set:askmode:mirror')
+    .text(mark(prefs.askWidthMode === 'fixed', 'Ask: Fixed'), 'set:askmode:fixed')
+    .row()
     .text(mark(prefs.askWidthPercent === 20, 'Ask 20%'), 'set:askwidth:20')
     .text(mark(prefs.askWidthPercent === 30, 'Ask 30%'), 'set:askwidth:30')
     .text(mark(prefs.askWidthPercent === 50, 'Ask 50%'), 'set:askwidth:50')

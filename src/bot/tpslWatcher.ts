@@ -367,6 +367,7 @@ async function autoFlipPass(bot: Bot): Promise<void> {
           tokenId: BigInt(ladder.rungs[0].tokenId),
           protocol: 'v4',
           dex: ladder.rungs[0].dex,
+          askWidthMode: prefs.askWidthMode,
           askWidthPercent: prefs.askWidthPercent,
           notify: async (t) => notifyAll(bot, `🤖 Auto-flip\n${t}`),
         });

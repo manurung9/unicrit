@@ -9,7 +9,11 @@
  * Run: npx tsx scripts/check-flip.ts
  */
 import { computeLadder, LADDER_RUNGS, LADDER_TILT } from '../src/chain/ladder.js';
-import { askUpsideToWidthPercent, carriedBasisUsd } from '../src/chain/flip.js';
+import {
+  askUpsideToWidthPercent,
+  carriedBasisUsd,
+  resolveAskRange,
+} from '../src/chain/flip.js';
 import { computeSingleSidedRange } from '../src/chain/ticks.js';
 
 let failures = 0;
@@ -155,6 +159,107 @@ console.log('\nask width is literal');
     'unconverted 30% would have overshot to ~+43%',
     rawCeiling > 40 && rawCeiling < 46,
     `+${rawCeiling.toFixed(1)}%`,
+  );
+}
+
+console.log('\nmirror ask: anchor + span derived from the bid');
+{
+  // 1M → 500k bid, meme as token1 so the bid runs to lower ticks and the ask to higher.
+  const mcapTick = (m: number) => Math.round(Math.log(m / 1e6) / Math.log(1.0001));
+  const bidRungs = computeLadder({
+    currentTick: mcapTick(1e6),
+    tickSpacing,
+    widthPercent: 50,
+    depositIsToken0: false,
+    depositAmount: amount,
+  }).map((r) => ({ tickLower: r.tickLower, tickUpper: r.tickUpper }));
+  const floorTick = Math.min(...bidRungs.map((r) => r.tickLower));
+
+  // Fully filled: price at 450k, below the 500k floor → anchor at the floor.
+  const deep = resolveAskRange({
+    mode: 'mirror',
+    askWidthPercent: 30,
+    currentTick: mcapTick(450e3),
+    bidRungs,
+    askIsToken0: true,
+  });
+  check('below the floor, ask anchors at the bid floor', deep.anchorTick === floorTick,
+    `anchor ${deep.anchorTick} vs floor ${floorTick}`);
+  check('anchoring away from spot is flagged', deep.anchoredBelowSpot);
+  check(
+    '50% bid → ~100% ask',
+    Math.abs(deep.ceilingRatio - 2) < 0.02,
+    `ceilingRatio ${deep.ceilingRatio.toFixed(3)}`,
+  );
+  const ceilingMcap = 1e6 * Math.pow(1.0001, deep.anchorTick - mcapTick(1e6)) * deep.ceilingRatio;
+  check(
+    'ask ceiling lands back at the bid start (~1M)',
+    Math.abs(ceilingMcap - 1e6) / 1e6 < 0.02,
+    `${(ceilingMcap / 1e6).toFixed(3)}M`,
+  );
+
+  // Half filled: price at 700k, still inside the ladder → anchor at spot.
+  const half = resolveAskRange({
+    mode: 'mirror',
+    askWidthPercent: 30,
+    currentTick: mcapTick(700e3),
+    bidRungs,
+    askIsToken0: true,
+  });
+  check('inside the ladder, ask anchors at spot', half.anchorTick === mcapTick(700e3));
+  check('half-filled flip is not flagged as anchored below spot', !half.anchoredBelowSpot);
+  check('span is still the bid span', Math.abs(half.ceilingRatio - 2) < 0.02,
+    `${half.ceilingRatio.toFixed(3)}`);
+
+  // Other token order: bid runs to higher ticks, ask to lower.
+  const bidUp = computeLadder({
+    currentTick: mcapTick(1e6),
+    tickSpacing,
+    widthPercent: 50,
+    depositIsToken0: true,
+    depositAmount: amount,
+  }).map((r) => ({ tickLower: r.tickLower, tickUpper: r.tickUpper }));
+  const capTick = Math.max(...bidUp.map((r) => r.tickUpper));
+  const mirrored = resolveAskRange({
+    mode: 'mirror',
+    askWidthPercent: 30,
+    currentTick: capTick + 5000, // price beyond the bid's far edge
+    bidRungs: bidUp,
+    askIsToken0: false,
+  });
+  check('token order flips the anchor direction', mirrored.anchorTick === capTick,
+    `anchor ${mirrored.anchorTick} vs far edge ${capTick}`);
+
+  // Fixed mode is untouched.
+  const fixed = resolveAskRange({
+    mode: 'fixed',
+    askWidthPercent: 30,
+    currentTick: mcapTick(450e3),
+    bidRungs,
+    askIsToken0: true,
+  });
+  check('fixed mode ignores the bid and starts at spot', fixed.anchorTick === undefined);
+  check('fixed mode keeps its literal upside', Math.abs(fixed.ceilingRatio - 1.3) < 1e-9);
+
+  // 30% bid → 42.9% ask, the same relation.
+  const bid30 = computeLadder({
+    currentTick: mcapTick(1e6),
+    tickSpacing,
+    widthPercent: 30,
+    depositIsToken0: false,
+    depositAmount: amount,
+  }).map((r) => ({ tickLower: r.tickLower, tickUpper: r.tickUpper }));
+  const ask30 = resolveAskRange({
+    mode: 'mirror',
+    askWidthPercent: 30,
+    currentTick: mcapTick(650e3),
+    bidRungs: bid30,
+    askIsToken0: true,
+  });
+  check(
+    '30% bid → ~43% ask',
+    Math.abs(ask30.ceilingRatio - 1 / 0.7) < 0.02,
+    `${((ask30.ceilingRatio - 1) * 100).toFixed(1)}%`,
   );
 }
 

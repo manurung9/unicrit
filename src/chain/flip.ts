@@ -175,6 +175,64 @@ export function askUpsideToWidthPercent(upsidePercent: number): number {
   return Math.min(99, Math.max(0.1, w));
 }
 
+/**
+ * Where the ask ladder starts and how far it reaches, derived from the bid it replaces.
+ *
+ * Two rules, both of which fall out of tick space cleanly:
+ *
+ * **Anchor at the deeper of {current price, the bid's floor}.** If price has traded
+ * through the bottom of the bid, the ask starts at that floor rather than at spot —
+ * selling from a flush low would lock in the loss the ladder just took. If the flip
+ * happens with price still inside the ladder (a half-filled flip the user chose to take),
+ * the floor is behind us and the anchor is simply current price. One max/min expresses
+ * both: take whichever tick sits further in the ask's direction. It also self-corrects if
+ * price rallies between the close and the mint — the anchor follows spot back up.
+ *
+ * **Span the same ticks as the bid.** A 50% bid drawdown needs a 100% rally to undo it,
+ * a 30% bid needs 42.9%, and so on — that is the same relation in price, and in tick
+ * space it is simply "the same number of ticks, mirrored". Anchored at the bid's floor,
+ * the ask retraces exactly the range the bid bought through: 1M→500k becomes 500k→1M.
+ *
+ * Tick direction depends on token order, so nothing here assumes the meme is token0: the
+ * ask always runs in the direction where the deposited base gains value.
+ */
+export function deriveAskRange(params: {
+  /** live pool tick at mint time */
+  currentTick: number;
+  /** the bid ladder's rungs, as tracked (tickLower/tickUpper per rung) */
+  bidRungs: { tickLower: number | null; tickUpper: number | null }[];
+  /** true if the ask deposits token0 — i.e. the ask range runs to higher ticks */
+  askIsToken0: boolean;
+}): { anchorTick: number; widthPercent: number; spanTicks: number } | null {
+  const bounds = params.bidRungs.filter(
+    (r) => r.tickLower != null && r.tickUpper != null,
+  ) as { tickLower: number; tickUpper: number }[];
+  if (bounds.length === 0) return null;
+
+  // The bid's far edge is its floor: the boundary furthest in the bid's direction, which
+  // is the opposite of the ask's.
+  const bidFarEdge = params.askIsToken0
+    ? Math.min(...bounds.map((r) => r.tickLower))
+    : Math.max(...bounds.map((r) => r.tickUpper));
+
+  // Widest rung spans the whole bid range, so its span is the ladder's span.
+  const spanTicks = Math.max(...bounds.map((r) => Math.abs(r.tickUpper - r.tickLower)));
+  if (!(spanTicks > 0)) return null;
+
+  const anchorTick = params.askIsToken0
+    ? Math.max(params.currentTick, bidFarEdge)
+    : Math.min(params.currentTick, bidFarEdge);
+
+  // computeSingleSidedRange derives its span from ticksForPriceRatio(1 − w/100), so invert
+  // that to ask for an exact tick count instead of a percentage.
+  const widthPercent = Math.min(
+    99,
+    Math.max(0.1, (1 - Math.pow(1.0001, -spanTicks)) * 100),
+  );
+
+  return { anchorTick, widthPercent, spanTicks };
+}
+
 /** Attempts and backoff for the ask mint. The bid is already closed by this point. */
 export const ASK_MINT_ATTEMPTS = 3;
 const ASK_MINT_BACKOFF_MS = [2_000, 5_000];
@@ -196,13 +254,16 @@ export async function mintAskLadder(params: {
   poolAddress: string;
   depositToken: Address;
   amount: bigint;
-  askWidthPercent: number;
+  /** already-resolved range width, in computeSingleSidedRange's terms */
+  widthPercent: number;
+  /** start the range here instead of spot; clamped toward market at mint time */
+  anchorTick?: number;
   protocol: 'v3' | 'v4';
   dex: DexId;
   poolKey?: V4PoolKey;
   poolId?: `0x${string}`;
 }): Promise<MintResult> {
-  const widthPercent = askUpsideToWidthPercent(params.askWidthPercent);
+  const { widthPercent } = params;
   let last: unknown;
 
   for (let attempt = 0; attempt < ASK_MINT_ATTEMPTS; attempt += 1) {
@@ -217,6 +278,7 @@ export async function mintAskLadder(params: {
         fixedAmountHuman: 0,
         depositAmountRaw: params.amount,
         widthPercent,
+        rangeAnchorTick: params.anchorTick,
         strategy: 'bidask',
         protocol: params.protocol,
         dex: params.dex,
@@ -236,9 +298,61 @@ export async function mintAskLadder(params: {
   throw last instanceof Error ? last : new Error(String(last));
 }
 
+/** How the ask ladder's range is chosen. */
+export type AskWidthMode = 'mirror' | 'fixed';
+
+export type AskRangePlan = {
+  /** resolved width in computeSingleSidedRange's terms */
+  widthPercent: number;
+  /** tick the range starts from, or undefined to start at spot */
+  anchorTick?: number;
+  mode: AskWidthMode;
+  /** true when the anchor sits away from spot (price traded below the bid's floor) */
+  anchoredBelowSpot: boolean;
+  /** upside from the anchor to the ceiling, as a price ratio (1.5 = +50%) */
+  ceilingRatio: number;
+};
+
+/**
+ * Resolve the ask ladder's range, falling back to a literal upside when the bid's ticks
+ * are unusable (an imported position with no recorded range, say).
+ */
+export function resolveAskRange(params: {
+  mode: AskWidthMode;
+  askWidthPercent: number;
+  currentTick: number;
+  bidRungs: { tickLower: number | null; tickUpper: number | null }[];
+  askIsToken0: boolean;
+}): AskRangePlan {
+  if (params.mode === 'mirror') {
+    const derived = deriveAskRange({
+      currentTick: params.currentTick,
+      bidRungs: params.bidRungs,
+      askIsToken0: params.askIsToken0,
+    });
+    if (derived) {
+      return {
+        widthPercent: derived.widthPercent,
+        anchorTick: derived.anchorTick,
+        mode: 'mirror',
+        anchoredBelowSpot: derived.anchorTick !== params.currentTick,
+        ceilingRatio: 1 / (1 - derived.widthPercent / 100),
+      };
+    }
+  }
+  return {
+    widthPercent: askUpsideToWidthPercent(params.askWidthPercent),
+    mode: 'fixed',
+    anchoredBelowSpot: false,
+    ceilingRatio: 1 + params.askWidthPercent / 100,
+  };
+}
+
 export type FlipResult = {
   close: CloseLadderResult;
   mint: MintResult;
+  /** the range the ask ladder was built with */
+  askPlan: AskRangePlan;
   /** base units actually redeployed into the ask ladder */
   baseDeployed: bigint;
   /** quote returned to the wallet because the bid was only partly filled */
@@ -287,7 +401,12 @@ export async function flipLadderToAsk(params: {
   members: OnChainPosition[];
   protocol: 'v3' | 'v4';
   dex: DexId;
-  /** range width % above market for the ask ladder */
+  /**
+   * 'mirror' retraces the bid: same tick span, anchored at the bid's floor (a 50% bid
+   * becomes a 100% ask). 'fixed' uses askWidthPercent as a literal upside from spot.
+   */
+  askWidthMode: AskWidthMode;
+  /** literal upside % above the anchor, used when askWidthMode is 'fixed' */
   askWidthPercent: number;
   poolKey?: V4PoolKey;
   poolId?: `0x${string}`;
@@ -382,6 +501,16 @@ export async function flipLadderToAsk(params: {
       `filled=${(fill.filled * 100).toFixed(1)}%`,
   );
 
+  const askPlan = resolveAskRange({
+    mode: params.askWidthMode,
+    askWidthPercent,
+    currentTick: members[0].currentTick,
+    bidRungs: rungs,
+    // The ask deposits the base, so it runs toward higher ticks exactly when the base is
+    // token0 — the opposite of the bid, which deposited the quote.
+    askIsToken0: fill.baseToken.toLowerCase() === members[0].token0.toLowerCase(),
+  });
+
   let mint: MintResult;
   try {
     mint = await mintAskLadder({
@@ -389,7 +518,8 @@ export async function flipLadderToAsk(params: {
       poolAddress: params.poolAddress,
       depositToken: fill.baseToken,
       amount: baseRecovered,
-      askWidthPercent,
+      widthPercent: askPlan.widthPercent,
+      anchorTick: askPlan.anchorTick,
       protocol,
       dex,
       poolKey: params.poolKey,
@@ -409,6 +539,7 @@ export async function flipLadderToAsk(params: {
   return {
     close,
     mint,
+    askPlan,
     baseDeployed: baseRecovered,
     quoteReturned,
     baseToken: fill.baseToken,
