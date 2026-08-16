@@ -117,6 +117,8 @@ export type MintParamsWithProtocol = MintParams & {
   protocol?: 'v3' | 'v4';
   /** v3 venue — default uniswap; pancakeswap on BSC */
   dex?: DexId;
+  /** exact raw deposit, bypassing size prefs (v4 only; used by the flip) */
+  depositAmountRaw?: bigint;
   poolKey?: import('./v4.js').V4PoolKey;
   poolId?: import('viem').Hex;
 };
@@ -205,6 +207,7 @@ export async function mintSingleSided(params: MintParamsWithProtocol): Promise<M
       widthPercent: params.widthPercent,
       edgeBufferPercent: params.edgeBufferPercent,
       strategy: params.strategy,
+      depositAmountRaw: params.depositAmountRaw,
     });
     return {
       hash: r.hash,

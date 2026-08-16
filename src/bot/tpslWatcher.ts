@@ -10,6 +10,8 @@ import type { Bot } from 'grammy';
 import { config, CHAINS, type SupportedChainId, isSupportedChainId } from '../config.js';
 import {
   DEFAULT_PREFS,
+  listPrefsWithAutoFlipEnabled,
+  listOpenBidLadders,
   listPrefsWithTpSlEnabled,
   listTpSlEnrolledPositions,
   markClosed,
@@ -19,8 +21,10 @@ import {
   type PositionTpSl,
 } from '../db/index.js';
 import { closeLadder, closePosition } from '../chain/close.js';
-import { formatPositionLine, getPosition } from '../chain/positions.js';
+import { formatPositionLine, getPosition, listPositionsFast } from '../chain/positions.js';
 import { computePositionPnl } from '../pnl/compute.js';
+import { computeLadderFill } from '../chain/flip.js';
+import { executeFlipLadder } from './flipService.js';
 import { formatUsd } from '../price/dexscreener.js';
 
 const POLL_MS = 30_000;
@@ -305,10 +309,90 @@ async function executeClose(
   }
 }
 
+/** ladders already flipped or in flight, so a slow flip is not started twice */
+const flipping = new Set<string>();
+
+/**
+ * Auto-flip pass: flip bid ladders that have filled past the user's threshold.
+ *
+ * Runs independently of TP/SL enrollment — auto-flip is a property of the ladder shape,
+ * not of a stop level, and a user may well want one without the other. Off by default.
+ */
+async function autoFlipPass(bot: Bot): Promise<void> {
+  const users = listPrefsWithAutoFlipEnabled();
+  if (!users.length) return;
+
+  // One flip per ladder regardless of how many users have it on; prefs come from the
+  // first user watching that chain.
+  const byChain = new Map<SupportedChainId, (typeof users)[number]['prefs']>();
+  for (const u of users) {
+    if (!byChain.has(u.prefs.chainId)) byChain.set(u.prefs.chainId, u.prefs);
+  }
+
+  for (const [chainId, prefs] of byChain) {
+    const threshold = prefs.autoFlipFillPercent / 100;
+    let open: Awaited<ReturnType<typeof listPositionsFast>>;
+    try {
+      open = await listPositionsFast(chainId);
+    } catch (e) {
+      console.warn('[autoflip] list', e instanceof Error ? e.message : e);
+      continue;
+    }
+
+    for (const ladder of listOpenBidLadders(chainId)) {
+      const key = `${chainId}:${ladder.ladderId}`;
+      if (flipping.has(key) || closing.has(key)) continue;
+
+      const wanted = new Set(ladder.rungs.map((r) => r.tokenId));
+      const members = open.filter((p) => wanted.has(p.tokenId.toString()));
+      if (members.length === 0) continue;
+      if (members.some((m) => m.protocol !== 'v4')) continue;
+
+      const fill = computeLadderFill(
+        chainId,
+        members,
+        members.map((m) => m.tokenId.toString()),
+      );
+      // `>=` on a clamped fraction: a 100% threshold means a fully converted bid, and
+      // dust left in the last rung must not keep it armed forever.
+      if (!fill || fill.baseAcquired <= 0n || fill.filled + 1e-9 < threshold) continue;
+
+      flipping.add(key);
+      console.log(
+        `[autoflip] ${key} filled ${(fill.filled * 100).toFixed(1)}% >= ${prefs.autoFlipFillPercent}% — flipping`,
+      );
+      try {
+        const res = await executeFlipLadder({
+          chainId,
+          tokenId: BigInt(ladder.rungs[0].tokenId),
+          protocol: 'v4',
+          dex: ladder.rungs[0].dex,
+          askWidthPercent: prefs.askWidthPercent,
+          notify: async (t) => notifyAll(bot, `🤖 Auto-flip\n${t}`),
+        });
+        if (!res.ok) await notifyAll(bot, `🤖 Auto-flip skipped\n${res.message}`);
+      } catch (e) {
+        const msg = e instanceof Error ? e.message : String(e);
+        console.error('[autoflip] failed', key, msg);
+        await notifyAll(bot, `❌ Auto-flip failed for ${key}:\n${msg.slice(0, 400)}`);
+      } finally {
+        flipping.delete(key);
+      }
+    }
+  }
+}
+
 async function tick(bot: Bot): Promise<void> {
   if (running) return;
   running = true;
   try {
+    // Auto-flip is independent of TP/SL — run it before the early return below.
+    try {
+      await autoFlipPass(bot);
+    } catch (e) {
+      console.error('[autoflip] pass', e);
+    }
+
     const watchers = listPrefsWithTpSlEnabled();
     if (!watchers.length) {
       // Global off for everyone — clear pending

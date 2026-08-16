@@ -1213,6 +1213,13 @@ export type V4MintParams = {
   edgeBufferPercent?: number;
   /** 'bidask' stacks LADDER_RUNGS positions weighted toward the far edge; default 'spot' */
   strategy?: LiquidityStrategy;
+  /**
+   * Exact deposit in raw units, bypassing balancePercent/fixedAmountHuman.
+   * Used by the flip, which must redeploy precisely the base-token amount the
+   * bid ladder returned — routing that through a float would lose dust on an
+   * 18-decimal balance and leave the last rung unfundable.
+   */
+  depositAmountRaw?: bigint;
 };
 
 export type V4MintResult = {
@@ -1306,13 +1313,22 @@ export async function mintV4SingleSided(params: V4MintParams): Promise<V4MintRes
     chainId,
     balToken.toLowerCase() === wrapped.toLowerCase() ? wrapped : balToken,
   );
-  const depositAmount = resolveDepositAmount(eff.effective, {
-    sizeMode,
-    balancePercent,
-    fixedAmountHuman,
-    decimals: depMetaEarly.decimals,
-    symbol: depMetaEarly.symbol,
-  });
+  const depositAmount = params.depositAmountRaw
+    ? params.depositAmountRaw
+    : resolveDepositAmount(eff.effective, {
+        sizeMode,
+        balancePercent,
+        fixedAmountHuman,
+        decimals: depMetaEarly.decimals,
+        symbol: depMetaEarly.symbol,
+      });
+  if (params.depositAmountRaw && params.depositAmountRaw > eff.effective) {
+    throw new Error(
+      `Requested deposit ${formatUnits(params.depositAmountRaw, depMetaEarly.decimals)} ` +
+        `${depMetaEarly.symbol} exceeds balance ` +
+        `${formatUnits(eff.effective, depMetaEarly.decimals)}`,
+    );
+  }
 
   let wrap: WrapResult | undefined;
   if (depositIsNativeCurrency) {

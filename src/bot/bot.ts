@@ -92,10 +92,19 @@ import {
   groupByLadder,
   listLadderPositions,
   getLadderIdFor,
+  getFlipLineageFor,
+  parseFillPercent,
   type LiquidityStrategy,
 } from '../db/index.js';
 import { LADDER_RUNGS } from '../chain/ladder.js';
-import { computePositionPnl, portfolioSummary, buildPositionHistory } from '../pnl/compute.js';
+import { computeLadderFill, ladderAvgPriceUsd } from '../chain/flip.js';
+import { executeFlipLadder } from './flipService.js';
+import {
+  computeLadderPnl,
+  computePositionPnl,
+  portfolioSummary,
+  buildPositionHistory,
+} from '../pnl/compute.js';
 import { renderPnlCard } from '../pnl/card.js';
 import type { Address } from 'viem';
 
@@ -334,6 +343,52 @@ export function createBot(): Bot {
     await ctx.answerCallbackQuery({
       text: strategy === 'bidask' ? `Bid-Ask · ${LADDER_RUNGS} rungs ✓` : 'Spot ✓',
     });
+    await replySettings(ctx, true);
+  });
+
+  bot.callbackQuery(/^set:askwidth:(\d+(?:\.\d+)?)$/, async (ctx) => {
+    if (!(await requireAuth(ctx))) return;
+    const w = parseWidthPercent(ctx.match![1], NaN);
+    if (!Number.isFinite(w)) {
+      await ctx.answerCallbackQuery({ text: 'Invalid width' });
+      return;
+    }
+    setUserPrefs(ctx.from!.id, { askWidthPercent: w });
+    await ctx.answerCallbackQuery({ text: `Ask width ${w}% ✓` });
+    await replySettings(ctx, true);
+  });
+
+  bot.callbackQuery('set:askwidth:custom', async (ctx) => {
+    if (!(await requireAuth(ctx))) return;
+    const s = getSession(ctx.from!.id);
+    s.step = 'await_settings_ask_width';
+    await ctx.answerCallbackQuery();
+    await ctx.reply(
+      'Send ask-side range width % (1–99), e.g. 40\n' +
+        'This is how far above market the flip ladder sells.',
+    );
+  });
+
+  bot.callbackQuery('set:autoflip:toggle', async (ctx) => {
+    if (!(await requireAuth(ctx))) return;
+    const cur = getUserPrefs(ctx.from!.id);
+    const next = !cur.autoFlip;
+    setUserPrefs(ctx.from!.id, { autoFlip: next });
+    await ctx.answerCallbackQuery({
+      text: next ? `Auto-flip ON at ${cur.autoFlipFillPercent}% filled ✓` : 'Auto-flip OFF ✓',
+    });
+    await replySettings(ctx, true);
+  });
+
+  bot.callbackQuery(/^set:autoflip:(\d+(?:\.\d+)?)$/, async (ctx) => {
+    if (!(await requireAuth(ctx))) return;
+    const pct = parseFillPercent(ctx.match![1], NaN);
+    if (!Number.isFinite(pct)) {
+      await ctx.answerCallbackQuery({ text: 'Invalid %' });
+      return;
+    }
+    setUserPrefs(ctx.from!.id, { autoFlipFillPercent: pct });
+    await ctx.answerCallbackQuery({ text: `Auto-flip at ${pct}% filled ✓` });
     await replySettings(ctx, true);
   });
 
@@ -2406,6 +2461,85 @@ export function createBot(): Bot {
   });
 
   // Close step 2: execute (after confirm)
+  // Flip: close a filled bid ladder and redeploy the bag as an ask ladder above market.
+  bot.callbackQuery(/^flip:(v3|v4):(uni|pcs):(\d+)$/, async (ctx) => {
+    if (!(await requireAuth(ctx))) return;
+    const s = syncSessionFromPrefs(ctx.from!.id);
+    const protocol = ctx.match![1] as 'v3' | 'v4';
+    const dex = parseDexCode(ctx.match![2]);
+    const tokenId = BigInt(ctx.match![3]!);
+    const prefs = getUserPrefs(ctx.from!.id);
+    await ctx.answerCallbackQuery();
+
+    let fillLine = '';
+    try {
+      const ladderId = getLadderIdFor(s.chainId, tokenId.toString());
+      const rungs = ladderId ? listLadderPositions(s.chainId, ladderId, 'open') : [];
+      const open = await listPositionsFast(s.chainId);
+      const wanted = new Set(rungs.map((r) => r.tokenId));
+      const members = open.filter((p) => wanted.has(p.tokenId.toString()));
+      const fill = computeLadderFill(
+        s.chainId,
+        members,
+        members.map((m) => m.tokenId.toString()),
+      );
+      if (fill) {
+        const meta = await getTokenMeta(s.chainId, fill.baseToken);
+        fillLine =
+          `Bid is ${(fill.filled * 100).toFixed(0)}% filled · ` +
+          `${humanToFloat(fill.baseAcquired, fill.baseDecimals).toFixed(4)} ${meta.symbol} bought\n`;
+        if (fill.filled < 0.99) {
+          fillLine +=
+            `The unfilled quote goes back to your wallet — only the bag gets redeployed.\n`;
+        }
+      }
+    } catch {
+      /* preview optional */
+    }
+
+    const kb = new InlineKeyboard()
+      .text('✅ Confirm flip', `flipgo:${protocol}:${dexCode(dex)}:${tokenId}`)
+      .row()
+      .text('❌ Cancel', 'close:cancel');
+    const text =
+      `🔁 Flip bid → ask?\n\n` +
+      fillLine +
+      `New ladder: ${prefs.askWidthPercent}% above market, ${LADDER_RUNGS} rungs, ` +
+      `weighted toward the top — sells thin into the first bounce, heavy into a rip.\n\n` +
+      `Cost basis carries over, so PnL stays continuous instead of resetting to spot.`;
+    try {
+      await ctx.editMessageText(text, { reply_markup: kb });
+    } catch {
+      await ctx.reply(text, { reply_markup: kb });
+    }
+  });
+
+  bot.callbackQuery(/^flipgo:(v3|v4):(uni|pcs):(\d+)$/, async (ctx) => {
+    if (!(await requireAuth(ctx))) return;
+    const s = syncSessionFromPrefs(ctx.from!.id);
+    const protocol = ctx.match![1] as 'v3' | 'v4';
+    const dex = parseDexCode(ctx.match![2]);
+    const tokenId = BigInt(ctx.match![3]!);
+    const prefs = getUserPrefs(ctx.from!.id);
+    await ctx.answerCallbackQuery({ text: 'Flipping…' });
+    try {
+      await ctx.editMessageText(`⏳ Flipping ladder to the ask side…`);
+    } catch {
+      await ctx.reply(`⏳ Flipping ladder to the ask side…`);
+    }
+    const res = await executeFlipLadder({
+      chainId: s.chainId,
+      tokenId,
+      protocol,
+      dex,
+      askWidthPercent: prefs.askWidthPercent,
+      notify: async (t) => {
+        await ctx.reply(t, { link_preview_options: { is_disabled: true } });
+      },
+    });
+    if (!res.ok) await ctx.reply(res.message);
+  });
+
   bot.callbackQuery(/^closego:(v3|v4):(uni|pcs):(\d+)$/, async (ctx) => {
     if (!(await requireAuth(ctx))) return;
     const s = syncSessionFromPrefs(ctx.from!.id);
@@ -3302,6 +3436,21 @@ export function createBot(): Bot {
       s.widthPercent = w;
       s.step = 'idle';
       await ctx.reply(`Range width set to **${w}%**.`, { parse_mode: 'Markdown' });
+      await replySettings(ctx);
+      return;
+    }
+
+    // Custom ask-side width from /settings
+    if (s.step === 'await_settings_ask_width') {
+      const n = Number(text.replace(/%/g, '').replace(',', '.').trim());
+      const w = parseWidthPercent(n, NaN);
+      if (!Number.isFinite(w)) {
+        await ctx.reply('Enter a width between 1 and 99 (e.g. 40 or 12.5).');
+        return;
+      }
+      setUserPrefs(ctx.from!.id, { askWidthPercent: w });
+      s.step = 'idle';
+      await ctx.reply(`Ask-side width set to **${w}%**.`, { parse_mode: 'Markdown' });
       await replySettings(ctx);
       return;
     }
@@ -5027,6 +5176,10 @@ async function replySettings(ctx: Context, edit = false): Promise<void> {
     `Strategy: ${prefs.strategy === 'bidask' ? `Bid-Ask (${LADDER_RUNGS} rungs, v4 only)` : 'Spot (1 position)'}\n` +
     `  Bid-Ask stacks ${LADDER_RUNGS} positions weighted toward the far edge —\n` +
     `  buys slowly near spot, heavily into a deep flush. v3 pools stay Spot.\n` +
+    `Ask width (flip): ${prefs.askWidthPercent}%\n` +
+    `  Range above market for the ask ladder a flip mints — weighted toward the top,\n` +
+    `  so it sells thin into the first bounce and heavy into a rip.\n` +
+    `Auto-flip: ${prefs.autoFlip ? `ON at ${prefs.autoFlipFillPercent}% filled` : 'OFF (tap 🔁 Flip in /list)'}\n` +
     `Size: ${sizeLine}\n` +
     `  (% of balance OR fixed deposit-token amount)\n` +
     `  e.g. 0.1 WETH · ~$X  or  50 USDG/USDT/USDC · ~$50\n` +
@@ -5052,6 +5205,10 @@ async function replySettings(ctx: Context, edit = false): Promise<void> {
     prefs.sizeMode === 'fixed' &&
     !(FIXED_AMOUNT_PRESETS as readonly number[]).includes(prefs.fixedAmountHuman);
   const isCustomMinTvl = !(MIN_TVL_PRESETS as readonly number[]).includes(prefs.minTvlUsd);
+  const isCustomAskWidth = !widthPresets.includes(
+    prefs.askWidthPercent as (typeof widthPresets)[number],
+  );
+  const customAskWidthLabel = isCustomAskWidth ? `Ask ${prefs.askWidthPercent}%` : 'Ask custom';
   const customWidthLabel = isCustomWidth ? `Custom ${prefs.widthPercent}%` : 'Custom width';
   const customPctLabel = isCustomPct ? `Custom ${prefs.balancePercent}%` : 'Custom %';
   const customFixLabel = isCustomFix ? `Custom ${prefs.fixedAmountHuman}` : 'Custom fix';
@@ -5075,6 +5232,19 @@ async function replySettings(ctx: Context, edit = false): Promise<void> {
     // Liquidity shape
     .text(mark(prefs.strategy === 'spot', 'Spot'), 'set:strategy:spot')
     .text(mark(prefs.strategy === 'bidask', 'Bid-Ask'), 'set:strategy:bidask')
+    .row()
+    // Ask side (flip)
+    .text(mark(prefs.askWidthPercent === 20, 'Ask 20%'), 'set:askwidth:20')
+    .text(mark(prefs.askWidthPercent === 30, 'Ask 30%'), 'set:askwidth:30')
+    .text(mark(prefs.askWidthPercent === 50, 'Ask 50%'), 'set:askwidth:50')
+    .text(mark(isCustomAskWidth, customAskWidthLabel), 'set:askwidth:custom')
+    .row()
+    .text(
+      prefs.autoFlip ? `✓ Auto-flip ${prefs.autoFlipFillPercent}%` : 'Auto-flip OFF',
+      'set:autoflip:toggle',
+    )
+    .text(mark(prefs.autoFlipFillPercent === 100, 'at 100%'), 'set:autoflip:100')
+    .text(mark(prefs.autoFlipFillPercent === 80, 'at 80%'), 'set:autoflip:80')
     .row()
     // Amount %
     .text(
@@ -5287,16 +5457,88 @@ async function handleList(ctx: Context, edit = false): Promise<void> {
       }),
     );
     const groups = groupPositions(s.chainId, positions);
-    const chunks = groups.map((g) => {
-      const head = lineByToken.get(g.head.tokenId.toString()) ?? '';
-      if (!g.ladderId) return head;
-      return (
-        `${head}\n` +
-        `   🪜 bid-ask ladder · ${g.members.length} rungs · ` +
-        `total ${formatUsd(g.valueUsd)}` +
-        (g.unclaimedFeesUsd > 0.0001 ? ` · fees ${formatUsd(g.unclaimedFeesUsd)}` : '')
-      );
-    });
+
+    // A ladder's PnL is the sum across its rungs, not rung 0's. Rung 0 spans the whole
+    // range at the shallowest depth, so on a half-filled ladder it reads near-flat while
+    // the near rungs are deeply underwater. Values are already repriced above, so this
+    // runs off the live map rather than refetching.
+    const ladderPnlById = new Map<string, Awaited<ReturnType<typeof computeLadderPnl>>>();
+    await Promise.all(
+      groups
+        .filter((g) => g.ladderId)
+        .map(async (g) => {
+          const ids = g.members.map((m) => m.tokenId.toString());
+          const live = new Map(
+            g.members.map((m) => [
+              m.tokenId.toString(),
+              { valueUsd: m.valueUsd, unclaimedFeesUsd: m.unclaimedFeesUsd },
+            ]),
+          );
+          const f = computeLadderFill(s.chainId, g.members, ids);
+          const quotePriceUsd = f
+            ? ((await getTokenPriceUsd(s.chainId, f.quoteToken)) ?? 0)
+            : 0;
+          ladderPnlById.set(
+            g.ladderId!,
+            await computeLadderPnl(
+              s.chainId,
+              g.ladderId!,
+              ids,
+              live,
+              f
+                ? {
+                    quoteRemaining: humanToFloat(f.quoteRemaining, f.quoteDecimals),
+                    baseAcquired: humanToFloat(f.baseAcquired, f.baseDecimals),
+                    quotePriceUsd,
+                  }
+                : null,
+            ),
+          );
+        }),
+    );
+
+    const chunks = await Promise.all(
+      groups.map(async (g) => {
+        if (!g.ladderId) return lineByToken.get(g.head.tokenId.toString()) ?? '';
+        const lp = ladderPnlById.get(g.ladderId);
+        const head = await formatPositionLine(g.head, {
+          pnlPctOverride: lp?.pnlPct ?? null,
+        });
+        const lineage = getFlipLineageFor(s.chainId, g.head.tokenId.toString());
+        const side = lineage?.side === 'ask' ? '📈 ask' : '📉 bid';
+        const gen = lineage && lineage.generation > 0 ? ` · gen ${lineage.generation + 1}` : '';
+        const fill = computeLadderFill(
+          s.chainId,
+          g.members,
+          g.members.map((m) => m.tokenId.toString()),
+        );
+        const isAsk = lineage?.side === 'ask';
+        const fillStr = fill
+          ? ` · ${(fill.filled * 100).toFixed(0)}% ${isAsk ? 'sold' : 'filled'}`
+          : '';
+        // Entry vs exit are different quantities — see ladderAvgPriceUsd.
+        let entryStr = '';
+        if (fill) {
+          const [depPx, accPx] = await Promise.all([
+            getTokenPriceUsd(s.chainId, fill.quoteToken),
+            getTokenPriceUsd(s.chainId, fill.baseToken),
+          ]);
+          const avg = ladderAvgPriceUsd({
+            fill,
+            side: isAsk ? 'ask' : 'bid',
+            depositPriceUsd: depPx ?? 0,
+            acquiredPriceUsd: accPx ?? 0,
+          });
+          if (avg && avg.usd > 0) entryStr = ` · ${avg.label} ${formatUsd(avg.usd)}`;
+        }
+        return (
+          `${head}\n` +
+          `   🪜 ${side} ladder · ${g.members.length} rungs${gen}${fillStr} · ` +
+          `total ${formatUsd(g.valueUsd)}${entryStr}` +
+          (g.unclaimedFeesUsd > 0.0001 ? ` · fees ${formatUsd(g.unclaimedFeesUsd)}` : '')
+        );
+      }),
+    );
     let live = 0;
     let unclaimed = 0;
     for (const p of positions) {
@@ -5338,6 +5580,22 @@ async function handleList(ctx: Context, edit = false): Promise<void> {
       const tag = g.ladderId ? `🪜${g.members.length}` : `#${p.tokenId}`;
       if (g.hasFees) {
         kb.text(`💰 Claim ${name} ${tag}`, `claim:${ver}:${dCode}:${p.tokenId}`);
+      }
+      // Flip is only meaningful for a v4 bid ladder that has actually bought something.
+      // An ask ladder has nothing left to flip into — it is already the exit.
+      const lineage = g.ladderId ? getFlipLineageFor(s.chainId, p.tokenId.toString()) : null;
+      const fill = g.ladderId
+        ? computeLadderFill(
+            s.chainId,
+            g.members,
+            g.members.map((m) => m.tokenId.toString()),
+          )
+        : null;
+      if (g.ladderId && ver === 'v4' && lineage?.side !== 'ask' && fill && fill.baseAcquired > 0n) {
+        kb.text(
+          `🔁 Flip ${name} (${(fill.filled * 100).toFixed(0)}%)`,
+          `flip:${ver}:${dCode}:${p.tokenId}`,
+        );
       }
       kb.text(`🗑 Close ${name} ${tag} [${venue}]`, `close:${ver}:${dCode}:${p.tokenId}`).row();
     }

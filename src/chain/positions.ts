@@ -868,7 +868,18 @@ function displayName(p: OnChainPosition): string {
  * Compact one-liner:
  * CashDog | Age: 2h | Val: E 0.0096 ($32) | Unclaimed: E 0.0001 ($0.34) | PnL: -12.50% | 🟢 IN | Range: …
  */
-export async function formatPositionLine(p: OnChainPosition): Promise<string> {
+export async function formatPositionLine(
+  p: OnChainPosition,
+  opts?: {
+    /**
+     * PnL % for the logical position this line represents. Pass this for a bid-ask
+     * ladder: the line is rendered from rung 0, but rung 0 is the widest and shallowest
+     * rung, so its own PnL reads near-flat while the filled near rungs sit deep
+     * underwater. The caller sums across rungs and passes the real number.
+     */
+     pnlPctOverride?: number | null;
+  },
+): Promise<string> {
   const venue =
     p.protocol === 'v4'
       ? 'v4'
@@ -916,9 +927,10 @@ export async function formatPositionLine(p: OnChainPosition): Promise<string> {
   const unclStr =
     unclaimedUsd > 0 ? `${unclE} (${formatUsd(unclaimedUsd)})` : unclE;
 
+  const effPnlPct = opts && 'pnlPctOverride' in opts ? opts.pnlPctOverride : pnl.pnlPct;
   const pnlStr =
-    pnl.pnlPct != null
-      ? `${pnl.pnlPct >= 0 ? '+' : ''}${pnl.pnlPct.toFixed(2)}%`
+    effPnlPct != null
+      ? `${effPnlPct >= 0 ? '+' : ''}${effPnlPct.toFixed(2)}%`
       : 'n/a';
   const status = p.inRange ? '🟢 IN' : '🔴 OUT';
 

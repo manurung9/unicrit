@@ -13,6 +13,13 @@ export type { LiquidityStrategy };
 
 export type LedgerKind = 'deposit' | 'withdrawal' | 'fee_claim';
 
+/**
+ * Which side of the market a ladder sits on.
+ * - bid: deposited the quote below market, buying as price falls
+ * - ask: deposited the base above market, selling as price rises
+ */
+export type LadderSide = 'bid' | 'ask';
+
 export type DepositMode = 'auto' | 'wrapped' | 'stable';
 
 /** After close: where to auto-swap recovered tokens */
@@ -39,6 +46,20 @@ export type UserPrefs = {
    *   v4 only; v3/PancakeSwap mints fall back to spot.
    */
   strategy: LiquidityStrategy;
+  /**
+   * Range width % for the ask ladder minted by a flip. The bid side sizes the
+   * drawdown you are willing to buy into; the ask side sizes the rip you want to
+   * sell into, and they are rarely the same number.
+   */
+  askWidthPercent: number;
+  /**
+   * Auto-flip a bid ladder to the ask side once it is filled past
+   * `autoFlipFillPercent`. Off by default — a flip is a real trade, and the
+   * watcher should not open one on its own until the user asks for it.
+   */
+  autoFlip: boolean;
+  /** fill % that arms the auto-flip (default 100 = only a fully filled bid) */
+  autoFlipFillPercent: number;
   balancePercent: number;
   /** percent = use balancePercent; fixed = use fixedAmountHuman of deposit token */
   sizeMode: SizeMode;
@@ -127,6 +148,16 @@ type PositionRow = {
   ladder_id?: string;
   /** 0 = widest rung, ascending toward the far edge */
   rung_index?: number;
+  /**
+   * Flip lineage. A bid ladder that is flipped to the ask side keeps the same
+   * flip_group_id across generations, so PnL can be read as one continued trade
+   * rather than two unrelated ones.
+   */
+  flip_group_id?: string;
+  /** 0 = original mint, 1 = first flip, … */
+  generation?: number;
+  /** which side of the market this ladder sits on */
+  side?: LadderSide;
 };
 
 type LedgerRow = {
@@ -139,6 +170,37 @@ type LedgerRow = {
   amount_human: number | null;
   usd: number;
   tx_hash: string | null;
+  created_at: number;
+  /**
+   * Set on the two legs of a flip: the bid ladder's withdrawal and the ask ladder's
+   * deposit. Both describe the same tokens moving between two of the user's own
+   * positions, so summing them into portfolio totals would double-count the round
+   * trip. Per-position PnL still reads them; portfolio aggregates skip them.
+   */
+  internal?: boolean;
+};
+
+/** Audit trail for one flip: what came out of the bid, what went into the ask. */
+type FlipRow = {
+  chain_id: number;
+  flip_group_id: string;
+  generation: number;
+  from_ladder_id: string;
+  to_ladder_id: string;
+  /** USD actually withdrawn from the bid ladder (principal, fees excluded) */
+  withdrawn_usd: number;
+  /** fees realized on the way out */
+  fees_usd: number;
+  /** cost basis carried into the ask ladder — what the bag actually cost */
+  carried_basis_usd: number;
+  /** base-token units redeployed */
+  base_amount_raw: string;
+  base_token: string;
+  /** quote left behind because the bid was only partly filled */
+  quote_left_raw: string;
+  quote_token: string;
+  /** fill fraction of the bid ladder at flip time, 0–1 */
+  filled: number;
   created_at: number;
 };
 
@@ -154,6 +216,8 @@ type Store = {
    * These are skipped during v4 discovery to avoid re-scanning dead NFTs.
    */
   v4_empty_shells?: Record<string, string[]>;
+  /** flip audit trail; optional so existing stores load unchanged */
+  flips?: FlipRow[];
 };
 
 let store: Store | null = null;
@@ -177,6 +241,9 @@ export const DEFAULT_PREFS: UserPrefs = {
   chainId: 4663,
   widthPercent: 20,
   strategy: 'spot',
+  askWidthPercent: 30,
+  autoFlip: false,
+  autoFlipFillPercent: 100,
   balancePercent: 50,
   sizeMode: 'percent',
   fixedAmountHuman: 0.1,
@@ -216,6 +283,13 @@ export function parseWidthPercent(v: unknown, fallback = 20): number {
   const n = Number(v);
   if (!Number.isFinite(n) || n <= 0 || n >= 100) return fallback;
   // keep one decimal max for custom e.g. 12.5
+  return Math.round(n * 10) / 10;
+}
+
+/** Auto-flip fill trigger, 1–100. 100 = only flip a fully filled bid. */
+export function parseFillPercent(v: unknown, fallback: number): number {
+  const n = Number(v);
+  if (!Number.isFinite(n) || n <= 0 || n > 100) return fallback;
   return Math.round(n * 10) / 10;
 }
 
@@ -281,6 +355,12 @@ export function getUserPrefs(telegramUserId: number): UserPrefs {
     chainId: (isSupportedChainId(Number(p.chainId)) ? (p.chainId as SupportedChainId) : 4663),
     widthPercent: parseWidthPercent(p.widthPercent, 20),
     strategy: p.strategy === 'bidask' ? 'bidask' : 'spot',
+    askWidthPercent: parseWidthPercent(p.askWidthPercent, DEFAULT_PREFS.askWidthPercent),
+    autoFlip: parseBool(p.autoFlip, DEFAULT_PREFS.autoFlip),
+    autoFlipFillPercent: parseFillPercent(
+      p.autoFlipFillPercent,
+      DEFAULT_PREFS.autoFlipFillPercent,
+    ),
     balancePercent:
       typeof p.balancePercent === 'number' && p.balancePercent > 0 && p.balancePercent <= 100
         ? p.balancePercent
@@ -402,6 +482,10 @@ export function recordOpenPosition(row: {
   /** set for bid-ask ladder rungs; all rungs of one mint share it */
   ladderId?: string;
   rungIndex?: number;
+  /** flip lineage — carried across generations of the same trade */
+  flipGroupId?: string;
+  generation?: number;
+  side?: LadderSide;
 }): void {
   const s = load();
   const protocol = row.protocol ?? 'v3';
@@ -429,6 +513,11 @@ export function recordOpenPosition(row: {
       existing.ladder_id = row.ladderId;
       existing.rung_index = row.rungIndex;
     }
+    if (row.flipGroupId) {
+      existing.flip_group_id = row.flipGroupId;
+      existing.generation = row.generation ?? 0;
+      existing.side = row.side ?? existing.side;
+    }
   } else {
     s.positions.push({
       token_id: row.tokenId,
@@ -445,6 +534,15 @@ export function recordOpenPosition(row: {
       protocol,
       dex,
       ...(row.ladderId ? { ladder_id: row.ladderId, rung_index: row.rungIndex } : {}),
+      ...(row.flipGroupId
+        ? {
+            flip_group_id: row.flipGroupId,
+            generation: row.generation ?? 0,
+            side: row.side ?? 'bid',
+          }
+        : row.side
+          ? { side: row.side }
+          : {}),
     });
   }
   persist();
@@ -483,6 +581,8 @@ export function recordLedger(entry: {
   amountHuman?: number;
   usd: number;
   txHash?: string;
+  /** flip leg — excluded from portfolio aggregates so the round trip nets out */
+  internal?: boolean;
 }): void {
   const s = load();
   s.ledger.push({
@@ -496,6 +596,7 @@ export function recordLedger(entry: {
     usd: entry.usd,
     tx_hash: entry.txHash ?? null,
     created_at: Date.now(),
+    ...(entry.internal ? { internal: true } : {}),
   });
   persist();
 }
@@ -624,6 +725,29 @@ export function listTpSlEnrolledPositions(): PositionTpSl[] {
     }));
 }
 
+/** Users who have auto-flip enabled (for the background watcher). */
+export function listPrefsWithAutoFlipEnabled(): { userId: number; prefs: UserPrefs }[] {
+  const s = load();
+  const out: { userId: number; prefs: UserPrefs }[] = [];
+  for (const key of Object.keys(s.prefs ?? {})) {
+    const id = Number(key);
+    if (!Number.isFinite(id)) continue;
+    const prefs = getUserPrefs(id);
+    if (prefs.autoFlip) out.push({ userId: id, prefs });
+  }
+  return out;
+}
+
+/** Open bid-side ladders on a chain, grouped by ladder id. */
+export function listOpenBidLadders(
+  chainId: SupportedChainId,
+): { ladderId: string; rungs: TrackedPosition[] }[] {
+  const groups = groupByLadder(listTrackedPositions(chainId, 'open'));
+  return groups
+    .filter((g) => g.ladderId && g.rungs.length > 0 && g.rungs[0].side !== 'ask')
+    .map((g) => ({ ladderId: g.ladderId!, rungs: g.rungs }));
+}
+
 /** Any user prefs with experimental watcher on (for defaults + notify). */
 export function listPrefsWithTpSlEnabled(): { userId: number; prefs: UserPrefs }[] {
   const s = load();
@@ -658,6 +782,8 @@ export type LedgerEntry = {
   usd: number;
   txHash: string | null;
   createdAt: number;
+  /** true for the withdrawal/deposit pair a flip creates */
+  internal: boolean;
 };
 
 export function getLedgerEntries(
@@ -683,13 +809,24 @@ export function getLedgerEntries(
       usd: l.usd,
       txHash: l.tx_hash,
       createdAt: l.created_at,
+      internal: !!l.internal,
     }));
 }
 
+/**
+ * Portfolio-wide ledger total.
+ *
+ * Flip legs are skipped: a flip books a withdrawal on the bid ladder and a deposit on
+ * the ask ladder for the same tokens, so counting both would show the round trip as
+ * fresh capital in and realized money out. Per-position sums still include them —
+ * only the aggregate has the double-count problem.
+ */
 export function sumAllLedger(chainId: SupportedChainId | null, kind: LedgerKind): number {
   const s = load();
   return s.ledger
-    .filter((l) => l.kind === kind && (chainId == null || l.chain_id === chainId))
+    .filter(
+      (l) => l.kind === kind && !l.internal && (chainId == null || l.chain_id === chainId),
+    )
     .reduce((a, b) => a + (b.usd || 0), 0);
 }
 
@@ -721,6 +858,10 @@ export type TrackedPosition = {
   /** set when this position is one rung of a bid-ask ladder */
   ladderId: string | null;
   rungIndex: number | null;
+  /** flip lineage — same id across every generation of one continued trade */
+  flipGroupId: string | null;
+  generation: number;
+  side: LadderSide;
 };
 
 function mapPositionRow(p: PositionRow): TrackedPosition {
@@ -741,6 +882,9 @@ function mapPositionRow(p: PositionRow): TrackedPosition {
     dex: isDexId(p.dex) ? p.dex : 'uniswap',
     ladderId: p.ladder_id ?? null,
     rungIndex: p.rung_index ?? null,
+    flipGroupId: p.flip_group_id ?? null,
+    generation: p.generation ?? 0,
+    side: p.side === 'ask' ? 'ask' : 'bid',
   };
 }
 
@@ -793,6 +937,131 @@ export function listLadderPositions(
     })
     .map(mapPositionRow)
     .sort((a, b) => (a.rungIndex ?? 0) - (b.rungIndex ?? 0));
+}
+
+export type FlipRecord = {
+  chainId: number;
+  flipGroupId: string;
+  generation: number;
+  fromLadderId: string;
+  toLadderId: string;
+  withdrawnUsd: number;
+  feesUsd: number;
+  carriedBasisUsd: number;
+  baseAmountRaw: string;
+  baseToken: string;
+  quoteLeftRaw: string;
+  quoteToken: string;
+  filled: number;
+  createdAt: number;
+};
+
+/** Persist a flip's snapshot — the audit trail behind the carried cost basis. */
+export function recordFlip(f: Omit<FlipRecord, 'createdAt'>): void {
+  const s = load();
+  if (!s.flips) s.flips = [];
+  s.flips.push({
+    chain_id: f.chainId,
+    flip_group_id: f.flipGroupId,
+    generation: f.generation,
+    from_ladder_id: f.fromLadderId,
+    to_ladder_id: f.toLadderId,
+    withdrawn_usd: f.withdrawnUsd,
+    fees_usd: f.feesUsd,
+    carried_basis_usd: f.carriedBasisUsd,
+    base_amount_raw: f.baseAmountRaw,
+    base_token: f.baseToken,
+    quote_left_raw: f.quoteLeftRaw,
+    quote_token: f.quoteToken,
+    filled: f.filled,
+    created_at: Date.now(),
+  });
+  persist();
+}
+
+/** Flip history for one lineage, oldest first. */
+export function listFlips(
+  chainId: SupportedChainId | null,
+  flipGroupId: string,
+): FlipRecord[] {
+  const s = load();
+  return (s.flips ?? [])
+    .filter(
+      (f) => f.flip_group_id === flipGroupId && (chainId == null || f.chain_id === chainId),
+    )
+    .map((f) => ({
+      chainId: f.chain_id,
+      flipGroupId: f.flip_group_id,
+      generation: f.generation,
+      fromLadderId: f.from_ladder_id,
+      toLadderId: f.to_ladder_id,
+      withdrawnUsd: f.withdrawn_usd,
+      feesUsd: f.fees_usd,
+      carriedBasisUsd: f.carried_basis_usd,
+      baseAmountRaw: f.base_amount_raw,
+      baseToken: f.base_token,
+      quoteLeftRaw: f.quote_left_raw,
+      quoteToken: f.quote_token,
+      filled: f.filled,
+      createdAt: f.created_at,
+    }))
+    .sort((a, b) => a.generation - b.generation);
+}
+
+/**
+ * Stamp a flip lineage onto an existing ladder. Generation-0 ladders are minted
+ * without one — the group id only becomes meaningful at the first flip, and
+ * back-filling it there keeps the original mint path untouched.
+ */
+export function setLadderFlipLineage(
+  chainId: SupportedChainId,
+  ladderId: string,
+  lineage: { flipGroupId: string; generation: number; side: LadderSide },
+): void {
+  const s = load();
+  let touched = false;
+  for (const p of s.positions) {
+    if (p.chain_id !== chainId || p.ladder_id !== ladderId) continue;
+    p.flip_group_id = lineage.flipGroupId;
+    p.generation = lineage.generation;
+    p.side = lineage.side;
+    touched = true;
+  }
+  if (touched) persist();
+}
+
+/** Every position in a flip lineage, oldest generation first. */
+export function listFlipGroupPositions(
+  chainId: SupportedChainId | null,
+  flipGroupId: string,
+  status: 'open' | 'closed' | 'all' = 'all',
+): TrackedPosition[] {
+  const s = load();
+  return s.positions
+    .filter((p) => {
+      if (p.flip_group_id !== flipGroupId) return false;
+      if (chainId != null && p.chain_id !== chainId) return false;
+      if (status !== 'all' && p.status !== status) return false;
+      return true;
+    })
+    .map(mapPositionRow)
+    .sort(
+      (a, b) => a.generation - b.generation || (a.rungIndex ?? 0) - (b.rungIndex ?? 0),
+    );
+}
+
+/** The flip lineage a position belongs to, if any. */
+export function getFlipLineageFor(
+  chainId: SupportedChainId | null,
+  tokenId: string,
+): { flipGroupId: string; generation: number; side: LadderSide } | null {
+  const row = findPositionRow(chainId, tokenId);
+  if (!row?.flip_group_id) return null;
+  return {
+    flipGroupId: row.flip_group_id,
+    generation: row.generation ?? 0,
+    side: row.side === 'ask' ? 'ask' : 'bid',
+  };
 }
 
 /** The ladder a position belongs to, if any. */

@@ -26,17 +26,27 @@ export type PositionPnl = {
 /**
  * Reprice deposit rows using amount_human * live token price when available.
  * Fixes historical bad USD (e.g. WETH priced as meme via DexScreener quote bug).
+ *
+ * Two exceptions:
+ * - `internal` rows are a flip's carried cost basis, deliberately booked at what the bag
+ *   cost rather than what it is worth now. Repricing them at the live meme price would
+ *   throw that basis away and reset the trade's entry to spot, which is the whole thing
+ *   the flip accounting exists to prevent. Their stored USD is authoritative.
+ * - `skipInternal` drops them entirely, for portfolio aggregates where the matching
+ *   internal withdrawal on the previous generation is also excluded.
  */
 async function repriceDepositsUsd(
   chainId: SupportedChainId,
   tokenId?: string,
+  skipInternal = false,
 ): Promise<number> {
-  const entries = getLedgerEntries(chainId, tokenId, 'deposit');
+  const all = getLedgerEntries(chainId, tokenId, 'deposit');
+  const entries = skipInternal ? all.filter((e) => !e.internal) : all;
   if (entries.length === 0) return 0;
 
   // Unique tokens → one price fetch each (parallel), then sum
   const needPrice = entries.filter(
-    (e) => e.tokenAddress && e.amountHuman != null && e.amountHuman > 0,
+    (e) => !e.internal && e.tokenAddress && e.amountHuman != null && e.amountHuman > 0,
   );
   const uniq = [
     ...new Set(needPrice.map((e) => (e.tokenAddress as string).toLowerCase())),
@@ -51,7 +61,7 @@ async function repriceDepositsUsd(
 
   let total = 0;
   for (const e of entries) {
-    if (e.tokenAddress && e.amountHuman != null && e.amountHuman > 0) {
+    if (!e.internal && e.tokenAddress && e.amountHuman != null && e.amountHuman > 0) {
       const px = priceBy.get(e.tokenAddress.toLowerCase());
       if (px != null && px > 0) {
         total += e.amountHuman * px;
@@ -64,10 +74,10 @@ async function repriceDepositsUsd(
 }
 
 async function repriceAllDepositsUsd(chainId: SupportedChainId | null): Promise<number> {
-  if (chainId != null) return repriceDepositsUsd(chainId);
+  if (chainId != null) return repriceDepositsUsd(chainId, undefined, true);
   let total = 0;
   for (const id of SUPPORTED_CHAIN_IDS) {
-    total += await repriceDepositsUsd(id);
+    total += await repriceDepositsUsd(id, undefined, true);
   }
   return total;
 }
@@ -333,7 +343,12 @@ export async function buildPositionHistory(params: {
 
     // 🟢 #id name | 4m | $dep → +$pnl (+x%)   — skip duration segment if none
     const mid = dur ? ` | ${dur} | ` : ` | `;
-    const tag = g.ladderId ? `🪜×${g.rungs.length}` : `#${pos.tokenId}`;
+    // Ladders show their side and generation: a flipped trade produces two rows for one
+    // continued position, and "🪜×5 ask g2" is what tells them apart.
+    const gen = pos.generation > 0 ? ` g${pos.generation + 1}` : '';
+    const tag = g.ladderId
+      ? `🪜×${g.rungs.length} ${pos.side === 'ask' ? '📈ask' : '📉bid'}${gen}`
+      : `#${pos.tokenId}`;
     lines.push(`${emoji} ${tag} ${name}${mid}${depStr} → ${pnlStr}${pct}`);
   }
 
