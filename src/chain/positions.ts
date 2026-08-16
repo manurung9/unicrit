@@ -878,6 +878,15 @@ export async function formatPositionLine(
      * underwater. The caller sums across rungs and passes the real number.
      */
      pnlPctOverride?: number | null;
+    /**
+     * Value and unclaimed fees for the logical position, summed across a ladder's rungs.
+     *
+     * Same reason as pnlPctOverride: the line is rendered from rung 0, which holds only
+     * its own slice of the deposit — about 40% of it — so an unoverridden ladder reports
+     * well under half its real size on the one number the user scans for.
+     */
+    valueUsdOverride?: number;
+    unclaimedUsdOverride?: number;
   },
 ): Promise<string> {
   const venue =
@@ -917,9 +926,19 @@ export async function formatPositionLine(
     unclNative += (humanToFloat(p.tokensOwed1, p.decimals1) * (px1 as number)) / nPx;
   }
 
-  const valueUsd =
-    nPx > 0 && valNative > 0 ? valNative * nPx : p.valueUsd;
-  const unclaimedUsd = nPx > 0 ? unclNative * nPx : p.unclaimedFeesUsd;
+  let valueUsd = nPx > 0 && valNative > 0 ? valNative * nPx : p.valueUsd;
+  let unclaimedUsd = nPx > 0 ? unclNative * nPx : p.unclaimedFeesUsd;
+
+  // Group totals arrive already repriced, so convert back to native for display rather
+  // than re-deriving from amounts this position does not hold.
+  if (opts?.valueUsdOverride != null) {
+    valueUsd = opts.valueUsdOverride;
+    valNative = nPx > 0 ? valueUsd / nPx : valNative;
+  }
+  if (opts?.unclaimedUsdOverride != null) {
+    unclaimedUsd = opts.unclaimedUsdOverride;
+    unclNative = nPx > 0 ? unclaimedUsd / nPx : unclNative;
+  }
 
   const valE = formatEthVal(valNative, p.chainId);
   const unclE = formatEthVal(unclNative, p.chainId);
@@ -954,8 +973,10 @@ export async function formatPositionLine(
     p.dex ?? 'uniswap',
   );
 
-  p.valueUsd = valueUsd;
-  p.unclaimedFeesUsd = unclaimedUsd;
+  // Only write back this position's own repriced figures; an override describes the whole
+  // ladder and would corrupt any later per-rung sum.
+  if (opts?.valueUsdOverride == null) p.valueUsd = valueUsd;
+  if (opts?.unclaimedUsdOverride == null) p.unclaimedFeesUsd = unclaimedUsd;
 
   return (
     `${name} | Age: ${age} | Val: ${valStr} | Unclaimed: ${unclStr} | PnL: ${pnlStr} | ${status} | Range: ${range}\n` +

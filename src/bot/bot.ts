@@ -5615,8 +5615,11 @@ async function handleList(ctx: Context, edit = false): Promise<void> {
       groups.map(async (g) => {
         if (!g.ladderId) return lineByToken.get(g.head.tokenId.toString()) ?? '';
         const lp = ladderPnlById.get(g.ladderId);
+        // Every number on the head line describes the whole ladder, not rung 0.
         const head = await formatPositionLine(g.head, {
           pnlPctOverride: lp?.pnlPct ?? null,
+          valueUsdOverride: g.valueUsd,
+          unclaimedUsdOverride: g.unclaimedFeesUsd,
         });
         const lineage = getFlipLineageFor(s.chainId, g.head.tokenId.toString());
         const side = lineage?.side === 'ask' ? '📈 ask' : '📉 bid';
@@ -5645,11 +5648,11 @@ async function handleList(ctx: Context, edit = false): Promise<void> {
           });
           if (avg && avg.usd > 0) entryStr = ` · ${avg.label} ${formatUsd(avg.usd)}`;
         }
+        // Value and fees are on the head line now, so the sub-line carries only what is
+        // specific to the ladder: shape, fill, and the price it has traded at.
         return (
           `${head}\n` +
-          `   🪜 ${side} ladder · ${g.members.length} rungs${gen}${fillStr} · ` +
-          `total ${formatUsd(g.valueUsd)}${entryStr}` +
-          (g.unclaimedFeesUsd > 0.0001 ? ` · fees ${formatUsd(g.unclaimedFeesUsd)}` : '')
+          `   🪜 ${side} ladder · ${g.members.length} rungs${gen}${fillStr}${entryStr}`
         );
       }),
     );
