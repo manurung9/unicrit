@@ -7,6 +7,9 @@ import {
   isSupportedChainId,
   type SupportedChainId,
 } from '../config.js';
+import type { LiquidityStrategy } from '../chain/ladder.js';
+
+export type { LiquidityStrategy };
 
 export type LedgerKind = 'deposit' | 'withdrawal' | 'fee_claim';
 
@@ -29,6 +32,13 @@ export type UserPrefs = {
   chainId: SupportedChainId;
   /** Range width % (1–99). Presets 20/30/50 or custom. */
   widthPercent: number;
+  /**
+   * Liquidity shape for new mints:
+   * - spot: one uniform position (Uniswap's only native shape)
+   * - bidask: 5 stacked positions weighted toward the far edge, mirroring Meteora DLMM.
+   *   v4 only; v3/PancakeSwap mints fall back to spot.
+   */
+  strategy: LiquidityStrategy;
   balancePercent: number;
   /** percent = use balancePercent; fixed = use fixedAmountHuman of deposit token */
   sizeMode: SizeMode;
@@ -110,6 +120,13 @@ type PositionRow = {
   /** Override defaults; null = use prefs */
   tp_percent?: number | null;
   sl_percent?: number | null;
+  /**
+   * Bid-ask ladder grouping. All rungs minted together share one id and must be
+   * closed together — closing a single rung destroys the shape.
+   */
+  ladder_id?: string;
+  /** 0 = widest rung, ascending toward the far edge */
+  rung_index?: number;
 };
 
 type LedgerRow = {
@@ -159,6 +176,7 @@ function load(): Store {
 export const DEFAULT_PREFS: UserPrefs = {
   chainId: 4663,
   widthPercent: 20,
+  strategy: 'spot',
   balancePercent: 50,
   sizeMode: 'percent',
   fixedAmountHuman: 0.1,
@@ -262,6 +280,7 @@ export function getUserPrefs(telegramUserId: number): UserPrefs {
   return {
     chainId: (isSupportedChainId(Number(p.chainId)) ? (p.chainId as SupportedChainId) : 4663),
     widthPercent: parseWidthPercent(p.widthPercent, 20),
+    strategy: p.strategy === 'bidask' ? 'bidask' : 'spot',
     balancePercent:
       typeof p.balancePercent === 'number' && p.balancePercent > 0 && p.balancePercent <= 100
         ? p.balancePercent
@@ -380,6 +399,9 @@ export function recordOpenPosition(row: {
   tickUpper: number;
   protocol?: 'v3' | 'v4';
   dex?: DexId;
+  /** set for bid-ask ladder rungs; all rungs of one mint share it */
+  ladderId?: string;
+  rungIndex?: number;
 }): void {
   const s = load();
   const protocol = row.protocol ?? 'v3';
@@ -403,6 +425,10 @@ export function recordOpenPosition(row: {
     existing.tick_upper = row.tickUpper;
     existing.protocol = protocol;
     existing.dex = dex;
+    if (row.ladderId) {
+      existing.ladder_id = row.ladderId;
+      existing.rung_index = row.rungIndex;
+    }
   } else {
     s.positions.push({
       token_id: row.tokenId,
@@ -418,6 +444,7 @@ export function recordOpenPosition(row: {
       closed_at: null,
       protocol,
       dex,
+      ...(row.ladderId ? { ladder_id: row.ladderId, rung_index: row.rungIndex } : {}),
     });
   }
   persist();
@@ -494,6 +521,8 @@ export type PositionTpSl = {
   tpSlEnabled: boolean;
   tpPercent: number | null;
   slPercent: number | null;
+  /** set when this position is one rung of a bid-ask ladder */
+  ladderId: string | null;
 };
 
 function findPositionRow(
@@ -517,18 +546,29 @@ export function setPositionTpSl(
 ): PositionTpSl | null {
   const row = findPositionRow(chainId, tokenId);
   if (!row) return null;
-  row.tp_sl_enabled = opts.enabled;
-  if (opts.tpPercent !== undefined) {
-    row.tp_percent =
-      opts.tpPercent == null ? null : parseTpSlPercent(opts.tpPercent, DEFAULT_PREFS.tpPercent);
-  }
-  if (opts.slPercent !== undefined) {
-    row.sl_percent =
-      opts.slPercent == null ? null : parseTpSlPercent(opts.slPercent, DEFAULT_PREFS.slPercent);
-  }
-  if (!opts.enabled) {
-    row.tp_percent = row.tp_percent ?? null;
-    row.sl_percent = row.sl_percent ?? null;
+
+  // A ladder is one position as far as the user is concerned — enrolling or unenrolling
+  // any rung applies to all of them, so TP/SL can never dismantle the shape by closing
+  // one leg. Returns the addressed rung.
+  const s = load();
+  const targets = row.ladder_id
+    ? s.positions.filter((p) => p.ladder_id === row.ladder_id && p.chain_id === row.chain_id)
+    : [row];
+
+  for (const t of targets) {
+    t.tp_sl_enabled = opts.enabled;
+    if (opts.tpPercent !== undefined) {
+      t.tp_percent =
+        opts.tpPercent == null ? null : parseTpSlPercent(opts.tpPercent, DEFAULT_PREFS.tpPercent);
+    }
+    if (opts.slPercent !== undefined) {
+      t.sl_percent =
+        opts.slPercent == null ? null : parseTpSlPercent(opts.slPercent, DEFAULT_PREFS.slPercent);
+    }
+    if (!opts.enabled) {
+      t.tp_percent = t.tp_percent ?? null;
+      t.sl_percent = t.sl_percent ?? null;
+    }
   }
   persist();
   return {
@@ -541,6 +581,7 @@ export function setPositionTpSl(
     tpSlEnabled: !!row.tp_sl_enabled,
     tpPercent: row.tp_percent ?? null,
     slPercent: row.sl_percent ?? null,
+    ladderId: row.ladder_id ?? null,
   };
 }
 
@@ -560,6 +601,7 @@ export function getPositionTpSl(
     tpSlEnabled: !!row.tp_sl_enabled,
     tpPercent: row.tp_percent ?? null,
     slPercent: row.sl_percent ?? null,
+    ladderId: row.ladder_id ?? null,
   };
 }
 
@@ -578,6 +620,7 @@ export function listTpSlEnrolledPositions(): PositionTpSl[] {
       tpSlEnabled: true,
       tpPercent: p.tp_percent ?? null,
       slPercent: p.sl_percent ?? null,
+      ladderId: p.ladder_id ?? null,
     }));
 }
 
@@ -675,6 +718,9 @@ export type TrackedPosition = {
   label: string | null;
   protocol: 'v3' | 'v4';
   dex: DexId;
+  /** set when this position is one rung of a bid-ask ladder */
+  ladderId: string | null;
+  rungIndex: number | null;
 };
 
 function mapPositionRow(p: PositionRow): TrackedPosition {
@@ -693,7 +739,68 @@ function mapPositionRow(p: PositionRow): TrackedPosition {
     label: p.label ?? null,
     protocol: (p.protocol === 'v4' ? 'v4' : 'v3') as 'v3' | 'v4',
     dex: isDexId(p.dex) ? p.dex : 'uniswap',
+    ladderId: p.ladder_id ?? null,
+    rungIndex: p.rung_index ?? null,
   };
+}
+
+/**
+ * Collapse a position list into logical units: each bid-ask ladder becomes one entry
+ * holding all its rungs, standalone positions become single-element entries.
+ * Rungs are ordered widest-first so `rungs[0]` is the representative position.
+ */
+export function groupByLadder(positions: TrackedPosition[]): {
+  key: string;
+  ladderId: string | null;
+  rungs: TrackedPosition[];
+}[] {
+  const out: { key: string; ladderId: string | null; rungs: TrackedPosition[] }[] = [];
+  const byLadder = new Map<string, { key: string; ladderId: string | null; rungs: TrackedPosition[] }>();
+  for (const p of positions) {
+    if (!p.ladderId) {
+      out.push({ key: `${p.chainId}:${p.tokenId}`, ladderId: null, rungs: [p] });
+      continue;
+    }
+    const key = `${p.chainId}:${p.ladderId}`;
+    const found = byLadder.get(key);
+    if (found) {
+      found.rungs.push(p);
+    } else {
+      const entry = { key, ladderId: p.ladderId, rungs: [p] };
+      byLadder.set(key, entry);
+      out.push(entry);
+    }
+  }
+  for (const e of byLadder.values()) {
+    e.rungs.sort((a, b) => (a.rungIndex ?? 0) - (b.rungIndex ?? 0));
+  }
+  return out;
+}
+
+/** All rungs of a ladder, widest first. */
+export function listLadderPositions(
+  chainId: SupportedChainId | null,
+  ladderId: string,
+  status: 'open' | 'closed' | 'all' = 'all',
+): TrackedPosition[] {
+  const s = load();
+  return s.positions
+    .filter((p) => {
+      if (p.ladder_id !== ladderId) return false;
+      if (chainId != null && p.chain_id !== chainId) return false;
+      if (status !== 'all' && p.status !== status) return false;
+      return true;
+    })
+    .map(mapPositionRow)
+    .sort((a, b) => (a.rungIndex ?? 0) - (b.rungIndex ?? 0));
+}
+
+/** The ladder a position belongs to, if any. */
+export function getLadderIdFor(
+  chainId: SupportedChainId | null,
+  tokenId: string,
+): string | null {
+  return findPositionRow(chainId, tokenId)?.ladder_id ?? null;
 }
 
 /** Positions tracked in the local ledger DB (open + closed). */

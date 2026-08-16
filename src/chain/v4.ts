@@ -57,6 +57,12 @@ import {
 } from './wrap.js';
 import { assertOutOfRange, computeSingleSidedRange } from './ticks.js';
 import {
+  computeLadder,
+  LADDER_RUNGS,
+  type LadderRung,
+  type LiquidityStrategy,
+} from './ladder.js';
+import {
   describeSingleSidedSide,
   evaluatePriceMismatch,
   formatAge,
@@ -1017,82 +1023,92 @@ const Actions = {
   SWEEP: 0x14,
 } as const;
 
-function encodeMintUnlockData(params: {
-  poolKey: V4PoolKey;
+/** One position to mint inside a (possibly batched) modifyLiquidities call. */
+export type V4MintLeg = {
   tickLower: number;
   tickUpper: number;
   liquidity: bigint;
   amount0Max: bigint;
   amount1Max: bigint;
+};
+
+/**
+ * Encode N MINT_POSITION actions followed by a single SETTLE_PAIR (+ SWEEP for native).
+ *
+ * All legs share one poolKey, so the trailing settle covers the deltas accumulated by every
+ * mint — that is what lets a 5-rung bid-ask ladder go out as one transaction.
+ */
+function encodeMintUnlockDataMulti(params: {
+  poolKey: V4PoolKey;
+  legs: V4MintLeg[];
   recipient: Address;
   hookData?: Hex;
   useNative?: boolean;
 }): Hex {
   const hookData = params.hookData ?? '0x';
-  const actions = params.useNative
-    ? encodePacked(
-        ['uint8', 'uint8', 'uint8'],
-        [Actions.MINT_POSITION, Actions.SETTLE_PAIR, Actions.SWEEP],
-      )
-    : encodePacked(['uint8', 'uint8'], [Actions.MINT_POSITION, Actions.SETTLE_PAIR]);
+  if (params.legs.length === 0) throw new Error('encodeMintUnlockDataMulti: no legs');
 
-  const mintParam = encodeAbiParameters(
-    [
-      {
-        type: 'tuple',
-        components: [
-          { name: 'currency0', type: 'address' },
-          { name: 'currency1', type: 'address' },
-          { name: 'fee', type: 'uint24' },
-          { name: 'tickSpacing', type: 'int24' },
-          { name: 'hooks', type: 'address' },
-        ],
-      },
-      { type: 'int24' },
-      { type: 'int24' },
-      { type: 'uint256' },
-      { type: 'uint128' },
-      { type: 'uint128' },
-      { type: 'address' },
-      { type: 'bytes' },
-    ],
-    [
-      {
-        currency0: params.poolKey.currency0,
-        currency1: params.poolKey.currency1,
-        fee: params.poolKey.fee,
-        tickSpacing: params.poolKey.tickSpacing,
-        hooks: params.poolKey.hooks,
-      },
-      params.tickLower,
-      params.tickUpper,
-      params.liquidity,
-      params.amount0Max,
-      params.amount1Max,
-      params.recipient,
-      hookData,
-    ],
+  const opcodes: number[] = [
+    ...params.legs.map(() => Actions.MINT_POSITION),
+    Actions.SETTLE_PAIR,
+    ...(params.useNative ? [Actions.SWEEP] : []),
+  ];
+  const actions = `0x${opcodes.map((o) => o.toString(16).padStart(2, '0')).join('')}` as Hex;
+
+  const paramList: Hex[] = params.legs.map((leg) =>
+    encodeAbiParameters(
+      [
+        {
+          type: 'tuple',
+          components: [
+            { name: 'currency0', type: 'address' },
+            { name: 'currency1', type: 'address' },
+            { name: 'fee', type: 'uint24' },
+            { name: 'tickSpacing', type: 'int24' },
+            { name: 'hooks', type: 'address' },
+          ],
+        },
+        { type: 'int24' },
+        { type: 'int24' },
+        { type: 'uint256' },
+        { type: 'uint128' },
+        { type: 'uint128' },
+        { type: 'address' },
+        { type: 'bytes' },
+      ],
+      [
+        {
+          currency0: params.poolKey.currency0,
+          currency1: params.poolKey.currency1,
+          fee: params.poolKey.fee,
+          tickSpacing: params.poolKey.tickSpacing,
+          hooks: params.poolKey.hooks,
+        },
+        leg.tickLower,
+        leg.tickUpper,
+        leg.liquidity,
+        leg.amount0Max,
+        leg.amount1Max,
+        params.recipient,
+        hookData,
+      ],
+    ),
   );
 
-  const settleParam = encodeAbiParameters(
-    [{ type: 'address' }, { type: 'address' }],
-    [params.poolKey.currency0, params.poolKey.currency1],
+  paramList.push(
+    encodeAbiParameters(
+      [{ type: 'address' }, { type: 'address' }],
+      [params.poolKey.currency0, params.poolKey.currency1],
+    ),
   );
 
-  const paramList: Hex[] = [mintParam, settleParam];
   if (params.useNative) {
     paramList.push(
-      encodeAbiParameters(
-        [{ type: 'address' }, { type: 'address' }],
-        [ZERO, params.recipient],
-      ),
+      encodeAbiParameters([{ type: 'address' }, { type: 'address' }], [ZERO, params.recipient]),
     );
   }
 
-  return encodeAbiParameters(
-    [{ type: 'bytes' }, { type: 'bytes[]' }],
-    [actions, paramList],
-  );
+  return encodeAbiParameters([{ type: 'bytes' }, { type: 'bytes[]' }], [actions, paramList]);
 }
 
 function encodeBurnUnlockData(params: {
@@ -1195,14 +1211,23 @@ export type V4MintParams = {
   fixedAmountHuman?: number;
   widthPercent: number;
   edgeBufferPercent?: number;
+  /** 'bidask' stacks LADDER_RUNGS positions weighted toward the far edge; default 'spot' */
+  strategy?: LiquidityStrategy;
 };
 
 export type V4MintResult = {
   protocol: 'v4';
   hash: Hash;
+  /** first rung; equals tokenIds[0] */
   tokenId: bigint;
+  /** every position minted — length 1 for 'spot', LADDER_RUNGS for 'bidask' */
+  tokenIds: bigint[];
+  /** per-rung ranges and amounts, aligned with tokenIds */
+  legs: { tokenId: bigint; tickLower: number; tickUpper: number; amount: bigint }[];
+  strategy: LiquidityStrategy;
   amount0: bigint;
   amount1: bigint;
+  /** full span across all rungs */
   tickLower: number;
   tickUpper: number;
   currentTick: number;
@@ -1315,25 +1340,55 @@ export async function mintV4SingleSided(params: V4MintParams): Promise<V4MintRes
 
   pool = await loadV4Pool(chainId, poolKey);
 
-  const { tickLower, tickUpper, edgeBufferTicks, side } = computeSingleSidedRange({
-    currentTick: pool.tick,
-    tickSpacing: pool.tickSpacing,
-    widthPercent,
-    depositIsToken0: isToken0,
-    edgeBufferPercent,
-  });
+  const strategy: LiquidityStrategy = params.strategy ?? 'spot';
+
+  // One position for 'spot'; LADDER_RUNGS stacked positions sharing a far edge for 'bidask'.
+  const buildRungs = (currentTick: number): LadderRung[] => {
+    if (strategy === 'bidask') {
+      return computeLadder({
+        currentTick,
+        tickSpacing: pool.tickSpacing,
+        widthPercent,
+        depositIsToken0: isToken0,
+        depositAmount,
+        edgeBufferPercent,
+      });
+    }
+    const r = computeSingleSidedRange({
+      currentTick,
+      tickSpacing: pool.tickSpacing,
+      widthPercent,
+      depositIsToken0: isToken0,
+      edgeBufferPercent,
+    });
+    return [
+      {
+        index: 0,
+        tickLower: r.tickLower,
+        tickUpper: r.tickUpper,
+        amount: depositAmount,
+        nearRatio: 1,
+        farRatio: 1 - widthPercent / 100,
+      },
+    ];
+  };
+
+  let rungs = buildRungs(pool.tick);
 
   console.log(
-    `[v4 mint] tick=${pool.tick} spacing=${pool.tickSpacing} edgeBuf=${edgeBufferTicks} ` +
-      `range=[${tickLower},${tickUpper}] side=${side} deposit=${isToken0 ? 'token0' : 'token1'} amt=${depositAmount}`,
+    `[v4 mint] tick=${pool.tick} spacing=${pool.tickSpacing} strategy=${strategy} ` +
+      `rungs=${rungs.map((r) => `[${r.tickLower},${r.tickUpper}]:${r.amount}`).join(' ')} ` +
+      `deposit=${isToken0 ? 'token0' : 'token1'} amt=${depositAmount}`,
   );
 
-  assertOutOfRange({
-    currentTick: pool.tick,
-    tickLower,
-    tickUpper,
-    depositIsToken0: isToken0,
-  });
+  for (const r of rungs) {
+    assertOutOfRange({
+      currentTick: pool.tick,
+      tickLower: r.tickLower,
+      tickUpper: r.tickUpper,
+      depositIsToken0: isToken0,
+    });
+  }
 
   // Build SDK currencies (native = Ether so poolKey order matches address-zero)
   const c0 =
@@ -1345,42 +1400,46 @@ export async function mintV4SingleSided(params: V4MintParams): Promise<V4MintRes
       ? Ether.onChain(chainId)
       : new Token(chainId, poolKey.currency1, pool.token1.decimals, pool.token1.symbol);
 
-  const v4Pool = new V4Pool(
-    c0,
-    c1,
-    pool.fee,
-    pool.tickSpacing,
-    poolKey.hooks,
-    pool.sqrtPriceX96.toString(),
-    pool.liquidity.toString(),
-    pool.tick,
-  );
+  const makeV4Pool = () =>
+    new V4Pool(
+      c0,
+      c1,
+      pool.fee,
+      pool.tickSpacing,
+      poolKey.hooks,
+      pool.sqrtPriceX96.toString(),
+      pool.liquidity.toString(),
+      pool.tick,
+    );
 
-  const amount0Desired = isToken0 ? depositAmount : 0n;
-  const amount1Desired = isToken1 ? depositAmount : 0n;
-
-  const position = V4Position.fromAmounts({
-    pool: v4Pool,
-    tickLower,
-    tickUpper,
-    amount0: amount0Desired.toString(),
-    amount1: amount1Desired.toString(),
-    useFullPrecision: true,
-  });
-
-  const liquidity = BigInt(position.liquidity.toString());
-  if (liquidity === 0n) {
-    throw new Error('Computed liquidity is 0 — check range / amount');
-  }
-
-  // Max amounts: deposit + small buffer (single-sided other side 0)
-  const amount0Max = isToken0 ? depositAmount : 0n;
-  const amount1Max = isToken1 ? depositAmount : 0n;
-  // uint128 max check
   const U128_MAX = (1n << 128n) - 1n;
-  if (amount0Max > U128_MAX || amount1Max > U128_MAX) {
-    throw new Error('Amount exceeds uint128');
-  }
+
+  /** Per-rung liquidity from that rung's slice of the deposit (other side always 0). */
+  const toLegs = (rs: LadderRung[]): V4MintLeg[] => {
+    const v4Pool = makeV4Pool();
+    return rs.map((r) => {
+      if (r.amount > U128_MAX) throw new Error('Amount exceeds uint128');
+      const position = V4Position.fromAmounts({
+        pool: v4Pool,
+        tickLower: r.tickLower,
+        tickUpper: r.tickUpper,
+        amount0: (isToken0 ? r.amount : 0n).toString(),
+        amount1: (isToken1 ? r.amount : 0n).toString(),
+        useFullPrecision: true,
+      });
+      const liquidity = BigInt(position.liquidity.toString());
+      if (liquidity === 0n) {
+        throw new Error(`Computed liquidity is 0 for rung ${r.index} — check range / amount`);
+      }
+      return {
+        tickLower: r.tickLower,
+        tickUpper: r.tickUpper,
+        liquidity,
+        amount0Max: isToken0 ? r.amount : 0n,
+        amount1Max: isToken1 ? r.amount : 0n,
+      };
+    });
+  };
 
   // Approvals
   if (!depositIsNativeCurrency) {
@@ -1389,62 +1448,31 @@ export async function mintV4SingleSided(params: V4MintParams): Promise<V4MintRes
     // Still may need wrap nothing; native sent as msg.value
   }
 
-  // Refresh tick
+  // Refresh tick — if price drifted into any rung, rebuild the whole set from the new tick
   pool = await loadV4Pool(chainId, poolKey);
-  let finalLower = tickLower;
-  let finalUpper = tickUpper;
   try {
-    assertOutOfRange({
-      currentTick: pool.tick,
-      tickLower: finalLower,
-      tickUpper: finalUpper,
-      depositIsToken0: isToken0,
-    });
+    for (const r of rungs) {
+      assertOutOfRange({
+        currentTick: pool.tick,
+        tickLower: r.tickLower,
+        tickUpper: r.tickUpper,
+        depositIsToken0: isToken0,
+      });
+    }
   } catch {
-    const rebuilt = computeSingleSidedRange({
-      currentTick: pool.tick,
-      tickSpacing: pool.tickSpacing,
-      widthPercent,
-      depositIsToken0: isToken0,
-      edgeBufferPercent,
-    });
-    finalLower = rebuilt.tickLower;
-    finalUpper = rebuilt.tickUpper;
+    rungs = buildRungs(pool.tick);
   }
 
-  // Rebuild liquidity if ticks changed
-  let finalLiquidity = liquidity;
-  if (finalLower !== tickLower || finalUpper !== tickUpper) {
-    const pos2 = V4Position.fromAmounts({
-      pool: new V4Pool(
-        c0,
-        c1,
-        pool.fee,
-        pool.tickSpacing,
-        poolKey.hooks,
-        pool.sqrtPriceX96.toString(),
-        pool.liquidity.toString(),
-        pool.tick,
-      ),
-      tickLower: finalLower,
-      tickUpper: finalUpper,
-      amount0: amount0Desired.toString(),
-      amount1: amount1Desired.toString(),
-      useFullPrecision: true,
-    });
-    finalLiquidity = BigInt(pos2.liquidity.toString());
-  }
+  const legs = toLegs(rungs);
+  const finalLower = Math.min(...legs.map((l) => l.tickLower));
+  const finalUpper = Math.max(...legs.map((l) => l.tickUpper));
 
   const recipient = getHotWalletAddress();
   const deadline = BigInt(Math.floor(Date.now() / 1000) + 1200);
   const useNative = depositIsNativeCurrency;
-  const unlockData = encodeMintUnlockData({
+  const unlockData = encodeMintUnlockDataMulti({
     poolKey,
-    tickLower: finalLower,
-    tickUpper: finalUpper,
-    liquidity: finalLiquidity,
-    amount0Max: amount0Max > 0n ? amount0Max : 0n,
-    amount1Max: amount1Max > 0n ? amount1Max : 0n,
+    legs,
     recipient,
     useNative,
   });
@@ -1486,7 +1514,8 @@ export async function mintV4SingleSided(params: V4MintParams): Promise<V4MintRes
     account: wallet.account!,
     chain: wallet.chain,
     value,
-    gas: 1_200_000n,
+    // one mint fits in ~1.2M; each extra rung adds roughly another 500k
+    gas: 700_000n + 500_000n * BigInt(legs.length),
   });
 
   const receipt = await client.waitForTransactionReceipt({ hash });
@@ -1494,40 +1523,55 @@ export async function mintV4SingleSided(params: V4MintParams): Promise<V4MintRes
     throw new Error(`v4 mint tx reverted: ${hash}`);
   }
 
-  // tokenId = nextTokenId was assigned then incremented → minted id is nextIdBefore
-  let tokenId = nextIdBefore;
-  try {
-    const owner = await client.readContract({
-      address: posm,
-      abi: v4PositionManagerAbi,
-      functionName: 'ownerOf',
-      args: [tokenId],
-    });
-    if (owner.toLowerCase() !== recipient.toLowerCase()) {
-      // fallback: nextIdBefore - something; try nextIdBefore if still owned
-      tokenId = nextIdBefore;
-    }
-  } catch {
-    // try Transfer logs
-    for (const log of receipt.logs) {
-      if (log.address.toLowerCase() !== posm.toLowerCase()) continue;
-      try {
-        const decoded = decodeEventLog({
-          abi: v4PositionManagerAbi,
-          data: log.data,
-          topics: log.topics,
-        });
-        if (decoded.eventName === 'Transfer') {
-          const args = decoded.args as { to: Address; tokenId: bigint };
-          if (args.to?.toLowerCase() === recipient.toLowerCase()) {
-            tokenId = args.tokenId;
-          }
-        }
-      } catch {
-        /* skip */
+  // Mint ids are assigned sequentially from nextTokenId, so a batch of N takes
+  // nextIdBefore .. nextIdBefore+N-1. Read them off the Transfer logs rather than
+  // trusting that, then cross-check — recording a partial ladder would orphan positions.
+  const minted: bigint[] = [];
+  for (const log of receipt.logs) {
+    if (log.address.toLowerCase() !== posm.toLowerCase()) continue;
+    try {
+      const decoded = decodeEventLog({
+        abi: v4PositionManagerAbi,
+        data: log.data,
+        topics: log.topics,
+      });
+      if (decoded.eventName === 'Transfer') {
+        const args = decoded.args as { to: Address; tokenId: bigint };
+        if (args.to?.toLowerCase() === recipient.toLowerCase()) minted.push(args.tokenId);
       }
+    } catch {
+      /* not a Transfer log */
     }
   }
+  minted.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+
+  let tokenIds = minted;
+  if (tokenIds.length !== legs.length) {
+    // Log scan came up short (some RPCs prune logs) — fall back to the sequential guess
+    // and verify ownership, so we never record ids the wallet does not hold.
+    const guessed: bigint[] = [];
+    for (let i = 0; i < legs.length; i += 1) {
+      const id = nextIdBefore + BigInt(i);
+      const owner = await client
+        .readContract({
+          address: posm,
+          abi: v4PositionManagerAbi,
+          functionName: 'ownerOf',
+          args: [id],
+        })
+        .catch(() => null);
+      if (owner && owner.toLowerCase() === recipient.toLowerCase()) guessed.push(id);
+    }
+    if (guessed.length !== legs.length) {
+      throw new Error(
+        `v4 mint sent ${legs.length} positions but only ${Math.max(minted.length, guessed.length)} ` +
+          `could be identified (tx ${hash}). Check the position list before re-minting.`,
+      );
+    }
+    tokenIds = guessed;
+  }
+
+  const tokenId = tokenIds[0];
 
   // Resolve display token addresses (map native → wrapped for ledger)
   const token0Addr =
@@ -1539,8 +1583,16 @@ export async function mintV4SingleSided(params: V4MintParams): Promise<V4MintRes
     protocol: 'v4',
     hash,
     tokenId,
-    amount0: amount0Desired,
-    amount1: amount1Desired,
+    tokenIds,
+    legs: legs.map((l, i) => ({
+      tokenId: tokenIds[i],
+      tickLower: l.tickLower,
+      tickUpper: l.tickUpper,
+      amount: isToken0 ? l.amount0Max : l.amount1Max,
+    })),
+    strategy,
+    amount0: isToken0 ? depositAmount : 0n,
+    amount1: isToken1 ? depositAmount : 0n,
     tickLower: finalLower,
     tickUpper: finalUpper,
     currentTick: pool.tick,
@@ -1566,6 +1618,7 @@ export async function describeV4MintPreview(params: {
   fixedAmountHuman?: number;
   widthPercent: number;
   edgeBufferPercent?: number;
+  strategy?: LiquidityStrategy;
 }): Promise<MintPreviewResult> {
   const pool = await loadV4Pool(params.chainId, params.poolKey);
   const wrapped = CHAINS[params.chainId].wrapped;
@@ -1695,11 +1748,56 @@ export async function describeV4MintPreview(params: {
   });
   const warnBlock = mismatch.mismatch ? `\n${mismatch.lines.join('\n')}\n` : '';
 
+  // Bid-ask: show where each rung's near edge sits and how much of the deposit it takes,
+  // so the ramp toward the floor is visible before confirming.
+  let ladderLine = '';
+  if ((params.strategy ?? 'spot') === 'bidask') {
+    try {
+      const rungs = computeLadder({
+        currentTick: pool.tick,
+        tickSpacing: pool.tickSpacing,
+        widthPercent: params.widthPercent,
+        depositIsToken0: isToken0,
+        depositAmount: amount,
+        edgeBufferPercent: params.edgeBufferPercent,
+      });
+      if (rungs.length > 1) {
+        const baseMeta = await getTokenMeta(params.chainId, baseAddr);
+        const supplyHuman = humanToFloat(
+          await getTokenTotalSupply(params.chainId, baseAddr),
+          baseMeta.decimals,
+        );
+        const qUsd = isStableSymbol(orientation.quoteSymbol) ? 1 : (quoteUsd ?? 0);
+        const mcapAtTick = (tick: number): string => {
+          const op = orientedPriceAtTick({ ...tickParams, tick, orientation });
+          const m = mcapAtOrientedPrice({
+            orientedPrice: op.value,
+            quoteUsd: qUsd,
+            baseSupplyHuman: supplyHuman,
+          });
+          return m != null ? formatMcapRange(m, m).split('–')[0] : `t${tick}`;
+        };
+        const parts = rungs.map((r) => {
+          const nearTick = side === 'below' ? r.tickUpper : r.tickLower;
+          const pct = (Number(r.amount) / Number(amount)) * 100;
+          return `${mcapAtTick(nearTick)} ${pct.toFixed(0)}%`;
+        });
+        ladderLine =
+          `Strategy: Bid-Ask · ${rungs.length} rungs (floor ${mcapAtTick(
+            side === 'below' ? rungs[0].tickLower : rungs[0].tickUpper,
+          )})\n` + `  ${parts.join(' · ')}\n`;
+      }
+    } catch {
+      ladderLine = `Strategy: Bid-Ask · ${LADDER_RUNGS} rungs\n`;
+    }
+  }
+
   const text =
     `Value deposited: ${formatUnits(amount, depMeta.decimals)} ${depMeta.symbol}` +
     ` (${sizeLabel} · ${formatUsd(valueUsd)})\n` +
     `Range: ${range}\n` +
     mcapLine +
+    ladderLine +
     `${sideNote}\n` +
     `Pool: v4 ${sym0}/${sym1} ${(pool.fee / 10000).toFixed(2)}%` +
     warnBlock;

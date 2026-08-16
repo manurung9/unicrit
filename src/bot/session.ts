@@ -1,7 +1,12 @@
 import type { Address } from 'viem';
 import type { SupportedChainId } from '../config.js';
 import type { ListedPool } from '../chain/pools.js';
-import { getUserPrefs, type DepositMode, type SizeMode } from '../db/index.js';
+import {
+  getUserPrefs,
+  type DepositMode,
+  type LiquidityStrategy,
+  type SizeMode,
+} from '../db/index.js';
 import type { AggregatedPreview } from '../chain/aggregate.js';
 import type { FoundApproval } from '../chain/revoke.js';
 
@@ -54,6 +59,8 @@ export type SwapKind = 'relay' | 'token';
 export type UserSession = {
   chainId: SupportedChainId;
   widthPercent: number;
+  /** liquidity shape for new mints (global pref) */
+  strategy: LiquidityStrategy;
   balancePercent: number;
   sizeMode: SizeMode;
   fixedAmountHuman: number;
@@ -145,6 +152,7 @@ export function getSession(userId: number): UserSession {
     s = {
       chainId: prefs.chainId,
       widthPercent: prefs.widthPercent,
+      strategy: prefs.strategy,
       balancePercent: prefs.balancePercent,
       sizeMode: prefs.sizeMode,
       fixedAmountHuman: prefs.fixedAmountHuman,
@@ -162,6 +170,7 @@ export function syncSessionFromPrefs(userId: number): UserSession {
   const s = getSession(userId);
   s.chainId = prefs.chainId;
   s.widthPercent = prefs.widthPercent;
+  s.strategy = prefs.strategy;
   s.balancePercent = prefs.balancePercent;
   s.sizeMode = prefs.sizeMode;
   s.fixedAmountHuman = prefs.fixedAmountHuman;
@@ -216,7 +225,8 @@ export function clearWalletSession(s: UserSession): void {
 /** Reset mint/close/bridge/swap/revoke/wrap/wallet flow; keep persistent prefs. */
 export function resetFlow(userId: number): void {
   const s = getSession(userId);
-  const { chainId, widthPercent, balancePercent, sizeMode, fixedAmountHuman, depositMode } = s;
+  const { chainId, widthPercent, strategy, balancePercent, sizeMode, fixedAmountHuman, depositMode } =
+    s;
   s.step = 'idle';
   s.tokenCa = undefined;
   s.pools = undefined;
@@ -232,6 +242,7 @@ export function resetFlow(userId: number): void {
   clearWalletSession(s);
   s.chainId = chainId;
   s.widthPercent = widthPercent;
+  s.strategy = strategy;
   s.balancePercent = balancePercent;
   s.sizeMode = sizeMode;
   s.fixedAmountHuman = fixedAmountHuman;

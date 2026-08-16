@@ -2,6 +2,7 @@ import type { Address } from 'viem';
 import { CHAINS, SUPPORTED_CHAIN_IDS, type SupportedChainId } from '../config.js';
 import {
   getLedgerEntries,
+  groupByLadder,
   listTrackedPositions,
   sumAllLedger,
   sumLedger,
@@ -100,6 +101,80 @@ export async function computePositionPnl(
     unclaimedFeesUsd,
     pnlUsd,
     pnlPct,
+  };
+}
+
+export type LadderPnl = PositionPnl & {
+  ladderId: string;
+  rungs: number;
+  /** rungs whose range the market has already crossed into or past */
+  rungsFilled: number;
+  /** share of the deposited quote that has been converted into the other token, 0–1 */
+  deployed: number;
+  /** average price paid per unit acquired, in USD; null until something is filled */
+  avgEntryUsd: number | null;
+};
+
+/**
+ * PnL for a bid-ask ladder as a single logical position.
+ *
+ * Per-rung PnL is meaningless mid-ladder — an untouched far rung reads ~0% while a filled
+ * near rung reads deeply negative — so the six USD fields are summed and the percentage is
+ * recomputed from the summed deposits. Never average per-rung percentages.
+ *
+ * `avgEntryUsd` and `deployed` are the numbers that actually describe a ladder, and they
+ * belong together: average entry always looks bad early and improves as the ladder fills,
+ * so it is misleading without the fill fraction beside it.
+ */
+export async function computeLadderPnl(
+  chainId: SupportedChainId,
+  ladderId: string,
+  tokenIds: string[],
+  live?: Map<string, Pick<OnChainPosition, 'valueUsd' | 'unclaimedFeesUsd'>> | null,
+  fill?: {
+    /** deposit-token units still held across all rungs */
+    quoteRemaining: number;
+    /** other-token units acquired across all rungs */
+    baseAcquired: number;
+    /** USD price of the deposit token */
+    quotePriceUsd: number;
+  } | null,
+): Promise<LadderPnl> {
+  const parts = await Promise.all(
+    tokenIds.map((id) => computePositionPnl(chainId, id, live?.get(id) ?? null)),
+  );
+
+  const sum = (pick: (p: PositionPnl) => number) => parts.reduce((a, p) => a + pick(p), 0);
+  const depositsUsd = sum((p) => p.depositsUsd);
+  const withdrawalsUsd = sum((p) => p.withdrawalsUsd);
+  const feesClaimedUsd = sum((p) => p.feesClaimedUsd);
+  const currentValueUsd = sum((p) => p.currentValueUsd);
+  const unclaimedFeesUsd = sum((p) => p.unclaimedFeesUsd);
+  const pnlUsd =
+    currentValueUsd + unclaimedFeesUsd + withdrawalsUsd + feesClaimedUsd - depositsUsd;
+
+  let deployed = 0;
+  let avgEntryUsd: number | null = null;
+  if (fill && fill.baseAcquired > 0) {
+    const quoteSpentUsd = Math.max(0, depositsUsd - fill.quoteRemaining * fill.quotePriceUsd);
+    if (depositsUsd > 1e-6) deployed = Math.min(1, quoteSpentUsd / depositsUsd);
+    if (quoteSpentUsd > 0) avgEntryUsd = quoteSpentUsd / fill.baseAcquired;
+  }
+
+  return {
+    tokenId: tokenIds[0] ?? ladderId,
+    ladderId,
+    rungs: tokenIds.length,
+    rungsFilled: parts.filter((p) => p.currentValueUsd > 0).length,
+    deployed,
+    avgEntryUsd,
+    depositsUsd,
+    withdrawalsUsd,
+    feesClaimedUsd,
+    currentValueUsd,
+    unclaimedFeesUsd,
+    pnlUsd,
+    pnlPct: depositsUsd > 1e-6 ? (pnlUsd / depositsUsd) * 100 : null,
   };
 }
 
@@ -204,26 +279,36 @@ export async function buildPositionHistory(params: {
   limit?: number;
 }): Promise<string> {
   const { chainId, liveByTokenId, limit = 20 } = params;
-  const tracked = listTrackedPositions(chainId, 'all').slice(0, limit);
-  if (!tracked.length) {
+  // Group first, then limit — a bid-ask ladder is one row, not five.
+  const groups = groupByLadder(listTrackedPositions(chainId, 'all')).slice(0, limit);
+  if (!groups.length) {
     return 'No tracked positions yet. Mint & close via the bot to build history.';
   }
 
   const now = Date.now();
   const lines: string[] = [];
 
-  for (const pos of tracked) {
-    const live = liveByTokenId?.get(pos.tokenId) ?? null;
-    const hasLiveMark = pos.status === 'open' && live != null;
-    const pnl = await computePositionPnl(
-      chainId,
-      pos.tokenId,
-      hasLiveMark
-        ? { valueUsd: live!.valueUsd, unclaimedFeesUsd: live!.unclaimedFeesUsd }
-        : pos.status === 'closed'
-          ? { valueUsd: 0, unclaimedFeesUsd: 0 }
-          : null,
+  for (const g of groups) {
+    const pos = g.rungs[0];
+    const marked = (p: TrackedPosition) => {
+      const live = liveByTokenId?.get(p.tokenId) ?? null;
+      if (p.status === 'open' && live != null) {
+        return { valueUsd: live.valueUsd, unclaimedFeesUsd: live.unclaimedFeesUsd };
+      }
+      return p.status === 'closed' ? { valueUsd: 0, unclaimedFeesUsd: 0 } : null;
+    };
+
+    // Sum across rungs, then recompute the percentage from summed deposits.
+    const parts = await Promise.all(
+      g.rungs.map((r) => computePositionPnl(chainId, r.tokenId, marked(r))),
     );
+    const depositsUsd = parts.reduce((a, x) => a + x.depositsUsd, 0);
+    const pnlUsd = parts.reduce((a, x) => a + x.pnlUsd, 0);
+    const pnl = {
+      depositsUsd,
+      pnlUsd,
+      pnlPct: depositsUsd > 1e-6 ? (pnlUsd / depositsUsd) * 100 : null,
+    };
 
     const emoji = pnl.pnlUsd >= 0 ? '🟢' : '🔴';
     const name = historyPairName(chainId, pos);
@@ -248,9 +333,8 @@ export async function buildPositionHistory(params: {
 
     // 🟢 #id name | 4m | $dep → +$pnl (+x%)   — skip duration segment if none
     const mid = dur ? ` | ${dur} | ` : ` | `;
-    lines.push(
-      `${emoji} #${pos.tokenId} ${name}${mid}${depStr} → ${pnlStr}${pct}`,
-    );
+    const tag = g.ladderId ? `🪜×${g.rungs.length}` : `#${pos.tokenId}`;
+    lines.push(`${emoji} ${tag} ${name}${mid}${depStr} → ${pnlStr}${pct}`);
   }
 
   return lines.join('\n');

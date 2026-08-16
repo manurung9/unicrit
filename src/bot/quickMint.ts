@@ -477,6 +477,7 @@ export async function buildQuickMintConfirm(
     depositToken: dep.address,
     balancePercent: s.balancePercent,
     widthPercent: s.widthPercent,
+    strategy: s.strategy,
     protocol: pool.protocol,
     poolKey: pool.poolKey,
     poolId: pool.poolId,

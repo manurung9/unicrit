@@ -15,6 +15,7 @@ import { erc20Abi, npmAbi } from './abis.js';
 import { getHotWalletAddress, getPublicClient, getWalletClient } from './clients.js';
 import { loadPool } from './pools.js';
 import { assertOutOfRange, computeSingleSidedRange } from './ticks.js';
+import type { LiquidityStrategy } from './ladder.js';
 import {
   formatUnits,
   getTokenMeta,
@@ -58,7 +59,13 @@ export type MintParams = {
 
 export type MintResult = {
   hash: Hash;
+  /** first (widest) rung; equals tokenIds[0] */
   tokenId: bigint;
+  /** every position minted — length 1 unless this was a bid-ask ladder */
+  tokenIds?: bigint[];
+  /** per-rung ranges and amounts, aligned with tokenIds */
+  legs?: { tokenId: bigint; tickLower: number; tickUpper: number; amount: bigint }[];
+  strategy?: LiquidityStrategy;
   amount0: bigint;
   amount1: bigint;
   tickLower: number;
@@ -105,6 +112,8 @@ async function ensureAllowance(
 }
 
 export type MintParamsWithProtocol = MintParams & {
+  /** 'bidask' builds a stacked ladder — v4 only; v3 silently stays 'spot' */
+  strategy?: LiquidityStrategy;
   protocol?: 'v3' | 'v4';
   /** v3 venue — default uniswap; pancakeswap on BSC */
   dex?: DexId;
@@ -195,10 +204,14 @@ export async function mintSingleSided(params: MintParamsWithProtocol): Promise<M
       fixedAmountHuman: params.fixedAmountHuman,
       widthPercent: params.widthPercent,
       edgeBufferPercent: params.edgeBufferPercent,
+      strategy: params.strategy,
     });
     return {
       hash: r.hash,
       tokenId: r.tokenId,
+      tokenIds: r.tokenIds,
+      legs: r.legs,
+      strategy: r.strategy,
       amount0: r.amount0,
       amount1: r.amount1,
       tickLower: r.tickLower,
@@ -579,6 +592,7 @@ export async function describeMintPreview(params: {
   fixedAmountHuman?: number;
   widthPercent: number;
   edgeBufferPercent?: number;
+  strategy?: LiquidityStrategy;
   protocol?: 'v3' | 'v4';
   poolKey?: import('./v4.js').V4PoolKey;
   poolId?: import('viem').Hex;
@@ -595,6 +609,7 @@ export async function describeMintPreview(params: {
       fixedAmountHuman: params.fixedAmountHuman,
       widthPercent: params.widthPercent,
       edgeBufferPercent: params.edgeBufferPercent,
+      strategy: params.strategy,
     });
   }
 

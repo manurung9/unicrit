@@ -55,7 +55,7 @@ import {
 } from '../chain/pools.js';
 import { describeMintPreview, mintSingleSided } from '../chain/mint.js';
 import { formatPositionLine, listPositions, listPositionsFast } from '../chain/positions.js';
-import { claimFees, closePosition } from '../chain/close.js';
+import { claimFees, closeLadder, closePosition } from '../chain/close.js';
 import { formatCompactRange, uniswapPositionUrl } from '../chain/prices.js';
 import {
   formatUnits,
@@ -89,7 +89,12 @@ import {
   listTpSlEnrolledPositions,
   parseWidthPercent,
   parseMinTvlUsd,
+  groupByLadder,
+  listLadderPositions,
+  getLadderIdFor,
+  type LiquidityStrategy,
 } from '../db/index.js';
+import { LADDER_RUNGS } from '../chain/ladder.js';
 import { computePositionPnl, portfolioSummary, buildPositionHistory } from '../pnl/compute.js';
 import { renderPnlCard } from '../pnl/card.js';
 import type { Address } from 'viem';
@@ -140,6 +145,7 @@ async function buildMintConfirmMessage(
     sizeMode: s.sizeMode,
     fixedAmountHuman: s.fixedAmountHuman,
     widthPercent: s.widthPercent,
+    strategy: s.strategy,
     protocol: pool.protocol,
     poolKey: pool.poolKey,
     poolId: pool.poolId,
@@ -317,6 +323,17 @@ export function createBot(): Bot {
     setUserPrefs(ctx.from!.id, { widthPercent: w });
     syncSessionFromPrefs(ctx.from!.id);
     await ctx.answerCallbackQuery({ text: `Width ${w}% ✓` });
+    await replySettings(ctx, true);
+  });
+
+  bot.callbackQuery(/^set:strategy:(spot|bidask)$/, async (ctx) => {
+    if (!(await requireAuth(ctx))) return;
+    const strategy = ctx.match![1] as LiquidityStrategy;
+    setUserPrefs(ctx.from!.id, { strategy });
+    syncSessionFromPrefs(ctx.from!.id);
+    await ctx.answerCallbackQuery({
+      text: strategy === 'bidask' ? `Bid-Ask · ${LADDER_RUNGS} rungs ✓` : 'Spot ✓',
+    });
     await replySettings(ctx, true);
   });
 
@@ -2070,6 +2087,7 @@ export function createBot(): Bot {
         sizeMode: s.sizeMode,
         fixedAmountHuman: s.fixedAmountHuman,
         widthPercent: s.widthPercent,
+        strategy: s.strategy,
         protocol,
         dex: mintDex,
         poolKey: selected.poolKey,
@@ -2083,28 +2101,49 @@ export function createBot(): Bot {
         const depUsd =
           ((await getTokenPriceUsd(s.chainId, s.depositToken)) ?? 0) * depHuman;
 
-        recordOpenPosition({
-          chainId: s.chainId,
-          tokenId: result.tokenId.toString(),
-          poolAddress: String(result.poolAddress),
-          token0: result.token0,
-          token1: result.token1,
-          fee: result.fee,
-          tickLower: result.tickLower,
-          tickUpper: result.tickUpper,
-          protocol: result.protocol ?? selected.protocol ?? 'v3',
-          dex: result.dex ?? mintDex,
-        });
-        recordLedger({
-          chainId: s.chainId,
-          tokenId: result.tokenId.toString(),
-          kind: 'deposit',
-          tokenAddress: s.depositToken,
-          amountRaw: result.depositAmount.toString(),
-          amountHuman: depHuman,
-          usd: depUsd,
-          txHash: result.hash,
-        });
+        // A bid-ask mint produces several NFTs in one tx; record each rung with its own
+        // range and its own share of the deposit, tied together by one ladder id.
+        const isLadder = (result.legs?.length ?? 0) > 1;
+        const ladderId = isLadder ? `ld_${result.hash.slice(2, 14)}` : undefined;
+        const rungs =
+          result.legs && result.legs.length > 0
+            ? result.legs
+            : [
+                {
+                  tokenId: result.tokenId,
+                  tickLower: result.tickLower,
+                  tickUpper: result.tickUpper,
+                  amount: result.depositAmount,
+                },
+              ];
+
+        for (const [i, leg] of rungs.entries()) {
+          recordOpenPosition({
+            chainId: s.chainId,
+            tokenId: leg.tokenId.toString(),
+            poolAddress: String(result.poolAddress),
+            token0: result.token0,
+            token1: result.token1,
+            fee: result.fee,
+            tickLower: leg.tickLower,
+            tickUpper: leg.tickUpper,
+            protocol: result.protocol ?? selected.protocol ?? 'v3',
+            dex: result.dex ?? mintDex,
+            ladderId,
+            rungIndex: ladderId ? i : undefined,
+          });
+          const legHuman = humanToFloat(leg.amount, depMeta.decimals);
+          recordLedger({
+            chainId: s.chainId,
+            tokenId: leg.tokenId.toString(),
+            kind: 'deposit',
+            tokenAddress: s.depositToken,
+            amountRaw: leg.amount.toString(),
+            amountHuman: legHuman,
+            usd: depHuman > 0 ? (depUsd * legHuman) / depHuman : 0,
+            txHash: result.hash,
+          });
+        }
 
         resetFlow(ctx.from!.id);
         getSession(ctx.from!.id).chainId = s.chainId;
@@ -2122,7 +2161,7 @@ export function createBot(): Bot {
           : !core.has(meta1.symbol.toUpperCase())
             ? meta1.symbol
             : `${meta0.symbol}/${meta1.symbol}`;
-        setPositionLabel(s.chainId, result.tokenId.toString(), name);
+        for (const leg of rungs) setPositionLabel(s.chainId, leg.tokenId.toString(), name);
 
         const compact = formatCompactRange({
           chainId: s.chainId,
@@ -2307,24 +2346,56 @@ export function createBot(): Bot {
     const venue = protocol === 'v4' ? 'v4' : dexLabel(dex);
     await ctx.answerCallbackQuery({ text: 'Claiming fees…' });
     try {
-      await ctx.reply(`⏳ Claiming fees on #${tokenId} [${venue}]…`);
-      const result = await claimFees(s.chainId, tokenId, protocol, dex);
-      if (result.feesUsd > 0 || result.amount0Human > 0 || result.amount1Human > 0) {
-        recordLedger({
-          chainId: s.chainId,
-          tokenId: tokenId.toString(),
-          kind: 'fee_claim',
-          usd: result.feesUsd,
-          amountHuman: result.amount0Human + result.amount1Human,
-          txHash: result.hash,
-        });
+      // Fees accrue per rung, so a ladder has to be claimed rung by rung — claiming only
+      // the head would silently strand the rest.
+      const ladderId = getLadderIdFor(s.chainId, tokenId.toString());
+      const rungs = ladderId
+        ? listLadderPositions(s.chainId, ladderId, 'open').map((r) => BigInt(r.tokenId))
+        : [tokenId];
+      const tag = ladderId ? `ladder · ${rungs.length} rungs` : `#${tokenId}`;
+
+      await ctx.reply(`⏳ Claiming fees on ${tag} [${venue}]…`);
+
+      let feesUsd = 0;
+      let amt0 = 0;
+      let amt1 = 0;
+      let symbol0 = '';
+      let symbol1 = '';
+      let txLink = '';
+      const failed: string[] = [];
+
+      for (const id of rungs) {
+        try {
+          const result = await claimFees(s.chainId, id, protocol, dex);
+          if (result.feesUsd > 0 || result.amount0Human > 0 || result.amount1Human > 0) {
+            recordLedger({
+              chainId: s.chainId,
+              tokenId: id.toString(),
+              kind: 'fee_claim',
+              usd: result.feesUsd,
+              amountHuman: result.amount0Human + result.amount1Human,
+              txHash: result.hash,
+            });
+          }
+          feesUsd += result.feesUsd;
+          amt0 += result.amount0Human;
+          amt1 += result.amount1Human;
+          symbol0 = result.symbol0;
+          symbol1 = result.symbol1;
+          txLink = result.txLink;
+        } catch (e) {
+          failed.push(`#${id} (${e instanceof Error ? e.message.slice(0, 80) : 'failed'})`);
+        }
       }
+
+      if (failed.length === rungs.length) throw new Error(failed.join('; '));
+
       await ctx.reply(
-        `✅ Claimed fees #${tokenId} [${venue}]\n` +
-          `~${result.amount0Human.toFixed(6)} ${result.symbol0} + ` +
-          `${result.amount1Human.toFixed(6)} ${result.symbol1}\n` +
-          `~${formatUsd(result.feesUsd)}\n` +
-          `tx: ${result.txLink}`,
+        `✅ Claimed fees ${tag} [${venue}]\n` +
+          `~${amt0.toFixed(6)} ${symbol0} + ${amt1.toFixed(6)} ${symbol1}\n` +
+          `~${formatUsd(feesUsd)}\n` +
+          (failed.length ? `⚠️ skipped: ${failed.join(', ')}\n` : '') +
+          `tx: ${txLink}`,
         { link_preview_options: { is_disabled: true } },
       );
     } catch (e) {
@@ -3770,7 +3841,50 @@ async function executeClosePosition(
       }
     }
 
-    const result = await closePosition(chainId, tokenId, protocol, dex);
+    // A bid-ask ladder closes as one unit — leaving rungs behind would strand liquidity
+    // in an unbalanced shape. Rungs go sequentially inside the same balance snapshot, so
+    // the auto-swap delta below still covers the whole exit.
+    const ladderId = getLadderIdFor(chainId, tokenId.toString());
+    const ladderRungs = ladderId ? listLadderPositions(chainId, ladderId, 'open') : [];
+    const isLadder = !!ladderId && ladderRungs.length > 1;
+
+    const closedRungs: Awaited<ReturnType<typeof closePosition>>[] = [];
+    let result: Awaited<ReturnType<typeof closePosition>>;
+
+    if (isLadder) {
+      const res = await closeLadder(
+        chainId,
+        ladderId!,
+        ladderRungs.map((r) => ({ tokenId: BigInt(r.tokenId), protocol, dex })),
+      );
+      if (res.closed.length === 0) {
+        throw new Error(
+          `Ladder close failed on every rung: ` +
+            res.failed.map((f) => `#${f.tokenId} (${f.error})`).join('; '),
+        );
+      }
+      closedRungs.push(...res.closed);
+      const head = res.closed[0];
+      result = {
+        ...head,
+        amount0: res.amount0,
+        amount1: res.amount1,
+        amount0Human: res.closed.reduce((a, c) => a + c.amount0Human, 0),
+        amount1Human: res.closed.reduce((a, c) => a + c.amount1Human, 0),
+        withdrawalUsd: res.withdrawalUsd,
+        feesPortionUsd: res.feesPortionUsd,
+      };
+      if (res.failed.length > 0) {
+        await ctx.reply(
+          `⚠️ Ladder partially closed: ${res.closed.length}/${ladderRungs.length} rungs.\n` +
+            `Still open: ${res.failed.map((f) => `#${f.tokenId}`).join(', ')}\n` +
+            `Retry /close on those before re-minting.`,
+        );
+      }
+    } else {
+      result = await closePosition(chainId, tokenId, protocol, dex);
+      closedRungs.push(result);
+    }
 
     /**
      * Recovered amount for auto-swap = actual wallet increase from this close
@@ -3854,31 +3968,33 @@ async function executeClosePosition(
         `(delta-based, fees included)`,
     );
 
-    recordLedger({
-      chainId,
-      tokenId: tokenId.toString(),
-      kind: 'withdrawal',
-      usd: result.withdrawalUsd - result.feesPortionUsd,
-      amountHuman: result.amount0Human + result.amount1Human,
-      txHash: result.hash,
-    });
-    if (result.feesPortionUsd > 0) {
+    for (const c of closedRungs) {
       recordLedger({
         chainId,
-        tokenId: tokenId.toString(),
-        kind: 'fee_claim',
-        usd: result.feesPortionUsd,
-        txHash: result.hash,
+        tokenId: c.tokenId.toString(),
+        kind: 'withdrawal',
+        usd: c.withdrawalUsd - c.feesPortionUsd,
+        amountHuman: c.amount0Human + c.amount1Human,
+        txHash: c.hash,
       });
+      if (c.feesPortionUsd > 0) {
+        recordLedger({
+          chainId,
+          tokenId: c.tokenId.toString(),
+          kind: 'fee_claim',
+          usd: c.feesPortionUsd,
+          txHash: c.hash,
+        });
+      }
+      markClosed(chainId, c.tokenId.toString());
     }
-    markClosed(chainId, tokenId.toString());
     if (ctx.from) {
       resetFlow(ctx.from.id);
       syncSessionFromPrefs(ctx.from.id);
     }
 
     await ctx.reply(
-      `✅ Closed #${tokenId}\n` +
+      `✅ Closed ${isLadder ? `ladder · ${closedRungs.length} rungs` : `#${tokenId}`}\n` +
         `Received ~${result.amount0Human.toFixed(6)} ${result.symbol0} + ${result.amount1Human.toFixed(6)} ${result.symbol1}\n` +
         `Withdrawal value ~${formatUsd(result.withdrawalUsd)}\n` +
         `tx: ${result.txLink}`,
@@ -4908,6 +5024,9 @@ async function replySettings(ctx: Context, edit = false): Promise<void> {
     `⚙️ Settings (all inline · saved)\n\n` +
     `Chain: ${CHAINS[prefs.chainId].name} (${prefs.chainId})\n` +
     `Range width: ${prefs.widthPercent}%\n` +
+    `Strategy: ${prefs.strategy === 'bidask' ? `Bid-Ask (${LADDER_RUNGS} rungs, v4 only)` : 'Spot (1 position)'}\n` +
+    `  Bid-Ask stacks ${LADDER_RUNGS} positions weighted toward the far edge —\n` +
+    `  buys slowly near spot, heavily into a deep flush. v3 pools stay Spot.\n` +
     `Size: ${sizeLine}\n` +
     `  (% of balance OR fixed deposit-token amount)\n` +
     `  e.g. 0.1 WETH · ~$X  or  50 USDG/USDT/USDC · ~$50\n` +
@@ -4952,6 +5071,10 @@ async function replySettings(ctx: Context, edit = false): Promise<void> {
     .text(mark(prefs.widthPercent === 50, 'Width 50%'), 'set:width:50')
     .row()
     .text(mark(isCustomWidth, customWidthLabel), 'set:width:custom')
+    .row()
+    // Liquidity shape
+    .text(mark(prefs.strategy === 'spot', 'Spot'), 'set:strategy:spot')
+    .text(mark(prefs.strategy === 'bidask', 'Bid-Ask'), 'set:strategy:bidask')
     .row()
     // Amount %
     .text(
@@ -5053,6 +5176,75 @@ async function replySettings(ctx: Context, edit = false): Promise<void> {
   await ctx.reply(text, { reply_markup: kb });
 }
 
+/**
+ * Collapse on-chain positions into logical units. A bid-ask ladder becomes one entry whose
+ * head is rung 0 — the widest rung, which spans the ladder's whole range, so its formatted
+ * range line is already correct for the group.
+ */
+type PositionGroup = {
+  ladderId: string | null;
+  head: import('../chain/positions.js').OnChainPosition;
+  members: import('../chain/positions.js').OnChainPosition[];
+  valueUsd: number;
+  unclaimedFeesUsd: number;
+  hasFees: boolean;
+};
+
+function groupPositions(
+  chainId: SupportedChainId,
+  positions: import('../chain/positions.js').OnChainPosition[],
+): PositionGroup[] {
+  const out: PositionGroup[] = [];
+  const byLadder = new Map<string, PositionGroup>();
+
+  for (const p of positions) {
+    const ladderId = getLadderIdFor(chainId, p.tokenId.toString());
+    const fees = p.unclaimedFeesUsd > 0.0001 || p.tokensOwed0 > 0n || p.tokensOwed1 > 0n;
+    if (!ladderId) {
+      out.push({
+        ladderId: null,
+        head: p,
+        members: [p],
+        valueUsd: p.valueUsd,
+        unclaimedFeesUsd: p.unclaimedFeesUsd,
+        hasFees: fees,
+      });
+      continue;
+    }
+    const g = byLadder.get(ladderId);
+    if (g) {
+      g.members.push(p);
+      g.valueUsd += p.valueUsd;
+      g.unclaimedFeesUsd += p.unclaimedFeesUsd;
+      g.hasFees = g.hasFees || fees;
+    } else {
+      const entry: PositionGroup = {
+        ladderId,
+        head: p,
+        members: [p],
+        valueUsd: p.valueUsd,
+        unclaimedFeesUsd: p.unclaimedFeesUsd,
+        hasFees: fees,
+      };
+      byLadder.set(ladderId, entry);
+      out.push(entry);
+    }
+  }
+
+  // Head = rung 0 (widest span), so the group's range renders correctly.
+  for (const g of byLadder.values()) {
+    const order = new Map(
+      listLadderPositions(chainId, g.ladderId!, 'all').map((r, i) => [r.tokenId, i]),
+    );
+    g.members.sort(
+      (a, b) =>
+        (order.get(a.tokenId.toString()) ?? 0) - (order.get(b.tokenId.toString()) ?? 0),
+    );
+    g.head = g.members[0];
+  }
+  return out;
+}
+
 async function handleList(ctx: Context, edit = false): Promise<void> {
   const s = syncSessionFromPrefs(ctx.from!.id);
   const loading = `Loading positions on ${CHAINS[s.chainId].name}…`;
@@ -5085,8 +5277,26 @@ async function handleList(ctx: Context, edit = false): Promise<void> {
       await ctx.reply(empty, { reply_markup: kbEmpty });
       return;
     }
-    // Format all lines in parallel (price cache is warm after listPositions)
-    const chunks = await Promise.all(positions.map((p) => formatPositionLine(p)));
+    // Format all lines in parallel (price cache is warm after listPositions).
+    // formatPositionLine also repriices valueUsd/unclaimedFeesUsd in place, so it must run
+    // before the group totals are read.
+    const lineByToken = new Map<string, string>();
+    await Promise.all(
+      positions.map(async (p) => {
+        lineByToken.set(p.tokenId.toString(), await formatPositionLine(p));
+      }),
+    );
+    const groups = groupPositions(s.chainId, positions);
+    const chunks = groups.map((g) => {
+      const head = lineByToken.get(g.head.tokenId.toString()) ?? '';
+      if (!g.ladderId) return head;
+      return (
+        `${head}\n` +
+        `   🪜 bid-ask ladder · ${g.members.length} rungs · ` +
+        `total ${formatUsd(g.valueUsd)}` +
+        (g.unclaimedFeesUsd > 0.0001 ? ` · fees ${formatUsd(g.unclaimedFeesUsd)}` : '')
+      );
+    });
     let live = 0;
     let unclaimed = 0;
     for (const p of positions) {
@@ -5111,7 +5321,10 @@ async function handleList(ctx: Context, edit = false): Promise<void> {
 
     const kb = new InlineKeyboard();
     kb.text('🔄 Refresh', 'list:refresh').row();
-    for (const p of positions.slice(0, 15)) {
+    // One row per logical position — a ladder gets a single Claim/Close pair keyed on its
+    // head rung, and the handlers fan out to the rest.
+    for (const g of groups.slice(0, 15)) {
+      const p = g.head;
       const name =
         !['WETH', 'WBNB', 'USDC', 'USDG', 'USDT'].includes(p.symbol0.toUpperCase())
           ? p.symbol0
@@ -5122,14 +5335,11 @@ async function handleList(ctx: Context, edit = false): Promise<void> {
       const dCode = dexCode(p.dex);
       const venue =
         p.protocol === 'v4' ? 'v4' : p.dex === 'pancakeswap' ? 'PCS' : 'UNI';
-      const hasFees = p.unclaimedFeesUsd > 0.0001 || p.tokensOwed0 > 0n || p.tokensOwed1 > 0n;
-      if (hasFees) {
-        kb.text(`💰 Claim ${name} #${p.tokenId}`, `claim:${ver}:${dCode}:${p.tokenId}`);
+      const tag = g.ladderId ? `🪜${g.members.length}` : `#${p.tokenId}`;
+      if (g.hasFees) {
+        kb.text(`💰 Claim ${name} ${tag}`, `claim:${ver}:${dCode}:${p.tokenId}`);
       }
-      kb.text(
-        `🗑 Close ${name} #${p.tokenId} [${venue}]`,
-        `close:${ver}:${dCode}:${p.tokenId}`,
-      ).row();
+      kb.text(`🗑 Close ${name} ${tag} [${venue}]`, `close:${ver}:${dCode}:${p.tokenId}`).row();
     }
 
     const opts = {
@@ -5257,16 +5467,28 @@ async function handleTp(ctx: Context): Promise<void> {
       });
       return;
     }
-    const lines = enrolled.map((p) => {
+    // Ladders enroll and trigger as one unit, so list them as one row.
+    const seen = new Set<string>();
+    const units = enrolled.filter((p) => {
+      const key = `${p.chainId}:${p.ladderId ?? p.tokenId}`;
+      if (seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    });
+    const lines = units.map((p) => {
       const tp = p.tpPercent ?? prefs.tpPercent;
       const sl = p.slPercent ?? prefs.slPercent;
+      const rungs = p.ladderId
+        ? listLadderPositions(p.chainId as SupportedChainId, p.ladderId, 'open').length
+        : 1;
+      const tag = rungs > 1 ? `#${p.tokenId} 🪜×${rungs}` : `#${p.tokenId}`;
       return (
-        `#${p.tokenId} [${p.protocol}] ${p.label ?? ''} · chain ${p.chainId}\n` +
+        `${tag} [${p.protocol}] ${p.label ?? ''} · chain ${p.chainId}\n` +
         `  TP +${tp}% · SL -${sl}%`
       );
     });
     await ctx.reply(
-      `Enrolled TP/SL (${enrolled.length})\nWatcher global: ${prefs.tpSlEnabled ? 'ON' : 'OFF'}\n\n` +
+      `Enrolled TP/SL (${units.length})\nWatcher global: ${prefs.tpSlEnabled ? 'ON' : 'OFF'}\n\n` +
         lines.join('\n\n'),
     );
     return;
@@ -5427,18 +5649,66 @@ async function handleGenerate(ctx: Context): Promise<void> {
       }
     }
 
-    const pnl = await computePositionPnl(
-      pos.chainId as SupportedChainId,
-      pos.tokenId,
-      live ??
-        (pos.status === 'closed'
-          ? { valueUsd: 0, unclaimedFeesUsd: 0 }
-          : null),
-    );
+    // A ladder renders as one card: PnL summed across rungs, range widened to the full
+    // span. Rung 0 alone would show ~40% of the deposit over the right range.
+    const chainId = pos.chainId as SupportedChainId;
+    const siblings = pos.ladderId
+      ? listLadderPositions(chainId, pos.ladderId, 'all')
+      : [pos];
 
-    const png = await renderPnlCard({ pos, pnl });
+    let pnl = await computePositionPnl(
+      chainId,
+      pos.tokenId,
+      live ?? (pos.status === 'closed' ? { valueUsd: 0, unclaimedFeesUsd: 0 } : null),
+    );
+    let cardPos = pos;
+
+    if (siblings.length > 1) {
+      const opens = await listPositionsFast(chainId).catch(() => []);
+      const liveBy = new Map<string, { valueUsd: number; unclaimedFeesUsd: number }>();
+      for (const o of opens) {
+        await formatPositionLine(o);
+        liveBy.set(o.tokenId.toString(), {
+          valueUsd: o.valueUsd,
+          unclaimedFeesUsd: o.unclaimedFeesUsd,
+        });
+      }
+      const parts = await Promise.all(
+        siblings.map((r) =>
+          computePositionPnl(
+            chainId,
+            r.tokenId,
+            liveBy.get(r.tokenId) ??
+              (r.status === 'closed' ? { valueUsd: 0, unclaimedFeesUsd: 0 } : null),
+          ),
+        ),
+      );
+      const add = (pick: (x: typeof parts[number]) => number) =>
+        parts.reduce((a, x) => a + pick(x), 0);
+      const depositsUsd = add((x) => x.depositsUsd);
+      const pnlUsd = add((x) => x.pnlUsd);
+      pnl = {
+        tokenId: pos.tokenId,
+        depositsUsd,
+        withdrawalsUsd: add((x) => x.withdrawalsUsd),
+        feesClaimedUsd: add((x) => x.feesClaimedUsd),
+        currentValueUsd: add((x) => x.currentValueUsd),
+        unclaimedFeesUsd: add((x) => x.unclaimedFeesUsd),
+        pnlUsd,
+        pnlPct: depositsUsd > 1e-6 ? (pnlUsd / depositsUsd) * 100 : null,
+      };
+      const lowers = siblings.map((r) => r.tickLower).filter((t): t is number => t != null);
+      const uppers = siblings.map((r) => r.tickUpper).filter((t): t is number => t != null);
+      cardPos = {
+        ...pos,
+        tickLower: lowers.length ? Math.min(...lowers) : pos.tickLower,
+        tickUpper: uppers.length ? Math.max(...uppers) : pos.tickUpper,
+      };
+    }
+
+    const png = await renderPnlCard({ pos: cardPos, pnl });
     const caption =
-      `${pos.label ?? 'LP'} #${pos.tokenId} · ${pos.protocol.toUpperCase()}\n` +
+      `${pos.label ?? 'LP'} ${siblings.length > 1 ? `🪜×${siblings.length}` : `#${pos.tokenId}`} · ${pos.protocol.toUpperCase()}\n` +
       `${pnl.pnlUsd >= 0 ? '+' : ''}${formatUsd(pnl.pnlUsd)}` +
       (pnl.pnlPct != null
         ? ` (${pnl.pnlPct >= 0 ? '+' : ''}${pnl.pnlPct.toFixed(2)}%)`
@@ -5542,14 +5812,17 @@ async function handleCloseMenu(ctx: Context): Promise<void> {
     }
     s.step = 'pick_close';
     s.closeTokenIds = positions.map((p) => p.tokenId.toString());
+    const groups = groupPositions(s.chainId, positions);
     const kb = new InlineKeyboard();
-    for (const p of positions.slice(0, 20)) {
+    for (const g of groups.slice(0, 20)) {
+      const p = g.head;
       const ver = p.protocol === 'v4' ? 'v4' : 'v3';
       const dCode = dexCode(p.dex);
       const venue =
         p.protocol === 'v4' ? 'v4' : p.dex === 'pancakeswap' ? 'PCS' : 'UNI';
+      const tag = g.ladderId ? `🪜 ladder ×${g.members.length}` : `#${p.tokenId}`;
       kb.text(
-        `#${p.tokenId} [${venue}] ${p.symbol0}/${p.symbol1} $${p.valueUsd.toFixed(0)}`,
+        `${tag} [${venue}] ${p.symbol0}/${p.symbol1} $${g.valueUsd.toFixed(0)}`,
         `close:${ver}:${dCode}:${p.tokenId}`,
       ).row();
     }

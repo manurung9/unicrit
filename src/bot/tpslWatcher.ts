@@ -15,9 +15,10 @@ import {
   markClosed,
   recordLedger,
   setPositionTpSl,
+  listLadderPositions,
   type PositionTpSl,
 } from '../db/index.js';
-import { closePosition } from '../chain/close.js';
+import { closeLadder, closePosition } from '../chain/close.js';
 import { formatPositionLine, getPosition } from '../chain/positions.js';
 import { computePositionPnl } from '../pnl/compute.js';
 import { formatUsd } from '../price/dexscreener.js';
@@ -41,8 +42,52 @@ const closing = new Set<string>();
 let timer: ReturnType<typeof setInterval> | null = null;
 let running = false;
 
-function posKey(p: Pick<PositionTpSl, 'chainId' | 'tokenId'>): string {
-  return `${p.chainId}:${p.tokenId}`;
+/**
+ * One thing the watcher can trigger on. A bid-ask ladder is a single unit holding all its
+ * rungs: PnL is measured across the whole ladder and closing takes every rung at once.
+ * Evaluating rungs separately would fire on a rung that reads -100% simply because the
+ * market has not reached it yet, and close one leg out of the shape.
+ */
+type Unit = {
+  key: string;
+  chainId: number;
+  ladderId: string | null;
+  protocol: 'v3' | 'v4';
+  dex: import('../config.js').DexId;
+  tokenIds: string[];
+  head: PositionTpSl;
+};
+
+function unitKey(p: Pick<PositionTpSl, 'chainId' | 'tokenId' | 'ladderId'>): string {
+  return `${p.chainId}:${p.ladderId ?? p.tokenId}`;
+}
+
+function unitsFor(enrolled: PositionTpSl[]): Unit[] {
+  const out: Unit[] = [];
+  const seen = new Set<string>();
+  for (const p of enrolled) {
+    const key = unitKey(p);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const tokenIds = p.ladderId
+      ? listLadderPositions(p.chainId as SupportedChainId, p.ladderId, 'open').map((r) => r.tokenId)
+      : [p.tokenId];
+    out.push({
+      key,
+      chainId: p.chainId,
+      ladderId: p.ladderId,
+      protocol: p.protocol,
+      dex: p.dex ?? 'uniswap',
+      tokenIds: tokenIds.length > 0 ? tokenIds : [p.tokenId],
+      head: p,
+    });
+  }
+  return out;
+}
+
+/** Label a unit for notifications: "PEPE" or "PEPE (5 rungs)". */
+function unitLabel(u: Unit, label: string): string {
+  return u.ladderId ? `${label} (${u.tokenIds.length} rungs)` : `${label} #${u.tokenIds[0]}`;
 }
 
 function resolveLevels(
@@ -85,7 +130,12 @@ async function measurePnl(
   tokenId: string,
   protocol: 'v3' | 'v4',
   dex: import('../config.js').DexId = 'uniswap',
-): Promise<{ pnlPct: number | null; pnlUsd: number; label: string } | null> {
+): Promise<{
+  pnlPct: number | null;
+  pnlUsd: number;
+  depositsUsd: number;
+  label: string;
+} | null> {
   try {
     let live = null as Awaited<ReturnType<typeof getPosition>>;
     if (protocol === 'v4') {
@@ -106,7 +156,12 @@ async function measurePnl(
             ? live.symbol1
             : `#${tokenId}`
         : `#${tokenId}`;
-    return { pnlPct: pnl.pnlPct, pnlUsd: pnl.pnlUsd, label };
+    return {
+      pnlPct: pnl.pnlPct,
+      pnlUsd: pnl.pnlUsd,
+      depositsUsd: pnl.depositsUsd,
+      label,
+    };
   } catch (e) {
     console.warn(
       `[tpsl] measure ${chainId}:${tokenId}`,
@@ -116,60 +171,124 @@ async function measurePnl(
   }
 }
 
+/**
+ * PnL for a whole unit. Sums the USD figures across rungs and recomputes the percentage
+ * from summed deposits — averaging per-rung percentages would be meaningless, since an
+ * unfilled far rung sits at ~0% while a filled near rung is deeply negative.
+ */
+async function measureUnit(
+  u: Unit,
+): Promise<{ pnlPct: number | null; pnlUsd: number; label: string } | null> {
+  const chainId = u.chainId as SupportedChainId;
+  if (!isSupportedChainId(chainId)) return null;
+
+  let depositsUsd = 0;
+  let pnlUsd = 0;
+  let label = `#${u.tokenIds[0]}`;
+  let found = 0;
+
+  for (const tokenId of u.tokenIds) {
+    const m = await measurePnl(chainId, tokenId, u.protocol, u.dex);
+    if (!m) continue;
+    found += 1;
+    depositsUsd += m.depositsUsd;
+    pnlUsd += m.pnlUsd;
+    label = m.label;
+  }
+
+  // Every rung gone — the caller unenrolls the unit.
+  if (found === 0) return null;
+
+  return {
+    pnlPct: depositsUsd > 1e-6 ? (pnlUsd / depositsUsd) * 100 : null,
+    pnlUsd,
+    label: unitLabel(u, label),
+  };
+}
+
 async function executeClose(
   bot: Bot,
-  p: PositionTpSl,
+  u: Unit,
   kind: TriggerKind,
   pnlPct: number,
   pnlUsd: number,
   label: string,
 ): Promise<void> {
-  const key = posKey(p);
+  const key = u.key;
   if (closing.has(key)) return;
   closing.add(key);
   try {
-    const chainId = p.chainId as SupportedChainId;
-    if (!isSupportedChainId(chainId)) throw new Error(`bad chain ${p.chainId}`);
+    const chainId = u.chainId as SupportedChainId;
+    if (!isSupportedChainId(chainId)) throw new Error(`bad chain ${u.chainId}`);
 
     await notifyAll(
       bot,
-      `🔒 TP/SL confirmed — closing ${label} #${p.tokenId} [${p.protocol}]\n` +
+      `🔒 TP/SL confirmed — closing ${label} [${u.protocol}]\n` +
         `${kind.toUpperCase()} · PnL ${pnlPct >= 0 ? '+' : ''}${pnlPct.toFixed(2)}% (${formatUsd(pnlUsd)})`,
     );
 
-    const result = await closePosition(
-      chainId,
-      BigInt(p.tokenId),
-      p.protocol,
-      p.dex ?? 'uniswap',
-    );
-    recordLedger({
-      chainId,
-      tokenId: p.tokenId,
-      kind: 'withdrawal',
-      usd: result.withdrawalUsd - result.feesPortionUsd,
-      amountHuman: result.amount0Human + result.amount1Human,
-      txHash: result.hash,
-    });
-    if (result.feesPortionUsd > 0) {
+    const record = (tokenId: string, r: { withdrawalUsd: number; feesPortionUsd: number; amount0Human: number; amount1Human: number; hash: string }) => {
       recordLedger({
         chainId,
-        tokenId: p.tokenId,
-        kind: 'fee_claim',
-        usd: result.feesPortionUsd,
-        txHash: result.hash,
+        tokenId,
+        kind: 'withdrawal',
+        usd: r.withdrawalUsd - r.feesPortionUsd,
+        amountHuman: r.amount0Human + r.amount1Human,
+        txHash: r.hash,
       });
+      if (r.feesPortionUsd > 0) {
+        recordLedger({ chainId, tokenId, kind: 'fee_claim', usd: r.feesPortionUsd, txHash: r.hash });
+      }
+      markClosed(chainId, tokenId);
+    };
+
+    let received0 = 0;
+    let received1 = 0;
+    let withdrawalUsd = 0;
+    let symbol0 = '';
+    let symbol1 = '';
+    let txLink = '';
+
+    if (u.ladderId) {
+      // Every rung, sequentially — a partial close leaves the ladder unbalanced, so a
+      // failure is surfaced rather than reported as success.
+      const res = await closeLadder(
+        chainId,
+        u.ladderId,
+        u.tokenIds.map((id) => ({ tokenId: BigInt(id), protocol: u.protocol, dex: u.dex })),
+      );
+      for (const c of res.closed) record(c.tokenId.toString(), { ...c, hash: c.hash });
+      received0 = res.closed.reduce((a, c) => a + c.amount0Human, 0);
+      received1 = res.closed.reduce((a, c) => a + c.amount1Human, 0);
+      withdrawalUsd = res.withdrawalUsd;
+      symbol0 = res.closed[0]?.symbol0 ?? '';
+      symbol1 = res.closed[0]?.symbol1 ?? '';
+      txLink = res.closed[res.closed.length - 1]?.txLink ?? '';
+      if (res.failed.length > 0) {
+        throw new Error(
+          `closed ${res.closed.length}/${u.tokenIds.length} rungs — still open: ` +
+            res.failed.map((f) => `#${f.tokenId} (${f.error})`).join('; '),
+        );
+      }
+    } else {
+      const r = await closePosition(chainId, BigInt(u.tokenIds[0]), u.protocol, u.dex);
+      record(u.tokenIds[0], { ...r, hash: r.hash });
+      received0 = r.amount0Human;
+      received1 = r.amount1Human;
+      withdrawalUsd = r.withdrawalUsd;
+      symbol0 = r.symbol0;
+      symbol1 = r.symbol1;
+      txLink = r.txLink;
     }
-    markClosed(chainId, p.tokenId);
-    setPositionTpSl(chainId, p.tokenId, { enabled: false });
+
+    for (const id of u.tokenIds) setPositionTpSl(chainId, id, { enabled: false });
 
     await notifyAll(
       bot,
-      `✅ TP/SL closed ${label} #${p.tokenId} [${kind.toUpperCase()}]\n` +
-        `Received ~${result.amount0Human.toFixed(6)} ${result.symbol0} + ` +
-        `${result.amount1Human.toFixed(6)} ${result.symbol1}\n` +
-        `~${formatUsd(result.withdrawalUsd)}\n` +
-        `tx: ${result.txLink}\n` +
+      `✅ TP/SL closed ${label} [${kind.toUpperCase()}]\n` +
+        `Received ~${received0.toFixed(6)} ${symbol0} + ${received1.toFixed(6)} ${symbol1}\n` +
+        `~${formatUsd(withdrawalUsd)}\n` +
+        `tx: ${txLink}\n` +
         `_(leftover tokens: /tokens if needed)_`,
     );
   } catch (e) {
@@ -177,7 +296,8 @@ async function executeClose(
     console.error('[tpsl] close failed', key, msg);
     await notifyAll(
       bot,
-      `❌ TP/SL close failed #${p.tokenId}:\n${msg.slice(0, 400)}\nWatching continues — fix or /tp #${p.tokenId} off`,
+      `❌ TP/SL close failed ${label}:\n${msg.slice(0, 400)}\n` +
+        `Watching continues — fix or /tp #${u.tokenIds[0]} off`,
     );
   } finally {
     closing.delete(key);
@@ -199,27 +319,28 @@ async function tick(bot: Bot): Promise<void> {
     const enrolled = listTpSlEnrolledPositions();
     if (!enrolled.length) return;
 
-    // Only chains that enrolled positions use
-    const byChain = new Map<number, PositionTpSl[]>();
-    for (const p of enrolled) {
-      const arr = byChain.get(p.chainId) ?? [];
-      arr.push(p);
-      byChain.set(p.chainId, arr);
+    // Collapse ladders into single units, then group by chain
+    const byChain = new Map<number, Unit[]>();
+    for (const u of unitsFor(enrolled)) {
+      const arr = byChain.get(u.chainId) ?? [];
+      arr.push(u);
+      byChain.set(u.chainId, arr);
     }
 
-    for (const [chainIdNum, positions] of byChain) {
+    for (const [chainIdNum, units] of byChain) {
       if (!isSupportedChainId(chainIdNum)) continue;
       const chainId = chainIdNum as SupportedChainId;
 
-      for (const p of positions) {
-        const key = posKey(p);
+      for (const u of units) {
+        const p = u.head;
+        const key = u.key;
         if (closing.has(key)) continue;
 
         const { tp, sl } = resolveLevels(p);
-        const m = await measurePnl(chainId, p.tokenId, p.protocol, p.dex ?? 'uniswap');
+        const m = await measureUnit(u);
         if (!m) {
-          // Position gone — unenroll
-          setPositionTpSl(chainId, p.tokenId, { enabled: false });
+          // Position gone — unenroll every rung
+          for (const id of u.tokenIds) setPositionTpSl(chainId, id, { enabled: false });
           pending.delete(key);
           continue;
         }
@@ -233,7 +354,7 @@ async function tick(bot: Bot): Promise<void> {
             pending.delete(key);
             await notifyAll(
               bot,
-              `↩️ TP/SL cancelled for ${m.label} #${p.tokenId}\n` +
+              `↩️ TP/SL cancelled for ${m.label}\n` +
                 `PnL back to ${m.pnlPct != null ? `${m.pnlPct >= 0 ? '+' : ''}${m.pnlPct.toFixed(2)}%` : 'n/a'} ` +
                 `(need TP +${tp}% / SL -${sl}%)`,
             );
@@ -255,7 +376,7 @@ async function tick(bot: Bot): Promise<void> {
           await notifyAll(
             bot,
             `⚠️ TP/SL trigger (${hit.toUpperCase()}) — rechecking in 5s\n` +
-              `${m.label} #${p.tokenId} [${p.protocol}] · ${CHAINS[chainId].name}\n` +
+              `${m.label} [${p.protocol}] · ${CHAINS[chainId].name}\n` +
               `PnL ${m.pnlPct != null ? `${m.pnlPct >= 0 ? '+' : ''}${m.pnlPct.toFixed(2)}%` : 'n/a'} ` +
               `(${formatUsd(m.pnlUsd)})\n` +
               `Levels: TP +${tp}% · SL -${sl}%\n` +
@@ -264,7 +385,7 @@ async function tick(bot: Bot): Promise<void> {
 
           // Dedicated recheck after 5s (don't wait for next 30s tick)
           setTimeout(() => {
-            void recheckAndMaybeClose(bot, p, hit, tp, sl);
+            void recheckAndMaybeClose(bot, u, hit, tp, sl);
           }, CONFIRM_MS);
           continue;
         }
@@ -281,19 +402,20 @@ async function tick(bot: Bot): Promise<void> {
 
 async function recheckAndMaybeClose(
   bot: Bot,
-  p: PositionTpSl,
+  u: Unit,
   expected: TriggerKind,
   tp: number,
   sl: number,
 ): Promise<void> {
-  const key = posKey(p);
+  const key = u.key;
   const pend = pending.get(key);
   if (!pend || pend.kind !== expected) return;
   if (closing.has(key)) return;
 
-  // Re-read enrollment
-  const still = listTpSlEnrolledPositions().find(
-    (x) => x.chainId === p.chainId && x.tokenId === p.tokenId,
+  // Re-read enrollment — any rung still enrolled keeps the unit alive
+  const enrolled = listTpSlEnrolledPositions();
+  const still = enrolled.some(
+    (x) => x.chainId === u.chainId && u.tokenIds.includes(x.tokenId),
   );
   if (!still) {
     pending.delete(key);
@@ -304,11 +426,11 @@ async function recheckAndMaybeClose(
     return;
   }
 
-  const chainId = p.chainId as SupportedChainId;
-  const m = await measurePnl(chainId, p.tokenId, p.protocol, p.dex ?? 'uniswap');
+  const chainId = u.chainId as SupportedChainId;
+  const m = await measureUnit(u);
   if (!m) {
     pending.delete(key);
-    setPositionTpSl(chainId, p.tokenId, { enabled: false });
+    for (const id of u.tokenIds) setPositionTpSl(chainId, id, { enabled: false });
     return;
   }
 
@@ -320,14 +442,14 @@ async function recheckAndMaybeClose(
     );
     await notifyAll(
       bot,
-      `↩️ TP/SL not confirmed for ${m.label} #${p.tokenId}\n` +
+      `↩️ TP/SL not confirmed for ${m.label}\n` +
         `After 5s PnL is ${m.pnlPct != null ? `${m.pnlPct >= 0 ? '+' : ''}${m.pnlPct.toFixed(2)}%` : 'n/a'} — still watching`,
     );
     return;
   }
 
   // Persist → close
-  await executeClose(bot, p, expected, m.pnlPct ?? 0, m.pnlUsd, m.label);
+  await executeClose(bot, u, expected, m.pnlPct ?? 0, m.pnlUsd, m.label);
 }
 
 export function startTpslWatcher(bot: Bot): void {

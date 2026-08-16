@@ -28,6 +28,59 @@ export type CloseResult = {
   dex?: DexId;
 };
 
+export type CloseLadderResult = {
+  ladderId: string;
+  /** one entry per rung that closed successfully, in the order attempted */
+  closed: CloseResult[];
+  /** rungs that could not be closed — the ladder is partially dismantled if non-empty */
+  failed: { tokenId: bigint; error: string }[];
+  amount0: bigint;
+  amount1: bigint;
+  withdrawalUsd: number;
+  feesPortionUsd: number;
+};
+
+/**
+ * Close every rung of a bid-ask ladder.
+ *
+ * Sequential on purpose: the caller snapshots wallet balances around this to derive the
+ * auto-swap delta, and concurrent closes would interleave those balances. Each rung gets
+ * one retry, and any rung that still fails is reported rather than swallowed — a
+ * half-closed ladder needs the user's attention, not a silent success.
+ */
+export async function closeLadder(
+  chainId: SupportedChainId,
+  ladderId: string,
+  rungs: { tokenId: bigint; protocol: 'v3' | 'v4'; dex: DexId }[],
+): Promise<CloseLadderResult> {
+  const closed: CloseResult[] = [];
+  const failed: { tokenId: bigint; error: string }[] = [];
+
+  for (const r of rungs) {
+    let last: unknown;
+    let ok = false;
+    for (let attempt = 0; attempt < 2 && !ok; attempt += 1) {
+      try {
+        closed.push(await closePosition(chainId, r.tokenId, r.protocol, r.dex));
+        ok = true;
+      } catch (e) {
+        last = e;
+      }
+    }
+    if (!ok) failed.push({ tokenId: r.tokenId, error: shortErr(last) });
+  }
+
+  return {
+    ladderId,
+    closed,
+    failed,
+    amount0: closed.reduce((a, c) => a + c.amount0, 0n),
+    amount1: closed.reduce((a, c) => a + c.amount1, 0n),
+    withdrawalUsd: closed.reduce((a, c) => a + c.withdrawalUsd, 0),
+    feesPortionUsd: closed.reduce((a, c) => a + c.feesPortionUsd, 0),
+  };
+}
+
 const MAX_UINT128 = (1n << 128n) - 1n;
 
 function shortErr(e: unknown): string {
