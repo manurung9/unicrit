@@ -187,7 +187,7 @@ console.log('\nmirror ask: anchor + span derived from the bid');
     `anchor ${deep.anchorTick} vs floor ${floorTick}`);
   check('anchoring away from spot is flagged', deep.anchoredBelowSpot);
   check(
-    '50% bid → ~100% ask',
+    'fully filled: 50% bid → ~100% ask',
     Math.abs(deep.ceilingRatio - 2) < 0.02,
     `ceilingRatio ${deep.ceilingRatio.toFixed(3)}`,
   );
@@ -208,8 +208,30 @@ console.log('\nmirror ask: anchor + span derived from the bid');
   });
   check('inside the ladder, ask anchors at spot', half.anchorTick === mcapTick(700e3));
   check('half-filled flip is not flagged as anchored below spot', !half.anchoredBelowSpot);
-  check('span is still the bid span', Math.abs(half.ceilingRatio - 2) < 0.02,
-    `${half.ceilingRatio.toFixed(3)}`);
+  // The ceiling is the bid's top, not a fixed span: 700k → 1M is +43%, not +100%. Spanning
+  // the full width would reach 1.4M — past where the trade started.
+  check(
+    'half-filled at 700k: ask ends at the bid open, ~+43%',
+    Math.abs(half.ceilingRatio - 1e6 / 700e3) < 0.02,
+    `${((half.ceilingRatio - 1) * 100).toFixed(1)}%`,
+  );
+  const halfCeiling = 700e3 * half.ceilingRatio;
+  check(
+    'half-filled ceiling is 1M, not 1.4M',
+    Math.abs(halfCeiling - 1e6) / 1e6 < 0.02,
+    `${(halfCeiling / 1e6).toFixed(3)}M`,
+  );
+
+  // Price back above where the bid opened: nothing left to retrace, fixed width applies.
+  const whole = resolveAskRange({
+    mode: 'mirror',
+    askWidthPercent: 30,
+    currentTick: mcapTick(1.2e6),
+    bidRungs,
+    askIsToken0: true,
+  });
+  check('above the bid open, mirror falls back to fixed', whole.fellBackToFixed);
+  check('fallback keeps the literal upside', Math.abs(whole.ceilingRatio - 1.3) < 1e-9);
 
   // Other token order: bid runs to higher ticks, ask to lower.
   const bidUp = computeLadder({
@@ -252,12 +274,12 @@ console.log('\nmirror ask: anchor + span derived from the bid');
   const ask30 = resolveAskRange({
     mode: 'mirror',
     askWidthPercent: 30,
-    currentTick: mcapTick(650e3),
+    currentTick: mcapTick(600e3), // below the 700k floor → fully filled
     bidRungs: bid30,
     askIsToken0: true,
   });
   check(
-    '30% bid → ~43% ask',
+    'fully filled 30% bid → ~43% ask',
     Math.abs(ask30.ceilingRatio - 1 / 0.7) < 0.02,
     `${((ask30.ceilingRatio - 1) * 100).toFixed(1)}%`,
   );

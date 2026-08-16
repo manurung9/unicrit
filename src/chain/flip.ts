@@ -176,22 +176,32 @@ export function askUpsideToWidthPercent(upsidePercent: number): number {
 }
 
 /**
- * Where the ask ladder starts and how far it reaches, derived from the bid it replaces.
+ * Where the ask ladder starts and where it ends, derived from the bid it replaces.
  *
- * Two rules, both of which fall out of tick space cleanly:
+ * The sell ladder is the bid's path in reverse, so both edges come from the bid:
  *
- * **Anchor at the deeper of {current price, the bid's floor}.** If price has traded
- * through the bottom of the bid, the ask starts at that floor rather than at spot —
- * selling from a flush low would lock in the loss the ladder just took. If the flip
+ * **Start at the deeper of {current price, the bid's floor}.** If price traded through
+ * the bottom of the bid, the ask starts at that floor rather than at spot — selling up
+ * from a flush low would lock in the drawdown the ladder just absorbed. If the flip
  * happens with price still inside the ladder (a half-filled flip the user chose to take),
- * the floor is behind us and the anchor is simply current price. One max/min expresses
- * both: take whichever tick sits further in the ask's direction. It also self-corrects if
- * price rallies between the close and the mint — the anchor follows spot back up.
+ * the floor is behind us and the start is simply spot. One max/min covers both: take
+ * whichever tick sits further in the ask's direction. It also self-corrects when price
+ * moves between the close and the mint.
  *
- * **Span the same ticks as the bid.** A 50% bid drawdown needs a 100% rally to undo it,
- * a 30% bid needs 42.9%, and so on — that is the same relation in price, and in tick
- * space it is simply "the same number of ticks, mirrored". Anchored at the bid's floor,
- * the ask retraces exactly the range the bid bought through: 1M→500k becomes 500k→1M.
+ * **End at the bid's top — where the bid was opened.** That is the price the position is
+ * trying to get back to, so it is the ceiling regardless of how far down the fill got.
+ * The span is therefore whatever retrace remains, not a fixed percentage:
+ *
+ *   1M→500k bid, filled to 450k   →  ask 500k → 1M   (the whole range; a 50% bid does
+ *                                                     need a 100% ask to undo it)
+ *   1M→500k bid, flipped at 700k  →  ask 700k → 1M   (+43%, the retrace that is left)
+ *
+ * Only when the bid is fully filled do "span the same ticks" and "reach the bid's top"
+ * coincide. Half-filled, spanning the full width would put the ceiling at 1.4M — above
+ * where the trade started, selling the last rungs into a price the position never needs.
+ *
+ * If price is already above the bid's top there is no retrace left to define a range, so
+ * the caller's fixed width takes over (see resolveAskRange).
  *
  * Tick direction depends on token order, so nothing here assumes the meme is token0: the
  * ask always runs in the direction where the deposited base gains value.
@@ -209,19 +219,23 @@ export function deriveAskRange(params: {
   ) as { tickLower: number; tickUpper: number }[];
   if (bounds.length === 0) return null;
 
-  // The bid's far edge is its floor: the boundary furthest in the bid's direction, which
-  // is the opposite of the ask's.
-  const bidFarEdge = params.askIsToken0
+  const up = params.askIsToken0;
+  // The bid's floor is furthest in the bid's direction; its top is where it was opened.
+  const bidFloor = up
     ? Math.min(...bounds.map((r) => r.tickLower))
     : Math.max(...bounds.map((r) => r.tickUpper));
+  const bidTop = up
+    ? Math.max(...bounds.map((r) => r.tickUpper))
+    : Math.min(...bounds.map((r) => r.tickLower));
 
-  // Widest rung spans the whole bid range, so its span is the ladder's span.
-  const spanTicks = Math.max(...bounds.map((r) => Math.abs(r.tickUpper - r.tickLower)));
+  const anchorTick = up
+    ? Math.max(params.currentTick, bidFloor)
+    : Math.min(params.currentTick, bidFloor);
+
+  // Retrace left between here and where the bid started. Non-positive means price is at
+  // or above the bid's top — nothing left to retrace, so let the fixed width decide.
+  const spanTicks = up ? bidTop - anchorTick : anchorTick - bidTop;
   if (!(spanTicks > 0)) return null;
-
-  const anchorTick = params.askIsToken0
-    ? Math.max(params.currentTick, bidFarEdge)
-    : Math.min(params.currentTick, bidFarEdge);
 
   // computeSingleSidedRange derives its span from ticksForPriceRatio(1 − w/100), so invert
   // that to ask for an exact tick count instead of a percentage.
@@ -311,6 +325,8 @@ export type AskRangePlan = {
   anchoredBelowSpot: boolean;
   /** upside from the anchor to the ceiling, as a price ratio (1.5 = +50%) */
   ceilingRatio: number;
+  /** mirror was asked for but there was no retrace left, so the fixed width applied */
+  fellBackToFixed: boolean;
 };
 
 /**
@@ -337,6 +353,7 @@ export function resolveAskRange(params: {
         mode: 'mirror',
         anchoredBelowSpot: derived.anchorTick !== params.currentTick,
         ceilingRatio: 1 / (1 - derived.widthPercent / 100),
+        fellBackToFixed: false,
       };
     }
   }
@@ -345,6 +362,9 @@ export function resolveAskRange(params: {
     mode: 'fixed',
     anchoredBelowSpot: false,
     ceilingRatio: 1 + params.askWidthPercent / 100,
+    // Price is already at or above where the bid opened: the trade is whole, there is no
+    // retrace to define a ceiling, and the fixed width is the only sensible target left.
+    fellBackToFixed: params.mode === 'mirror',
   };
 }
 

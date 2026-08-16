@@ -434,11 +434,10 @@ export async function executeFlipLadder(params: {
     `🔁 Flipped to ask · gen ${generation + 1}\n` +
       `Sold-side ladder: ${rungCount} rungs, ` +
       (flip.askPlan.mode === 'mirror'
-        ? `retracing the bid` +
-          (flip.askPlan.anchoredBelowSpot
-            ? ` from its floor (price is below it, so the ask starts there, not at spot)`
-            : ` from spot`) +
-          ` up to +${((flip.askPlan.ceilingRatio - 1) * 100).toFixed(0)}%`
+        ? (flip.askPlan.anchoredBelowSpot
+            ? `from the bid's floor (price is below it, so the ask starts there, not at spot)`
+            : `from spot`) +
+          ` up to where the bid opened — +${((flip.askPlan.ceilingRatio - 1) * 100).toFixed(0)}%`
         : `ceiling +${askWidthPercent}% from spot`) +
       `, weighted toward the top\n` +
       `Redeployed ${baseHuman.toFixed(6)} ${baseMeta.symbol} (bid was ${(flip.filled * 100).toFixed(0)}% filled)\n` +
@@ -569,7 +568,7 @@ export async function resumePendingFlip(params: {
 
   await notify(
     `🔁 Ask ladder recovered · gen ${pending.generation + 1}\n` +
-      `${rungCount} rungs, ${pending.askWidthMode === 'mirror' ? 'retracing the bid' : `ceiling +${pending.askWidthPercent}%`}\n` +
+      `${rungCount} rungs, ${pending.askWidthMode === 'mirror' ? 'retracing to the bid open' : `ceiling +${pending.askWidthPercent}%`}\n` +
       `Redeployed ${humanToFloat(amount, meta.decimals).toFixed(6)} ${meta.symbol}` +
       (amount < parked ? ` (wallet held less than parked — basis prorated)` : '') +
       `\nCost basis ${formatUsd(basis)} carried\n` +

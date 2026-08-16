@@ -367,7 +367,10 @@ export function createBot(): Bot {
     const mode = ctx.match![1] as 'mirror' | 'fixed';
     setUserPrefs(ctx.from!.id, { askWidthMode: mode });
     await ctx.answerCallbackQuery({
-      text: mode === 'mirror' ? 'Ask retraces the bid ✓' : 'Ask uses a fixed % ✓',
+      text:
+        mode === 'mirror'
+          ? 'Ask retraces back to the bid open ✓'
+          : 'Ask uses a fixed % above spot ✓',
     });
     await replySettings(ctx, true);
   });
@@ -2524,11 +2527,13 @@ export function createBot(): Bot {
         askPlanLine =
           `New ladder: ${LADDER_RUNGS} rungs, ` +
           (plan.mode === 'mirror'
-            ? plan.anchoredBelowSpot
-              ? `starting at the bid's floor (price is below it) and retracing ` +
-                `its full range — +${up}% from there.\n`
-              : `from spot up to +${up}%, retracing the bid.\n`
-            : `from spot up to +${prefs.askWidthPercent}%.\n`);
+            ? (plan.anchoredBelowSpot
+                ? `starting at the bid's floor (price is below it)`
+                : `starting at spot`) +
+              ` and running up to where the bid opened — +${up}% from there.\n`
+            : (plan.fellBackToFixed
+                ? `price is already back above the bid's open, so no retrace is left: `
+                : ``) + `from spot up to +${prefs.askWidthPercent}%.\n`);
       }
     } catch {
       /* preview optional */
@@ -5252,12 +5257,14 @@ async function replySettings(ctx: Context, edit = false): Promise<void> {
     `  buys slowly near spot, heavily into a deep flush. v3 pools stay Spot.\n` +
     `Ask range (flip): ${
       prefs.askWidthMode === 'mirror'
-        ? `Mirror — retrace the bid (${prefs.widthPercent}% bid → +${(100 / (1 - prefs.widthPercent / 100) - 100).toFixed(0)}% ask)`
-        : `Fixed +${prefs.askWidthPercent}% from spot`
+        ? `Retrace — sell back up to where the bid opened`
+        : `Fixed +${prefs.askWidthPercent}% from here`
     }\n` +
-    `  Mirror anchors the sell ladder at the bid's floor when price is below it, and\n` +
-    `  spans the same range back up — so it can always reach your entry. Fixed sells a\n` +
-    `  set % above spot, which after a deep fill may top out under your entry.\n` +
+    `  Retrace starts at the bid's floor when price is below it (else at spot) and ends\n` +
+    `  at the bid's top: a ${prefs.widthPercent}% bid filled to the bottom becomes a ` +
+    `+${(100 / (1 - prefs.widthPercent / 100) - 100).toFixed(0)}% ask,\n` +
+    `  a half-filled one becomes just the retrace that is left. Fixed sells a set % above\n` +
+    `  here instead, which after a deep fill can top out below your entry.\n` +
     `  Either way it is weighted toward the top: thin into a bounce, heavy into a rip.\n` +
     `Auto-flip: ${prefs.autoFlip ? `ON at ${prefs.autoFlipFillPercent}% filled` : 'OFF (tap 🔁 Flip in /list)'}\n` +
     `Size: ${sizeLine}\n` +
@@ -5314,8 +5321,8 @@ async function replySettings(ctx: Context, edit = false): Promise<void> {
     .text(mark(prefs.strategy === 'bidask', 'Bid-Ask'), 'set:strategy:bidask')
     .row()
     // Ask side (flip)
-    .text(mark(prefs.askWidthMode === 'mirror', 'Ask: Mirror bid'), 'set:askmode:mirror')
-    .text(mark(prefs.askWidthMode === 'fixed', 'Ask: Fixed'), 'set:askmode:fixed')
+    .text(mark(prefs.askWidthMode === 'mirror', 'Ask: Retrace'), 'set:askmode:mirror')
+    .text(mark(prefs.askWidthMode === 'fixed', 'Ask: Fixed %'), 'set:askmode:fixed')
     .row()
     .text(mark(prefs.askWidthPercent === 20, 'Ask 20%'), 'set:askwidth:20')
     .text(mark(prefs.askWidthPercent === 30, 'Ask 30%'), 'set:askwidth:30')
