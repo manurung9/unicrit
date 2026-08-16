@@ -149,6 +149,93 @@ export function computeLadderFill(
   };
 }
 
+/**
+ * Convert a literal upside target into the width `computeSingleSidedRange` expects.
+ *
+ * That function derives its span from `ticksForPriceRatio(1 − width/100)` — the tick
+ * distance of a *downward* move — and the token0 branch applies that same distance
+ * upward. So the span is symmetric in ticks, not in price: a 30% width lands the ceiling
+ * at 1/0.70 = +42.9%, and 50% at +100%. Below market it reads literally (−30%), above it
+ * does not.
+ *
+ * On the ask side the number is a sell target, so it has to mean what it says. Solving
+ * 1/(1 − w/100) = 1 + upside/100 gives the width that puts the ceiling exactly there:
+ *
+ *   ask 30% → width 23.08 → ceiling +30%
+ *   ask 50% → width 33.33 → ceiling +50%
+ *
+ * The bid path is deliberately left alone — it is already literal, and changing it would
+ * silently move every existing user's range.
+ */
+export function askUpsideToWidthPercent(upsidePercent: number): number {
+  const up = 1 + upsidePercent / 100;
+  if (!(up > 1)) return upsidePercent;
+  const w = (1 - 1 / up) * 100;
+  // computeSingleSidedRange rejects >= 100; an upside beyond ~10x saturates near it.
+  return Math.min(99, Math.max(0.1, w));
+}
+
+/** Attempts and backoff for the ask mint. The bid is already closed by this point. */
+export const ASK_MINT_ATTEMPTS = 3;
+const ASK_MINT_BACKOFF_MS = [2_000, 5_000];
+
+/**
+ * Mint the ask ladder, retrying on failure.
+ *
+ * Worth retrying because the common failures here are transient and self-correcting: the
+ * pool tick moves between the close and the mint so a rung lands in range, an RPC times
+ * out, or the nonce lags right after a burst of close transactions. `mintV4SingleSided`
+ * re-reads the tick and rebuilds every rung on each call, so a retry is a fresh attempt
+ * at current price rather than a replay of a stale range.
+ *
+ * Shared by the flip itself and by the resume path, so a retry from a button takes the
+ * same route as the original.
+ */
+export async function mintAskLadder(params: {
+  chainId: SupportedChainId;
+  poolAddress: string;
+  depositToken: Address;
+  amount: bigint;
+  askWidthPercent: number;
+  protocol: 'v3' | 'v4';
+  dex: DexId;
+  poolKey?: V4PoolKey;
+  poolId?: `0x${string}`;
+}): Promise<MintResult> {
+  const widthPercent = askUpsideToWidthPercent(params.askWidthPercent);
+  let last: unknown;
+
+  for (let attempt = 0; attempt < ASK_MINT_ATTEMPTS; attempt += 1) {
+    try {
+      return await mintSingleSided({
+        chainId: params.chainId,
+        poolAddress: params.poolAddress,
+        depositToken: params.depositToken,
+        // Ignored — depositAmountRaw wins — but the signature requires them.
+        balancePercent: 100,
+        sizeMode: 'percent',
+        fixedAmountHuman: 0,
+        depositAmountRaw: params.amount,
+        widthPercent,
+        strategy: 'bidask',
+        protocol: params.protocol,
+        dex: params.dex,
+        poolKey: params.poolKey,
+        poolId: params.poolId,
+      });
+    } catch (e) {
+      last = e;
+      const msg = e instanceof Error ? e.message : String(e);
+      console.warn(
+        `[flip] ask mint attempt ${attempt + 1}/${ASK_MINT_ATTEMPTS} failed: ${msg.slice(0, 200)}`,
+      );
+      const wait = ASK_MINT_BACKOFF_MS[attempt];
+      if (wait != null) await new Promise((r) => setTimeout(r, wait));
+    }
+  }
+  throw last instanceof Error ? last : new Error(String(last));
+}
+
 export type FlipResult = {
   close: CloseLadderResult;
   mint: MintResult;
@@ -297,17 +384,12 @@ export async function flipLadderToAsk(params: {
 
   let mint: MintResult;
   try {
-    mint = await mintSingleSided({
+    mint = await mintAskLadder({
       chainId,
       poolAddress: params.poolAddress,
       depositToken: fill.baseToken,
-      // Ignored — depositAmountRaw wins — but the signature requires them.
-      balancePercent: 100,
-      sizeMode: 'percent',
-      fixedAmountHuman: 0,
-      depositAmountRaw: baseRecovered,
-      widthPercent: askWidthPercent,
-      strategy: 'bidask',
+      amount: baseRecovered,
+      askWidthPercent,
       protocol,
       dex,
       poolKey: params.poolKey,

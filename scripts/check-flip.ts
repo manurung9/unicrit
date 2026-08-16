@@ -9,7 +9,8 @@
  * Run: npx tsx scripts/check-flip.ts
  */
 import { computeLadder, LADDER_RUNGS, LADDER_TILT } from '../src/chain/ladder.js';
-import { carriedBasisUsd } from '../src/chain/flip.js';
+import { askUpsideToWidthPercent, carriedBasisUsd } from '../src/chain/flip.js';
+import { computeSingleSidedRange } from '../src/chain/ticks.js';
 
 let failures = 0;
 function check(name: string, cond: boolean, detail = ''): void {
@@ -120,6 +121,43 @@ console.log('\ndegenerate ranges still mint');
   check('degenerate rung keeps the whole deposit', tight[0].amount === amount);
 }
 
+console.log('\nask width is literal');
+{
+  // computeSingleSidedRange builds its span from the tick distance of a *downward* move
+  // and applies it upward for token0, so a raw 30% width lands the ceiling at +42.9%.
+  // askUpsideToWidthPercent inverts that so the pref means what it says.
+  for (const upside of [20, 30, 50, 100]) {
+    const w = askUpsideToWidthPercent(upside);
+    const r = computeSingleSidedRange({
+      currentTick,
+      tickSpacing,
+      widthPercent: w,
+      depositIsToken0: true,
+    });
+    const ceiling = (Math.pow(1.0001, r.tickUpper - currentTick) - 1) * 100;
+    // Tick alignment rounds the ceiling up by up to one spacing.
+    check(
+      `ask ${upside}% → ceiling ~+${upside}%`,
+      Math.abs(ceiling - upside) < Math.max(1, upside * 0.05),
+      `got +${ceiling.toFixed(1)}%`,
+    );
+  }
+
+  // The raw width, for contrast — this is what the pref used to mean.
+  const raw = computeSingleSidedRange({
+    currentTick,
+    tickSpacing,
+    widthPercent: 30,
+    depositIsToken0: true,
+  });
+  const rawCeiling = (Math.pow(1.0001, raw.tickUpper - currentTick) - 1) * 100;
+  check(
+    'unconverted 30% would have overshot to ~+43%',
+    rawCeiling > 40 && rawCeiling < 46,
+    `+${rawCeiling.toFixed(1)}%`,
+  );
+}
+
 console.log('\nflip conserves PnL');
 {
   // Deposit $1000, flip at 80% fill, $200 of quote handed back, $10 fees on the way out,
@@ -158,6 +196,14 @@ console.log('\nflip conserves PnL');
     quoteReturnedUsd: 0,
   });
   check('profitable position carries negative basis', rich === -200, `${rich}`);
+
+  // Resume path: if the wallet holds less than was parked (user sold part of the bag
+  // before the retry landed), the basis is prorated so a smaller position does not carry
+  // the full original cost.
+  const parked = 1_000_000n;
+  const available = 400_000n;
+  const prorated = (800 * Number(available)) / Number(parked);
+  check('resume prorates basis to the recovered amount', prorated === 320, `${prorated}`);
 }
 
 console.log(

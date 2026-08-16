@@ -98,7 +98,11 @@ import {
 } from '../db/index.js';
 import { LADDER_RUNGS } from '../chain/ladder.js';
 import { computeLadderFill, ladderAvgPriceUsd } from '../chain/flip.js';
-import { executeFlipLadder } from './flipService.js';
+import {
+  executeFlipLadder,
+  findPendingFlip,
+  resumePendingFlip,
+} from './flipService.js';
 import {
   computeLadderPnl,
   computePositionPnl,
@@ -2504,7 +2508,7 @@ export function createBot(): Bot {
     const text =
       `🔁 Flip bid → ask?\n\n` +
       fillLine +
-      `New ladder: ${prefs.askWidthPercent}% above market, ${LADDER_RUNGS} rungs, ` +
+      `New ladder: ${LADDER_RUNGS} rungs from spot up to +${prefs.askWidthPercent}%, ` +
       `weighted toward the top — sells thin into the first bounce, heavy into a rip.\n\n` +
       `Cost basis carries over, so PnL stays continuous instead of resetting to spot.`;
     try {
@@ -2537,7 +2541,43 @@ export function createBot(): Bot {
         await ctx.reply(t, { link_preview_options: { is_disabled: true } });
       },
     });
-    if (!res.ok) await ctx.reply(res.message);
+    if (!res.ok) {
+      // A parked flip gets a button — the watcher will also retry on its own, but the
+      // user should not have to wait for a tick to try again.
+      const kb = res.pendingFlipId
+        ? new InlineKeyboard().text('🔁 Retry ask', `flipretry:${res.pendingFlipId}`)
+        : undefined;
+      await ctx.reply(res.message, { reply_markup: kb });
+    }
+  });
+
+  bot.callbackQuery(/^flipretry:(pf_[A-Za-z0-9_]+)$/, async (ctx) => {
+    if (!(await requireAuth(ctx))) return;
+    const id = ctx.match![1]!;
+    const pending = findPendingFlip(id);
+    if (!pending) {
+      await ctx.answerCallbackQuery({ text: 'Already resumed or dropped' });
+      return;
+    }
+    await ctx.answerCallbackQuery({ text: 'Retrying ask mint…' });
+    try {
+      await ctx.editMessageText('⏳ Retrying the ask mint…');
+    } catch {
+      await ctx.reply('⏳ Retrying the ask mint…');
+    }
+    const res = await resumePendingFlip({
+      pending,
+      notify: async (t) => {
+        await ctx.reply(t, { link_preview_options: { is_disabled: true } });
+      },
+    });
+    if (!res.ok) {
+      const still = findPendingFlip(id);
+      const kb = still
+        ? new InlineKeyboard().text('🔁 Retry ask', `flipretry:${id}`)
+        : undefined;
+      await ctx.reply(res.message, { reply_markup: kb });
+    }
   });
 
   bot.callbackQuery(/^closego:(v3|v4):(uni|pcs):(\d+)$/, async (ctx) => {
@@ -5176,7 +5216,7 @@ async function replySettings(ctx: Context, edit = false): Promise<void> {
     `Strategy: ${prefs.strategy === 'bidask' ? `Bid-Ask (${LADDER_RUNGS} rungs, v4 only)` : 'Spot (1 position)'}\n` +
     `  Bid-Ask stacks ${LADDER_RUNGS} positions weighted toward the far edge —\n` +
     `  buys slowly near spot, heavily into a deep flush. v3 pools stay Spot.\n` +
-    `Ask width (flip): ${prefs.askWidthPercent}%\n` +
+    `Ask width (flip): ${prefs.askWidthPercent}% (ceiling ~+${prefs.askWidthPercent}% from spot)\n` +
     `  Range above market for the ask ladder a flip mints — weighted toward the top,\n` +
     `  so it sells thin into the first bounce and heavy into a rip.\n` +
     `Auto-flip: ${prefs.autoFlip ? `ON at ${prefs.autoFlipFillPercent}% filled` : 'OFF (tap 🔁 Flip in /list)'}\n` +

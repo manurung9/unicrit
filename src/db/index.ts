@@ -218,6 +218,46 @@ type Store = {
   v4_empty_shells?: Record<string, string[]>;
   /** flip audit trail; optional so existing stores load unchanged */
   flips?: FlipRow[];
+  /** flips whose bid closed but whose ask mint has not landed yet */
+  pending_flips?: PendingFlipRow[];
+};
+
+/**
+ * A flip caught between its two transactions: the bid ladder is closed and the tokens are
+ * in the wallet, but the ask ladder was never minted.
+ *
+ * Persisted rather than held in memory because the gap can outlive the process — the
+ * retry may come from a button minutes later or from the watcher after a restart, and the
+ * carried cost basis is not recoverable from the chain.
+ */
+type PendingFlipRow = {
+  id: string;
+  chain_id: number;
+  flip_group_id: string;
+  generation: number;
+  from_ladder_id: string;
+  pool_address: string;
+  pool_id?: string;
+  pool_key?: unknown;
+  protocol: 'v3' | 'v4';
+  dex: DexId;
+  base_token: string;
+  base_amount_raw: string;
+  quote_token: string;
+  quote_left_raw: string;
+  carried_basis_usd: number;
+  withdrawn_usd: number;
+  fees_usd: number;
+  filled: number;
+  ask_width_percent: number;
+  label?: string | null;
+  tp_sl_enabled?: boolean;
+  tp_percent?: number | null;
+  sl_percent?: number | null;
+  attempts: number;
+  last_error?: string;
+  created_at: number;
+  updated_at: number;
 };
 
 let store: Store | null = null;
@@ -977,6 +1017,146 @@ export function recordFlip(f: Omit<FlipRecord, 'createdAt'>): void {
     created_at: Date.now(),
   });
   persist();
+}
+
+export type PendingFlip = {
+  id: string;
+  chainId: number;
+  flipGroupId: string;
+  generation: number;
+  fromLadderId: string;
+  poolAddress: string;
+  poolId?: string;
+  poolKey?: unknown;
+  protocol: 'v3' | 'v4';
+  dex: DexId;
+  baseToken: string;
+  baseAmountRaw: string;
+  quoteToken: string;
+  quoteLeftRaw: string;
+  carriedBasisUsd: number;
+  withdrawnUsd: number;
+  feesUsd: number;
+  filled: number;
+  askWidthPercent: number;
+  label: string | null;
+  tpSlEnabled: boolean;
+  tpPercent: number | null;
+  slPercent: number | null;
+  attempts: number;
+  lastError: string | null;
+  createdAt: number;
+  updatedAt: number;
+};
+
+function mapPendingFlip(r: PendingFlipRow): PendingFlip {
+  return {
+    id: r.id,
+    chainId: r.chain_id,
+    flipGroupId: r.flip_group_id,
+    generation: r.generation,
+    fromLadderId: r.from_ladder_id,
+    poolAddress: r.pool_address,
+    poolId: r.pool_id,
+    poolKey: r.pool_key,
+    protocol: r.protocol === 'v4' ? 'v4' : 'v3',
+    dex: isDexId(r.dex) ? r.dex : 'uniswap',
+    baseToken: r.base_token,
+    baseAmountRaw: r.base_amount_raw,
+    quoteToken: r.quote_token,
+    quoteLeftRaw: r.quote_left_raw,
+    carriedBasisUsd: r.carried_basis_usd,
+    withdrawnUsd: r.withdrawn_usd,
+    feesUsd: r.fees_usd,
+    filled: r.filled,
+    askWidthPercent: r.ask_width_percent,
+    label: r.label ?? null,
+    tpSlEnabled: !!r.tp_sl_enabled,
+    tpPercent: r.tp_percent ?? null,
+    slPercent: r.sl_percent ?? null,
+    attempts: r.attempts,
+    lastError: r.last_error ?? null,
+    createdAt: r.created_at,
+    updatedAt: r.updated_at,
+  };
+}
+
+/** Park a flip whose ask mint failed, so a button or the watcher can resume it. */
+export function recordPendingFlip(
+  p: Omit<PendingFlip, 'id' | 'attempts' | 'lastError' | 'createdAt' | 'updatedAt'> & {
+    lastError?: string;
+  },
+): PendingFlip {
+  const s = load();
+  if (!s.pending_flips) s.pending_flips = [];
+  const now = Date.now();
+  const row: PendingFlipRow = {
+    id: `pf_${p.fromLadderId}_${now.toString(36)}`,
+    chain_id: p.chainId,
+    flip_group_id: p.flipGroupId,
+    generation: p.generation,
+    from_ladder_id: p.fromLadderId,
+    pool_address: p.poolAddress,
+    pool_id: p.poolId,
+    pool_key: p.poolKey,
+    protocol: p.protocol,
+    dex: p.dex,
+    base_token: p.baseToken,
+    base_amount_raw: p.baseAmountRaw,
+    quote_token: p.quoteToken,
+    quote_left_raw: p.quoteLeftRaw,
+    carried_basis_usd: p.carriedBasisUsd,
+    withdrawn_usd: p.withdrawnUsd,
+    fees_usd: p.feesUsd,
+    filled: p.filled,
+    ask_width_percent: p.askWidthPercent,
+    label: p.label,
+    tp_sl_enabled: p.tpSlEnabled,
+    tp_percent: p.tpPercent,
+    sl_percent: p.slPercent,
+    attempts: 0,
+    last_error: p.lastError,
+    created_at: now,
+    updated_at: now,
+  };
+  s.pending_flips.push(row);
+  persist();
+  return mapPendingFlip(row);
+}
+
+/** Pending flips awaiting an ask mint, oldest first. */
+export function listPendingFlips(chainId?: SupportedChainId | null): PendingFlip[] {
+  const s = load();
+  return (s.pending_flips ?? [])
+    .filter((r) => chainId == null || r.chain_id === chainId)
+    .map(mapPendingFlip)
+    .sort((a, b) => a.createdAt - b.createdAt);
+}
+
+export function getPendingFlip(id: string): PendingFlip | null {
+  const s = load();
+  const row = (s.pending_flips ?? []).find((r) => r.id === id);
+  return row ? mapPendingFlip(row) : null;
+}
+
+/** Note a failed resume so the watcher can back off instead of hammering. */
+export function markPendingFlipAttempt(id: string, error: string): void {
+  const s = load();
+  const row = (s.pending_flips ?? []).find((r) => r.id === id);
+  if (!row) return;
+  row.attempts += 1;
+  row.last_error = error.slice(0, 320);
+  row.updated_at = Date.now();
+  persist();
+}
+
+/** Drop a pending flip once its ask ladder is minted (or the user gives up on it). */
+export function clearPendingFlip(id: string): void {
+  const s = load();
+  if (!s.pending_flips) return;
+  const before = s.pending_flips.length;
+  s.pending_flips = s.pending_flips.filter((r) => r.id !== id);
+  if (s.pending_flips.length !== before) persist();
 }
 
 /** Flip history for one lineage, oldest first. */

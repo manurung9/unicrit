@@ -24,7 +24,7 @@ import { closeLadder, closePosition } from '../chain/close.js';
 import { formatPositionLine, getPosition, listPositionsFast } from '../chain/positions.js';
 import { computePositionPnl } from '../pnl/compute.js';
 import { computeLadderFill } from '../chain/flip.js';
-import { executeFlipLadder } from './flipService.js';
+import { executeFlipLadder, resumeAllPendingFlips } from './flipService.js';
 import { formatUsd } from '../price/dexscreener.js';
 
 const POLL_MS = 30_000;
@@ -386,6 +386,17 @@ async function tick(bot: Bot): Promise<void> {
   if (running) return;
   running = true;
   try {
+    // A flip whose ask mint failed left tokens sitting in the wallet with a saved cost
+    // basis. Resuming is the highest-value thing this tick can do — the position is
+    // undeployed and earning nothing — so it runs first, and unconditionally: the user
+    // may have neither TP/SL nor auto-flip on and still be owed the second half of a
+    // flip they asked for.
+    try {
+      await resumeAllPendingFlips((t) => notifyAll(bot, t));
+    } catch (e) {
+      console.error('[flip] resume pass', e);
+    }
+
     // Auto-flip is independent of TP/SL — run it before the early return below.
     try {
       await autoFlipPass(bot);
