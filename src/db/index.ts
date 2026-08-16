@@ -293,7 +293,7 @@ export const DEFAULT_PREFS: UserPrefs = {
   widthPercent: 20,
   strategy: 'spot',
   askWidthMode: 'mirror',
-  askWidthPercent: 30,
+  askWidthPercent: 100,
   autoFlip: false,
   autoFlipFillPercent: 100,
   balancePercent: 50,
@@ -335,6 +335,19 @@ export function parseWidthPercent(v: unknown, fallback = 20): number {
   const n = Number(v);
   if (!Number.isFinite(n) || n <= 0 || n >= 100) return fallback;
   // keep one decimal max for custom e.g. 12.5
+  return Math.round(n * 10) / 10;
+}
+
+/**
+ * Ask-side upside target, 1–1000%.
+ *
+ * Not a width: `parseWidthPercent` caps below 100 because a range cannot span more than
+ * all of the price below spot, but an upside of +100% (sell into a double) or more is
+ * perfectly ordinary — it becomes a 50% width once inverted for the range solver.
+ */
+export function parseUpsidePercent(v: unknown, fallback: number): number {
+  const n = Number(v);
+  if (!Number.isFinite(n) || n <= 0 || n > 1000) return fallback;
   return Math.round(n * 10) / 10;
 }
 
@@ -408,7 +421,7 @@ export function getUserPrefs(telegramUserId: number): UserPrefs {
     widthPercent: parseWidthPercent(p.widthPercent, 20),
     strategy: p.strategy === 'bidask' ? 'bidask' : 'spot',
     askWidthMode: p.askWidthMode === 'fixed' ? 'fixed' : 'mirror',
-    askWidthPercent: parseWidthPercent(p.askWidthPercent, DEFAULT_PREFS.askWidthPercent),
+    askWidthPercent: parseUpsidePercent(p.askWidthPercent, DEFAULT_PREFS.askWidthPercent),
     autoFlip: parseBool(p.autoFlip, DEFAULT_PREFS.autoFlip),
     autoFlipFillPercent: parseFillPercent(
       p.autoFlipFillPercent,

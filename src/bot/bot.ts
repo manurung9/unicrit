@@ -88,6 +88,7 @@ import {
   setPositionTpSl,
   listTpSlEnrolledPositions,
   parseWidthPercent,
+  parseUpsidePercent,
   parseMinTvlUsd,
   groupByLadder,
   listLadderPositions,
@@ -95,6 +96,7 @@ import {
   getFlipLineageFor,
   parseFillPercent,
   type LiquidityStrategy,
+  type AskWidthMode,
 } from '../db/index.js';
 import { LADDER_RUNGS } from '../chain/ladder.js';
 import { computeLadderFill, ladderAvgPriceUsd, resolveAskRange } from '../chain/flip.js';
@@ -352,7 +354,7 @@ export function createBot(): Bot {
 
   bot.callbackQuery(/^set:askwidth:(\d+(?:\.\d+)?)$/, async (ctx) => {
     if (!(await requireAuth(ctx))) return;
-    const w = parseWidthPercent(ctx.match![1], NaN);
+    const w = parseUpsidePercent(ctx.match![1], NaN);
     if (!Number.isFinite(w)) {
       await ctx.answerCallbackQuery({ text: 'Invalid width' });
       return;
@@ -381,8 +383,8 @@ export function createBot(): Bot {
     s.step = 'await_settings_ask_width';
     await ctx.answerCallbackQuery();
     await ctx.reply(
-      'Send ask-side range width % (1–99), e.g. 40\n' +
-        'This is how far above market the flip ladder sells.',
+      'Send the ask-side upside % (1–1000), e.g. 100 to sell into a double.\n' +
+        'This is how far above spot the flip ladder reaches.',
     );
   });
 
@@ -2489,11 +2491,12 @@ export function createBot(): Bot {
     await ctx.answerCallbackQuery();
 
     let fillLine = '';
-    // Show the range the flip will actually mint, not the pref — under Mirror the anchor
-    // and ceiling both depend on where price sits relative to the bid's floor.
-    let askPlanLine =
-      `New ladder: ${LADDER_RUNGS} rungs, ` +
-      (prefs.askWidthMode === 'mirror' ? `retracing the bid.\n` : `+${prefs.askWidthPercent}% above spot.\n`);
+    // The alternative to a retrace is a plain upside target. Default it to 100% — the
+    // "sell into a double from here" case — unless the user has set their own.
+    const fixedPct = prefs.askWidthMode === 'fixed' ? prefs.askWidthPercent : 100;
+    /** null when there is no retrace left to offer */
+    let retraceUp: number | null = null;
+    let askPlanLine = `New ladder: ${LADDER_RUNGS} rungs, weighted toward the top.\n`;
     try {
       const ladderId = getLadderIdFor(s.chainId, tokenId.toString());
       const rungs = ladderId ? listLadderPositions(s.chainId, ladderId, 'open') : [];
@@ -2516,38 +2519,49 @@ export function createBot(): Bot {
         }
 
         const head = members[0];
-        const plan = resolveAskRange({
-          mode: prefs.askWidthMode,
-          askWidthPercent: prefs.askWidthPercent,
+        // Both choices are priced out here so the buttons name real targets, not modes.
+        const retrace = resolveAskRange({
+          mode: 'mirror',
+          askWidthPercent: fixedPct,
           currentTick: head.currentTick,
           bidRungs: rungs,
           askIsToken0: fill.baseToken.toLowerCase() === head.token0.toLowerCase(),
         });
-        const up = ((plan.ceilingRatio - 1) * 100).toFixed(0);
-        askPlanLine =
-          `New ladder: ${LADDER_RUNGS} rungs, ` +
-          (plan.mode === 'mirror'
-            ? (plan.anchoredBelowSpot
-                ? `starting at the bid's floor (price is below it)`
-                : `starting at spot`) +
-              ` and running up to where the bid opened — +${up}% from there.\n`
-            : (plan.fellBackToFixed
-                ? `price is already back above the bid's open, so no retrace is left: `
-                : ``) + `from spot up to +${prefs.askWidthPercent}%.\n`);
+        const up = ((retrace.ceilingRatio - 1) * 100).toFixed(0);
+        retraceUp = retrace.fellBackToFixed ? null : Number(up);
+        askPlanLine = retrace.fellBackToFixed
+          ? `Price is already back above where the bid opened, so there is no retrace ` +
+            `left to aim at — both options sell a set % above spot.\n`
+          : `Retrace: ${LADDER_RUNGS} rungs ` +
+            (retrace.anchoredBelowSpot
+              ? `from the bid's floor (price is below it)`
+              : `from spot`) +
+            ` up to where the bid opened, +${up}% from there.\n` +
+            `Fixed: the same ladder stretched to +${fixedPct}% above spot instead — ` +
+            `further to run, and it keeps selling past your entry.\n`;
       }
     } catch {
       /* preview optional */
     }
 
-    const kb = new InlineKeyboard()
-      .text('✅ Confirm flip', `flipgo:${protocol}:${dexCode(dex)}:${tokenId}`)
-      .row()
-      .text('❌ Cancel', 'close:cancel');
+    // The mode rides in the callback rather than being read back from prefs, so the
+    // button that was tapped is the ladder that gets minted even if prefs change first.
+    const go = `flipgo:${protocol}:${dexCode(dex)}:${tokenId}`;
+    const kb = new InlineKeyboard();
+    if (retraceUp != null) {
+      kb.text(`✅ Retrace (+${retraceUp}%)`, `${go}:r`).row();
+    }
+    kb.text(
+      retraceUp != null ? `📈 +${fixedPct}% from here` : `✅ +${fixedPct}% from here`,
+      `${go}:f${fixedPct}`,
+    ).row();
+    kb.text('❌ Cancel', 'close:cancel');
+
     const text =
       `🔁 Flip bid → ask?\n\n` +
       fillLine +
       askPlanLine +
-      `Weighted toward the top — sells thin into the first bounce, heavy into a rip.\n\n` +
+      `Sells thin into the first bounce, heavy into a rip.\n\n` +
       `Cost basis carries over, so PnL stays continuous instead of resetting to spot.`;
     try {
       await ctx.editMessageText(text, { reply_markup: kb });
@@ -2556,13 +2570,22 @@ export function createBot(): Bot {
     }
   });
 
-  bot.callbackQuery(/^flipgo:(v3|v4):(uni|pcs):(\d+)$/, async (ctx) => {
+  // `:r` = retrace to the bid's open, `:f<pct>` = a literal % above spot. Absent for
+  // older buttons, which fall back to the user's pref.
+  bot.callbackQuery(/^flipgo:(v3|v4):(uni|pcs):(\d+)(?::(r|f\d+(?:\.\d+)?))?$/, async (ctx) => {
     if (!(await requireAuth(ctx))) return;
     const s = syncSessionFromPrefs(ctx.from!.id);
     const protocol = ctx.match![1] as 'v3' | 'v4';
     const dex = parseDexCode(ctx.match![2]);
     const tokenId = BigInt(ctx.match![3]!);
+    const choice = ctx.match![4];
     const prefs = getUserPrefs(ctx.from!.id);
+    const askWidthMode: AskWidthMode =
+      choice === 'r' ? 'mirror' : choice ? 'fixed' : prefs.askWidthMode;
+    const askWidthPercent =
+      choice && choice !== 'r'
+        ? parseUpsidePercent(choice.slice(1), prefs.askWidthPercent)
+        : prefs.askWidthPercent;
     await ctx.answerCallbackQuery({ text: 'Flipping…' });
     try {
       await ctx.editMessageText(`⏳ Flipping ladder to the ask side…`);
@@ -2574,8 +2597,8 @@ export function createBot(): Bot {
       tokenId,
       protocol,
       dex,
-      askWidthMode: prefs.askWidthMode,
-      askWidthPercent: prefs.askWidthPercent,
+      askWidthMode,
+      askWidthPercent,
       notify: async (t) => {
         await ctx.reply(t, { link_preview_options: { is_disabled: true } });
       },
@@ -3522,9 +3545,9 @@ export function createBot(): Bot {
     // Custom ask-side width from /settings
     if (s.step === 'await_settings_ask_width') {
       const n = Number(text.replace(/%/g, '').replace(',', '.').trim());
-      const w = parseWidthPercent(n, NaN);
+      const w = parseUpsidePercent(n, NaN);
       if (!Number.isFinite(w)) {
-        await ctx.reply('Enter a width between 1 and 99 (e.g. 40 or 12.5).');
+        await ctx.reply('Enter an upside between 1 and 1000 (e.g. 100 for a double).');
         return;
       }
       setUserPrefs(ctx.from!.id, { askWidthPercent: w });
@@ -5292,10 +5315,11 @@ async function replySettings(ctx: Context, edit = false): Promise<void> {
     prefs.sizeMode === 'fixed' &&
     !(FIXED_AMOUNT_PRESETS as readonly number[]).includes(prefs.fixedAmountHuman);
   const isCustomMinTvl = !(MIN_TVL_PRESETS as readonly number[]).includes(prefs.minTvlUsd);
-  const isCustomAskWidth = !widthPresets.includes(
-    prefs.askWidthPercent as (typeof widthPresets)[number],
+  const askPresets = [50, 100, 200] as const;
+  const isCustomAskWidth = !askPresets.includes(
+    prefs.askWidthPercent as (typeof askPresets)[number],
   );
-  const customAskWidthLabel = isCustomAskWidth ? `Ask ${prefs.askWidthPercent}%` : 'Ask custom';
+  const customAskWidthLabel = isCustomAskWidth ? `Ask +${prefs.askWidthPercent}%` : 'Ask custom';
   const customWidthLabel = isCustomWidth ? `Custom ${prefs.widthPercent}%` : 'Custom width';
   const customPctLabel = isCustomPct ? `Custom ${prefs.balancePercent}%` : 'Custom %';
   const customFixLabel = isCustomFix ? `Custom ${prefs.fixedAmountHuman}` : 'Custom fix';
@@ -5324,9 +5348,9 @@ async function replySettings(ctx: Context, edit = false): Promise<void> {
     .text(mark(prefs.askWidthMode === 'mirror', 'Ask: Retrace'), 'set:askmode:mirror')
     .text(mark(prefs.askWidthMode === 'fixed', 'Ask: Fixed %'), 'set:askmode:fixed')
     .row()
-    .text(mark(prefs.askWidthPercent === 20, 'Ask 20%'), 'set:askwidth:20')
-    .text(mark(prefs.askWidthPercent === 30, 'Ask 30%'), 'set:askwidth:30')
-    .text(mark(prefs.askWidthPercent === 50, 'Ask 50%'), 'set:askwidth:50')
+    .text(mark(prefs.askWidthPercent === 50, 'Ask +50%'), 'set:askwidth:50')
+    .text(mark(prefs.askWidthPercent === 100, 'Ask +100%'), 'set:askwidth:100')
+    .text(mark(prefs.askWidthPercent === 200, 'Ask +200%'), 'set:askwidth:200')
     .text(mark(isCustomAskWidth, customAskWidthLabel), 'set:askwidth:custom')
     .row()
     .text(
