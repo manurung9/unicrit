@@ -43,10 +43,19 @@ export type CloseLadderResult = {
 /**
  * Close every rung of a bid-ask ladder.
  *
- * Sequential on purpose: the caller snapshots wallet balances around this to derive the
- * auto-swap delta, and concurrent closes would interleave those balances. Each rung gets
- * one retry, and any rung that still fails is reported rather than swallowed — a
- * half-closed ladder needs the user's attention, not a silent success.
+ * A v4 ladder exits in a single transaction: all rungs share a pool, so N burns settle
+ * against one pair. That is both cheaper than a transaction per rung and atomic — the
+ * ladder cannot end up half-dismantled by a failure partway through.
+ *
+ * Falls back to closing rung by rung when the batch cannot be used: v3 ladders, rungs that
+ * have already been closed or emptied, or a pool that rejects the batched burn. The
+ * per-rung path keeps the older multi-strategy close (BURN, then DECREASE, then COLLECT),
+ * which tolerates pools the single encoding does not.
+ *
+ * The sequential fallback stays sequential on purpose: the caller snapshots wallet balances
+ * around this to derive the auto-swap delta, and concurrent closes would interleave those
+ * balances. Each rung gets one retry, and any rung that still fails is reported rather than
+ * swallowed — a half-closed ladder needs the user's attention, not a silent success.
  */
 export async function closeLadder(
   chainId: SupportedChainId,
@@ -55,6 +64,31 @@ export async function closeLadder(
 ): Promise<CloseLadderResult> {
   const closed: CloseResult[] = [];
   const failed: { tokenId: bigint; error: string }[] = [];
+
+  if (rungs.length > 1 && rungs.every((r) => r.protocol === 'v4')) {
+    try {
+      const { closeV4Ladder } = await import('./v4.js');
+      const batch = await closeV4Ladder(
+        chainId,
+        rungs.map((r) => r.tokenId),
+      );
+      const all = batch.map((r) => ({ ...r, dex: 'uniswap' as DexId }));
+      return {
+        ladderId,
+        closed: all,
+        failed: [],
+        amount0: all.reduce((a, c) => a + c.amount0, 0n),
+        amount1: all.reduce((a, c) => a + c.amount1, 0n),
+        withdrawalUsd: all.reduce((a, c) => a + c.withdrawalUsd, 0),
+        feesPortionUsd: all.reduce((a, c) => a + c.feesPortionUsd, 0),
+      };
+    } catch (e) {
+      console.warn(
+        `[close ladder] batched exit unavailable, falling back to per-rung: ` +
+          `${shortErr(e)}`,
+      );
+    }
+  }
 
   for (const r of rungs) {
     let last: unknown;

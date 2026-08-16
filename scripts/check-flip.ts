@@ -15,6 +15,8 @@ import {
   resolveAskRange,
 } from '../src/chain/flip.js';
 import { computeSingleSidedRange } from '../src/chain/ticks.js';
+import { encodeBurnManyUnlockData } from '../src/chain/v4.js';
+import { decodeAbiParameters } from 'viem';
 
 let failures = 0;
 function check(name: string, cond: boolean, detail = ''): void {
@@ -331,6 +333,76 @@ console.log('\nflip conserves PnL');
   const available = 400_000n;
   const prorated = (800 * Number(available)) / Number(parked);
   check('resume prorates basis to the recovered amount', prorated === 320, `${prorated}`);
+}
+
+
+console.log('\nbatched ladder close encoding');
+{
+  const ids = [101n, 102n, 103n, 104n, 105n];
+  const data = encodeBurnManyUnlockData({
+    tokenIds: ids,
+    currency0: '0x1111111111111111111111111111111111111111',
+    currency1: '0x2222222222222222222222222222222222222222',
+    recipient: '0x3333333333333333333333333333333333333333',
+  });
+  const [actions, paramList] = decodeAbiParameters(
+    [{ type: 'bytes' }, { type: 'bytes[]' }],
+    data,
+  ) as [`0x${string}`, readonly `0x${string}`[]];
+
+  // BURN_POSITION = 0x03 per rung, then one trailing TAKE_PAIR = 0x11.
+  check('one opcode per rung plus a settlement', actions === '0x030303030311', actions);
+  check('one param blob per opcode', paramList.length === ids.length + 1, `${paramList.length}`);
+
+  const burned = paramList.slice(0, ids.length).map((b) => {
+    const [tokenId, min0, min1] = decodeAbiParameters(
+      [{ type: 'uint256' }, { type: 'uint128' }, { type: 'uint128' }, { type: 'bytes' }],
+      b,
+    );
+    return { tokenId, min0, min1 };
+  });
+  check(
+    'every rung is burned, in order',
+    burned.every((x, i) => x.tokenId === ids[i]),
+    burned.map((x) => x.tokenId).join(','),
+  );
+  check('no slippage floor on an exit', burned.every((x) => x.min0 === 0n && x.min1 === 0n));
+
+  const [c0, c1, to] = decodeAbiParameters(
+    [{ type: 'address' }, { type: 'address' }, { type: 'address' }],
+    paramList[ids.length],
+  );
+  check(
+    'the trailing take settles the pair to the wallet',
+    c0.toLowerCase() === '0x1111111111111111111111111111111111111111' &&
+      c1.toLowerCase() === '0x2222222222222222222222222222222222222222' &&
+      to.toLowerCase() === '0x3333333333333333333333333333333333333333',
+  );
+
+  // A single rung must still encode as a valid batch.
+  const one = decodeAbiParameters(
+    [{ type: 'bytes' }, { type: 'bytes[]' }],
+    encodeBurnManyUnlockData({
+      tokenIds: [7n],
+      currency0: '0x1111111111111111111111111111111111111111',
+      currency1: '0x2222222222222222222222222222222222222222',
+      recipient: '0x3333333333333333333333333333333333333333',
+    }),
+  ) as [`0x${string}`, readonly `0x${string}`[]];
+  check('single rung still encodes', one[0] === '0x0311' && one[1].length === 2, one[0]);
+
+  let threw = false;
+  try {
+    encodeBurnManyUnlockData({
+      tokenIds: [],
+      currency0: '0x1111111111111111111111111111111111111111',
+      currency1: '0x2222222222222222222222222222222222222222',
+      recipient: '0x3333333333333333333333333333333333333333',
+    });
+  } catch {
+    threw = true;
+  }
+  check('empty ladder is rejected rather than encoded', threw);
 }
 
 console.log(

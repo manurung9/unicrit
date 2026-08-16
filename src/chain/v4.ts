@@ -1138,6 +1138,45 @@ function encodeBurnUnlockData(params: {
   );
 }
 
+/**
+ * N × BURN_POSITION + one trailing TAKE_PAIR, for closing a whole ladder in one call.
+ *
+ * The mirror of encodeMintUnlockDataMulti: every rung of a ladder lives in the same pool,
+ * so their deltas accumulate against one pair and a single settlement covers all of them.
+ * Closing rung by rung costs a transaction each and leaves windows where the ladder is
+ * half-dismantled; batching makes the exit atomic — it either all lands or none does.
+ */
+export function encodeBurnManyUnlockData(params: {
+  tokenIds: bigint[];
+  currency0: Address;
+  currency1: Address;
+  recipient: Address;
+  hookData?: Hex;
+}): Hex {
+  if (params.tokenIds.length === 0) throw new Error('no positions to burn');
+  // Same packing as encodeMintUnlockDataMulti — encodePacked's tuple typing does not
+  // take a runtime-length opcode list.
+  const opcodes: number[] = [
+    ...params.tokenIds.map(() => Actions.BURN_POSITION),
+    Actions.TAKE_PAIR,
+  ];
+  const actions = `0x${opcodes.map((o) => o.toString(16).padStart(2, '0')).join('')}` as Hex;
+  const burnParams = params.tokenIds.map((tokenId) =>
+    encodeAbiParameters(
+      [{ type: 'uint256' }, { type: 'uint128' }, { type: 'uint128' }, { type: 'bytes' }],
+      [tokenId, 0n, 0n, params.hookData ?? '0x'],
+    ),
+  );
+  const takeParam = encodeAbiParameters(
+    [{ type: 'address' }, { type: 'address' }, { type: 'address' }],
+    [params.currency0, params.currency1, params.recipient],
+  );
+  return encodeAbiParameters(
+    [{ type: 'bytes' }, { type: 'bytes[]' }],
+    [actions, [...burnParams, takeParam]],
+  );
+}
+
 /** DECREASE full liquidity + TAKE_PAIR (keeps NFT; more reliable than BURN on some pools) */
 function encodeDecreaseTakeUnlockData(params: {
   tokenId: bigint;
@@ -2519,6 +2558,103 @@ export type V4CloseResult = {
   symbol0: string;
   symbol1: string;
 };
+
+/**
+ * Close every rung of a ladder in one transaction.
+ *
+ * All rungs share a pool, so one TAKE_PAIR settles the whole exit: N burns cost a single
+ * transaction instead of N, and the ladder can no longer end up half-dismantled by a
+ * failure partway through.
+ *
+ * Simulated before sending. If the batch reverts — hooked pools and unusual fee-on-transfer
+ * tokens can reject a burn that a decrease would accept — the caller falls back to closing
+ * rung by rung, which keeps the older, more forgiving multi-strategy path available.
+ */
+export async function closeV4Ladder(
+  chainId: SupportedChainId,
+  tokenIds: bigint[],
+): Promise<V4CloseResult[]> {
+  if (tokenIds.length === 0) return [];
+
+  const positions = await Promise.all(tokenIds.map((id) => getV4Position(chainId, id)));
+  const live = positions.filter((p): p is NonNullable<typeof p> => p != null && !!p.poolKey);
+  if (live.length !== tokenIds.length) {
+    throw new Error('some rungs are missing or already empty — closing rung by rung');
+  }
+
+  // One settlement can only cover one pair.
+  const key = live[0].poolKey!;
+  const samePool = live.every(
+    (p) =>
+      p.poolKey!.currency0.toLowerCase() === key.currency0.toLowerCase() &&
+      p.poolKey!.currency1.toLowerCase() === key.currency1.toLowerCase() &&
+      p.poolKey!.fee === key.fee,
+  );
+  if (!samePool) throw new Error('ladder rungs span different pools');
+
+  const client = getPublicClient(chainId);
+  const wallet = getWalletClient(chainId);
+  const posm = CHAINS[chainId].v4PositionManager;
+  const recipient = getHotWalletAddress();
+  const deadline = BigInt(Math.floor(Date.now() / 1000) + 1800);
+
+  const data = encodeBurnManyUnlockData({
+    tokenIds,
+    currency0: key.currency0,
+    currency1: key.currency1,
+    recipient,
+  });
+
+  // Gas scales with rung count; the per-position path uses ~400k for one burn.
+  const gas = BigInt(250_000 + 220_000 * tokenIds.length);
+
+  await client.simulateContract({
+    address: posm,
+    abi: v4PositionManagerAbi,
+    functionName: 'modifyLiquidities',
+    args: [data, deadline],
+    account: recipient,
+  });
+
+  const hash = await wallet.writeContract({
+    address: posm,
+    abi: v4PositionManagerAbi,
+    functionName: 'modifyLiquidities',
+    args: [data, deadline],
+    account: wallet.account!,
+    chain: wallet.chain,
+    gas,
+  });
+  const receipt = await client.waitForTransactionReceipt({ hash });
+  if (receipt.status !== 'success') throw new Error(`batched ladder close reverted (${hash})`);
+
+  console.log(
+    `[close v4] ladder ${tokenIds.length} rungs in one tx ${hash} gas=${receipt.gasUsed}`,
+  );
+
+  const [p0, p1] = await Promise.all([
+    getTokenPriceUsd(chainId, live[0].token0),
+    getTokenPriceUsd(chainId, live[0].token1),
+  ]);
+
+  // Amounts are read per rung from the pre-close state; the tx settles them together.
+  return live.map((pos) => ({
+    protocol: 'v4' as const,
+    hash,
+    tokenId: pos.tokenId,
+    amount0: pos.amount0,
+    amount1: pos.amount1,
+    amount0Human: pos.amount0Human,
+    amount1Human: pos.amount1Human,
+    withdrawalUsd: pos.amount0Human * (p0 ?? 0) + pos.amount1Human * (p1 ?? 0),
+    feesPortionUsd: 0,
+    txLink: txUrl(chainId, hash),
+    token0: pos.token0,
+    token1: pos.token1,
+    symbol0: pos.symbol0,
+    symbol1: pos.symbol1,
+  }));
+}
 
 export async function closeV4Position(
   chainId: SupportedChainId,
