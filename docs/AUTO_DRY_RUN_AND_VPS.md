@@ -25,6 +25,11 @@ AUTO_MIN_SCORE=80
 With these defaults, `/auto` never submits a transaction. It can still return
 `WOULD ENTER`, but that means "would enter in dry-run", not "minted".
 
+`AUTO_TRADE_ENABLED` is reserved and currently has **no effect**. No auto-entry
+code path exists yet — `src/auto/screenerAdvisor.ts` only reads data and builds a
+report, and the flag is used solely to pick a label in the report header. Setting
+it to `1` does not make the bot trade. See "Before Live Auto-Entry" below.
+
 ## DeepSeek
 
 ```env
@@ -32,6 +37,10 @@ DEEPSEEK_API_KEY=
 DEEPSEEK_BASE_URL=https://api.deepseek.com
 DEEPSEEK_MODEL=deepseek-v4-flash
 ```
+
+Verify the model id against the DeepSeek API docs before relying on it. A wrong
+id is not fatal: the request fails, DeepSeek is skipped, and the error appears in
+the `/auto` header while local guards still run.
 
 DeepSeek output is treated as advisory. It cannot bypass local guards. The bot
 expects strict JSON decisions:
@@ -94,6 +103,22 @@ sudo apt install -y nodejs
 sudo npm install -g pm2
 ```
 
+`gmgn-cli` is a **hard requirement**, not an optional extra. `/auto` cannot run
+without it: `/screener` candidates come from `gmgnMarketTrending`, and the risk
+metrics (top-10 rate, bundler rate, bot-degen rate, creator flag) come from
+`gmgnTokenInfo`. The same binary backs close-zapout and `/tokens` sell. Install
+it on the VPS and configure its key before starting the bot:
+
+```bash
+# install the gmgn-cli binary onto PATH, then:
+gmgn-cli config     # writes credentials into ~/.config/gmgn/
+chmod 700 ~/.config/gmgn
+```
+
+The bot never reads that key itself — it shells out via `execFile`. If the binary
+is missing, `/auto` fails immediately with `gmgn-cli not found`; set
+`GMGN_CLI_PATH` when it lives outside `PATH`.
+
 Deploy:
 
 ```bash
@@ -136,10 +161,14 @@ Start:
 
 ```bash
 npm run typecheck
-pm2 start npm --name unicrit-bot -- run dev
+npm run build
+pm2 start dist/index.js --name unicrit-bot
 pm2 save
 pm2 startup
 ```
+
+Run the compiled output on the VPS. `npm run dev` goes through `tsx`, which
+re-transpiles on every restart and keeps the dev toolchain in the hot path.
 
 Logs:
 
@@ -165,8 +194,13 @@ git switch codex/deepseek-auto-screener
 git fetch upstream
 git merge upstream/main
 npm run typecheck
+npm run build
 pm2 restart unicrit-bot --update-env
 ```
+
+`scripts/check-upstream.sh` reports whether upstream moved (`--merge` to pull it
+in). It compares against upstream's default branch when the local branch has no
+counterpart there, which is the normal case for `codex/deepseek-auto-screener`.
 
 Why this branch is easier to keep:
 
@@ -179,15 +213,21 @@ If upstream changes `bot.ts`, resolve only the `/auto` command block and import.
 
 ## Before Live Auto-Entry
 
-Do not enable live auto-entry until:
+**Live auto-entry is not implemented.** The flags below are placeholders for a
+code path that does not exist yet, so flipping them changes nothing. Treat this
+section as the checklist to clear *before writing* that path, not as a switch.
 
-1. `/auto` dry-run has been observed for at least 1-2 days.
-2. No false-positive `WOULD ENTER` on obvious bad tokens.
-3. TP/SL stays enrolled after every mint.
-4. Close and zapout succeed on the VPS.
-5. Daily max-loss and cooldown are implemented.
+Prerequisites, in order:
 
-Live setting should start tiny:
+1. Implement the entry path itself (mint from a `would-enter` decision), gated on
+   `AUTO_TRADE_ENABLED=1 && AUTO_TRADE_DRY_RUN=0`.
+2. Implement daily max-loss and a cooldown between entries.
+3. Observe `/auto` dry-run for at least 1-2 days.
+4. No false-positive `WOULD ENTER` on obvious bad tokens.
+5. TP/SL stays enrolled after every mint.
+6. Close and zapout succeed on the VPS.
+
+Once the path exists, the first live setting should start tiny:
 
 ```env
 AUTO_TRADE_ENABLED=1
