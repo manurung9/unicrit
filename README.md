@@ -104,6 +104,7 @@ This bot is **custodial** (hot wallet keys stored locally). Manage multiple wall
 | `/start` | Help + settings menu |
 | `/settings` | Chain, width %, amount %, deposit mode, close zapout (inline) |
 | `/screener` | GMGN trending with filters · tap **Mint** |
+| `/auto` | Dry-run screener analyst: local guards + optional DeepSeek JSON decision |
 | `/wallet` | Multi-wallet: balances · select · generate · import PK · transfer |
 | `/bridge` | Bridge Robinhood ↔ BSC ↔ Base (Relay + Across) |
 | `/swap` | Same-chain native ↔ stable (Relay) |
@@ -128,6 +129,33 @@ This bot is **custodial** (hot wallet keys stored locally). Manage multiple wall
 | Min market cap | `$500k` | `--min-marketcap` |
 
 Uses the **active settings chain**. Edit via ⚙️ Filters on the screener message.
+
+### Auto screener dry-run
+
+`/auto` uses the active `/screener` filters, then applies hard local safety
+guards before optionally asking DeepSeek for a JSON risk decision. It does not
+send transactions. A candidate can only become `WOULD ENTER` when both local
+guards and the AI score pass; otherwise it returns `WATCH` or `SKIP`.
+
+Recommended small-wallet defaults:
+
+```env
+AUTO_TRADE_DRY_RUN=1
+AUTO_TRADE_ENABLED=0
+AUTO_MAX_OPEN_POSITIONS=1
+AUTO_MAX_SPEND_ETH=0.003
+AUTO_MIN_NATIVE_RESERVE=0.02
+AUTO_MIN_SCORE=80
+# Optional AI analyst
+# DEEPSEEK_API_KEY=
+DEEPSEEK_BASE_URL=https://api.deepseek.com
+DEEPSEEK_MODEL=deepseek-v4-flash
+```
+
+Keep this feature on a separate branch when developing against upstream. The
+custom code lives mostly under `src/auto/` and `src/ai/`; only small command
+hooks touch `src/bot/bot.ts` and `src/index.ts`, which keeps future upstream
+merges smaller.
 
 ## Config notes
 

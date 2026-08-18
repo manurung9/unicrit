@@ -49,6 +49,7 @@ async function main() {
       { command: 'help', description: 'Show help' },
       { command: 'settings', description: 'Chain, width, amount, auto-swaps, TP/SL' },
       { command: 'screener', description: 'GMGN trending table · filters · mint' },
+      { command: 'auto', description: 'DeepSeek/local dry-run screener analyst' },
       { command: 'alerts', description: '5m vol alerts ON/OFF · filters' },
       { command: 'wallet', description: 'Multi-wallet · balances · transfer' },
       { command: 'bridge', description: 'Bridge RH ↔ BSC ↔ Base (best quote)' },

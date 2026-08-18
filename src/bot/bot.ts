@@ -105,6 +105,7 @@ import {
   findPendingFlip,
   resumePendingFlip,
 } from './flipService.js';
+import { buildAutoScreenerReport } from '../auto/screenerAdvisor.js';
 import {
   computeLadderPnl,
   computePositionPnl,
@@ -247,7 +248,7 @@ Security
 1. /revoke — scan & zero unlimited approvals (Uniswap · Permit2 · Relay · Across)
 
 Commands
-/settings · /screener · /alerts · /wallet · /bridge · /swap · /wrap · /unwrap · /revoke · /list · /close · /tokens · /pnl · /history · /generate #id · /tp #id · /add · /cancel · /help
+/settings · /screener · /auto · /alerts · /wallet · /bridge · /swap · /wrap · /unwrap · /revoke · /list · /close · /tokens · /pnl · /history · /generate #id · /tp #id · /add · /cancel · /help
 
 Experimental TP/SL
 1. /settings → TP/SL ON · set default TP% / SL%
@@ -1721,6 +1722,20 @@ export function createBot(): Bot {
     if (!(await requireAuth(ctx))) return;
     resetFlow(ctx.from!.id);
     await replyScreener(ctx, 0, false);
+  });
+
+  bot.command('auto', async (ctx) => {
+    if (!(await requireAuth(ctx))) return;
+    resetFlow(ctx.from!.id);
+    await ctx.reply('Auto screener dry-run…');
+    try {
+      await ctx.reply(await buildAutoScreenerReport(ctx.from!.id), {
+        link_preview_options: { is_disabled: true },
+      });
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      await ctx.reply(`Auto screener failed: ${msg.slice(0, 500)}`);
+    }
   });
 
   bot.command('alerts', async (ctx) => {
