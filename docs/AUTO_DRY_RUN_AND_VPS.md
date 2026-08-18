@@ -91,6 +91,22 @@ The feature checks:
 - bot-degen rate
 - creator closed flag
 
+## Deployment Target
+
+Not decided yet, and nothing is deployed. The checklist below assumes a Linux
+VPS, but the current plan is to run the bot on a spare MacBook instead.
+
+If it does land on macOS, the install steps are the easy part (Homebrew instead
+of apt, `pm2 startup launchd`). The part that matters is that **a laptop sleeps
+and a VPS does not.** The TP/SL watcher polls every 30s and the volume-alert
+watcher shares the same process; both stop while the machine is asleep, while
+positions stay open on-chain the entire time. A stop-loss that is not polling is
+not a stop-loss.
+
+So a laptop host needs `caffeinate -dimsu` (or the equivalent Energy Saver
+setting) and the lid kept open, and its TP/SL should still be treated as a
+weaker guarantee than a VPS. The macOS steps are not written yet.
+
 ## VPS Deployment Checklist
 
 Use a small hot wallet only. Never put the main wallet on a VPS.
