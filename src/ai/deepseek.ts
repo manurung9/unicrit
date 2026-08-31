@@ -16,6 +16,11 @@ type ChatCompletionResponse = {
   }[];
 };
 
+type DeepSeekPayload = {
+  candidates?: unknown[];
+  [key: string]: unknown;
+};
+
 function env(key: string): string {
   return process.env[key]?.trim() ?? '';
 }
@@ -72,7 +77,7 @@ function parseDecisions(content: string): DeepSeekDecision[] {
   return rows.map(normalizeDecision).filter((x): x is DeepSeekDecision => Boolean(x));
 }
 
-export async function analyzeWithDeepSeek(payload: unknown): Promise<DeepSeekDecision[]> {
+async function requestDecisions(payload: unknown, maxTokens: number): Promise<DeepSeekDecision[]> {
   const apiKey = env('DEEPSEEK_API_KEY');
   if (!apiKey) return [];
 
@@ -89,7 +94,7 @@ export async function analyzeWithDeepSeek(payload: unknown): Promise<DeepSeekDec
       body: JSON.stringify({
         model: env('DEEPSEEK_MODEL') || 'deepseek-v4-flash',
         response_format: { type: 'json_object' },
-        max_tokens: 1800,
+        max_tokens: maxTokens,
         messages: [
           {
             role: 'system',
@@ -119,4 +124,43 @@ export async function analyzeWithDeepSeek(payload: unknown): Promise<DeepSeekDec
   } finally {
     clearTimeout(timeout);
   }
+}
+
+function candidatePayloads(payload: unknown): unknown[] {
+  if (!payload || typeof payload !== 'object') return [];
+  const p = payload as DeepSeekPayload;
+  if (!Array.isArray(p.candidates) || p.candidates.length < 2) return [];
+  return p.candidates.map((candidate) => ({
+    ...p,
+    candidates: [candidate],
+  }));
+}
+
+export async function analyzeWithDeepSeek(payload: unknown): Promise<DeepSeekDecision[]> {
+  try {
+    const decisions = await requestDecisions(payload, 1800);
+    if (decisions.length) return decisions;
+  } catch (firstError) {
+    const singles = candidatePayloads(payload);
+    if (!singles.length) throw firstError;
+    const out: DeepSeekDecision[] = [];
+    for (const single of singles) {
+      try {
+        out.push(...(await requestDecisions(single, 700)));
+      } catch {
+        // Ignore per-candidate AI failures; local guards remain authoritative.
+      }
+    }
+    if (out.length) return out;
+    throw firstError;
+  }
+  const out: DeepSeekDecision[] = [];
+  for (const single of candidatePayloads(payload)) {
+    try {
+      out.push(...(await requestDecisions(single, 700)));
+    } catch {
+      // Ignore per-candidate AI failures; local guards remain authoritative.
+    }
+  }
+  return out;
 }
